@@ -43,6 +43,9 @@ export type HiveAction =
   | 'agent_deactivated'
   | 'task_decomposed'
   | 'task_decompose_collapsed'
+  // memory-defense hit on a memory_index write (one event per hit). Metadata
+  // carries pattern id + HMAC fingerprint, never the matched plaintext.
+  | 'memory_redacted'
   | 'multi_agent_step'
   | 'result_merged'
   | 'spawn_evaluated'

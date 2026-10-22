@@ -111,7 +111,13 @@ export async function sweepMemoryDecorruption(
 
   // ── Surface 2: memory_index (title + summary) ─────────────────────────────
   try {
-    const store = await getMemoryStore();
+    // BYPASS memory-defense, deliberately. This sweep RESTORES text an earlier
+    // scrub mangled — it writes back reconstructed `title`/`summary`. Running it
+    // through the redactor would ping-pong: decorrupt restores a span, the
+    // scanner redacts it again on the way to the column, and the next sweep sees
+    // fresh corruption to restore. The only sanctioned bypass in the tree; see
+    // getMemoryStore()'s doc comment.
+    const store = await getMemoryStore({ bypassDefense: true });
     const rows = await store.listMemoryIndex({ limit: 100000 });
     for (const row of rows) {
       const [title, tn] = restoreString(row.title ?? '', map);

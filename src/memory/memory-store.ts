@@ -54,17 +54,63 @@ export interface MemoryStore {
   topEntities(limit: number): Promise<Array<{ name: string; mentions: number; last_seen: string }>>;
 }
 
-let cached: MemoryStore | null = null;
+// TWO cache slots, not one. The obvious single-slot sketch cannot express the
+// `bypassDefense` exemption at all: once the slot is warm there is nowhere to
+// get the undecorated base from, and worse, a bypass call arriving FIRST would
+// poison the slot and strip memory-defense fleet-wide for the process lifetime.
+// Both failure modes are silent — neither throws, neither logs. Hence the split.
+let cachedBase:    MemoryStore | null = null;   // raw adapter
+let cachedGuarded: MemoryStore | null = null;   // adapter + memory-defense
 
-/** Resolve the active memory store (lazy, cached). */
-export async function getMemoryStore(): Promise<MemoryStore> {
-  if (cached) return cached;
+async function resolveBase(): Promise<MemoryStore> {
+  if (cachedBase) return cachedBase;
   const { config } = await import('../config');
-  cached = config.memory.backend === 'supabase'
+  cachedBase = config.memory.backend === 'supabase'
     ? (await import('./memory-store-supabase')).supabaseStore
     : (await import('./memory-store-sqlite')).sqliteStore;
-  return cached;
+  return cachedBase;
 }
 
-/** Test seam / config hot-reload: drop the cached store so the next call re-selects. */
-export function resetMemoryStore(): void { cached = null; }
+/**
+ * Resolve the active memory store (lazy, cached).
+ *
+ * By default the store is wrapped in the memory-defense decorator, which scans
+ * `title`/`summary`/`tags[]` on `indexMemory` and `title`/`summary` on
+ * `updateMemory` for credential and PII shapes (see memory-defense-store.ts).
+ * This is the ONLY content scan on any memory_index write path.
+ *
+ * @param opts.bypassDefense Return the raw, unscanned adapter. One sanctioned
+ *   caller: `broker/memoryDecorrupt.ts`, which rewrites text the scanner may
+ *   already have redacted and would otherwise ping-pong against it. Greppable
+ *   on purpose — every use needs a justification comment at the call site.
+ */
+export async function getMemoryStore(
+  opts: { bypassDefense?: boolean } = {},
+): Promise<MemoryStore> {
+  const base = await resolveBase();
+  // The bypass NEVER reads or writes the guarded slot. Reading it would hand
+  // back a decorated store (exemption silently dead); writing it would strip
+  // defense for every later caller.
+  if (opts.bypassDefense) return base;
+
+  const { config } = await import('../config');
+  if (!config.memory.defenseEnabled) return base;
+
+  if (!cachedGuarded) {
+    const { withMemoryDefense } = await import('./memory-defense-store');
+    const { configureMemoryDefense } = await import('./memory-defense');
+    // Throws when enabled without MEMORY_DEFENSE_SALT — deliberately loud, and
+    // at first store resolution rather than at the first write.
+    configureMemoryDefense({
+      enabled:    config.memory.defenseEnabled,
+      dryRun:     config.memory.defenseDryRun,
+      aggressive: config.memory.defenseAggressive,
+      salt:       config.memory.defenseSalt,
+    });
+    cachedGuarded = withMemoryDefense(base);
+  }
+  return cachedGuarded;
+}
+
+/** Test seam / config hot-reload: drop the cached stores so the next call re-selects. */
+export function resetMemoryStore(): void { cachedBase = null; cachedGuarded = null; }

@@ -1,0 +1,217 @@
+/**
+ * memory-defense-store.ts — the MemoryStore decorator that puts the Phase 1
+ * scanner on the write path. Spec: spec-memory-defense.md v2.1 §1.2, §1.4, §1.6.
+ *
+ * WHY A STORE DECORATOR AND NOT A SERVICE HOOK: the original plan scanned inside
+ * `indexMemory()` in memory-service.ts, on the claim that it was the single
+ * chokepoint. It is not. `updateMemory` is a second content-write path — it
+ * rewrites `title`/`summary` — and it has no service-level wrapper at all: every
+ * caller takes a store and calls the method directly (context-compactor.ts:645,
+ * broker/memoryDecorrupt.ts:121, dream-cycle ×3). A service hook could not have
+ * reached it. `getMemoryStore()` is the only way to obtain a store (both adapter
+ * modules are imported nowhere else outside tests), so decorating there covers
+ * both methods, both backends, and every consumer with one insertion.
+ */
+
+import type { MemoryStore } from './memory-store';
+import type { MemoryIndexInput, MemoryIndexRow } from './memory-service';
+import { scanAndRedact, type DefenseHit } from './memory-defense';
+import { logHive } from '../system/hive-mind';
+
+/**
+ * ENFORCEMENT 1 of 3 — compile-time exhaustiveness (§1.2).
+ *
+ * Every member of `MemoryStore` is classified here as either a content write
+ * (text an agent authored lands in a column) or not. `satisfies` makes this
+ * total: add a method to the interface and `tsc` fails until it is classified.
+ * A CI job can be skipped; this cannot be forgotten.
+ *
+ * This deliberately covers reads too. Classifying a new read as 'other' is one
+ * line of noise, and it is the price of the check being total rather than
+ * relying on someone correctly guessing that their new method mutates text.
+ */
+const METHOD_CLASS = {
+  // ── content writes — MUST be scanned ──
+  indexMemory:                'content-write',
+  updateMemory:               'content-write',
+  // ── mutating, but no agent-authored text ──
+  deleteMemory:               'other',
+  touchMemoryAccess:          'other',
+  detachSession:              'other',
+  // Entities/relationships are extracted labels, not free text, and land in
+  // sibling tables. Out of Phase 1 scope — named here so the omission is a
+  // decision on the record rather than an oversight.
+  attachMemoryGraph:          'other',
+  // ── reads ──
+  getMemoryIndexById:         'other',
+  searchMemoryIndex:          'other',
+  listEmbeddedMemoryIndex:    'other',
+  listMemoryIndex:            'other',
+  matchByVector:              'other',
+  findDuplicateId:            'other',
+  getStats:                   'other',
+  countByType:                'other',
+  findMemoriesByEntity:       'other',
+  findRelationshipsForEntity: 'other',
+  topEntities:                'other',
+} as const satisfies Record<keyof MemoryStore, 'content-write' | 'other'>;
+
+/** The frozen list the other two enforcement points check against. */
+export const CONTENT_WRITE_METHODS = Object.freeze(
+  (Object.keys(METHOD_CLASS) as Array<keyof MemoryStore>)
+    .filter((k) => METHOD_CLASS[k] === 'content-write')
+    .sort(),
+);
+
+/* ---------------------------------------------------------------- telemetry */
+
+export interface DefenseEvent {
+  summary: string;
+  agentId?: string;
+  metadata: Record<string, unknown>;
+}
+
+/**
+ * Build the hive payload for one hit. Split out from the emit so a test can
+ * assert the exact payload — specifically that it carries the pattern id and
+ * fingerprint and does NOT carry the matched plaintext — without needing a DB.
+ *
+ * The plaintext is never available here by construction: `DefenseHit` carries
+ * only the HMAC fingerprint, length, and offset. That is the invariant, and it
+ * is enforced by the type rather than by remembering not to log the span.
+ */
+export function buildDefenseEvent(
+  h: DefenseHit, memoryId: string | null, agentId?: string | null,
+): DefenseEvent {
+  return {
+    summary: `memory-defense: ${h.pattern} (${h.class}/${h.action}) in ${h.field}`,
+    agentId: agentId ?? undefined,
+    metadata: {
+      pattern: h.pattern, class: h.class, action: h.action,
+      memory_id: memoryId,
+      fingerprint: h.fingerprint,   // HMAC of the span — never the plaintext
+      match_len: h.matchLen, field: h.field, offset: h.offset,
+    },
+  };
+}
+
+function reportHits(hits: DefenseHit[], memoryId: string | null, agentId?: string | null): void {
+  // One event per hit: §1.8's rollout gate ranks by (pattern, distinct
+  // fingerprint), so collapsing hits into one row would destroy the count it
+  // reads to tell a recurring false positive from a real leak.
+  for (const h of hits) {
+    const ev = buildDefenseEvent(h, memoryId, agentId);
+    try {
+      logHive('memory_redacted', ev.summary, ev.agentId, ev.metadata);
+    } catch (err) {
+      // Telemetry must never be the reason a redaction does not happen — the
+      // redaction has already been applied to the text we are returning.
+      console.warn(`memory-defense: hive log failed for ${h.pattern}: ${String(err)}`);
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ scanners */
+
+/**
+ * Scans `title`, `summary`, and each `tags[]` entry (§1.4). `type` and the
+ * numeric/id fields are never scanned.
+ */
+export function scanIndexInput(input: MemoryIndexInput): MemoryIndexInput {
+  const hits: DefenseHit[] = [];
+  const out: MemoryIndexInput = { ...input };
+
+  const title = scanAndRedact(input.title ?? '', 'title');
+  out.title = title.text;
+  hits.push(...title.hits);
+
+  if (input.summary !== undefined) {
+    const summary = scanAndRedact(input.summary, 'summary');
+    out.summary = summary.text;
+    hits.push(...summary.hits);
+  }
+
+  if (input.tags !== undefined) {
+    out.tags = input.tags.map((t, i) => {
+      const r = scanAndRedact(t, `tags[${i}]`);
+      hits.push(...r.hits);
+      return r.text;
+    });
+  }
+
+  reportHits(hits, null, input.agent_id);
+  return out;
+}
+
+type UpdatePatch = Parameters<MemoryStore['updateMemory']>[1];
+
+/**
+ * ABSENT-FIELD SEMANTICS (§1.4, Jibril). The patch is a `Partial<…>`, and an
+ * absent key means "do not touch that column". Scan `title`/`summary` ONLY when
+ * the key is present — never synthesise one, never default to `''`. Writing
+ * `summary: ''` back for an absent key would blank the column on every
+ * `{ type }`-only patch from dream-cycle.
+ *
+ * There is no `tags` field on this path; do not scan for one.
+ */
+export function scanUpdatePatch(id: string, patch: UpdatePatch): UpdatePatch {
+  const hits: DefenseHit[] = [];
+  const out: UpdatePatch = { ...patch };
+
+  // `typeof === 'string'` rather than `!== undefined`: `summary` is
+  // `string | null` on the row, and an explicit `null` means "clear this
+  // column". There is nothing to scan in a clear, and passing null to the
+  // scanner would coerce it into the text path.
+  if ('title' in patch && typeof patch.title === 'string') {
+    const r = scanAndRedact(patch.title, 'title');
+    out.title = r.text;
+    hits.push(...r.hits);
+  }
+  if ('summary' in patch && typeof patch.summary === 'string') {
+    const r = scanAndRedact(patch.summary, 'summary');
+    out.summary = r.text;
+    hits.push(...r.hits);
+  }
+
+  reportHits(hits, id);
+  return out;
+}
+
+/* ----------------------------------------------------------------- decorator */
+
+/**
+ * Wrap a raw store so both content-write methods run through the scanner.
+ *
+ * ENFORCEMENT 2 of 3 — wrap-time assertion (§1.2). Throws at construction if the
+ * set of methods this decorator actually overrides diverges from the frozen
+ * list. Catches implementation drift that the type check cannot see: a method
+ * classified as 'content-write' above but never wired in here would otherwise
+ * pass `tsc` and silently write unscanned text.
+ */
+export function withMemoryDefense(base: MemoryStore): MemoryStore {
+  // `async` deliberately, even though the scanner is synchronous. The scanner
+  // THROWS on a credential-arm fault (fail-closed), and a method whose declared
+  // type is `Promise<T>` must never throw synchronously — a caller using
+  // `.catch()` instead of `try/catch` around `await` would get an uncaught
+  // exception rather than a handled rejection. No current caller does that, but
+  // this is a security control refusing a write: the refusal has to be
+  // catchable the way the signature says it is.
+  const overrides = {
+    indexMemory:  async (input: MemoryIndexInput): Promise<MemoryIndexRow> =>
+      base.indexMemory(scanIndexInput(input)),
+    updateMemory: async (id: string, patch: UpdatePatch): Promise<void> =>
+      base.updateMemory(id, scanUpdatePatch(id, patch)),
+  };
+
+  const wired = Object.keys(overrides).sort();
+  const expected = [...CONTENT_WRITE_METHODS];
+  if (wired.length !== expected.length || wired.some((k, i) => k !== expected[i])) {
+    throw new Error(
+      'memory-defense: decorator key set diverged from CONTENT_WRITE_METHODS — ' +
+      `wired [${wired.join(', ')}], expected [${expected.join(', ')}]. ` +
+      'A content-write method is classified but not scanned.',
+    );
+  }
+
+  return { ...base, ...overrides };
+}

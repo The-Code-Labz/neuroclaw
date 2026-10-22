@@ -318,6 +318,26 @@ export const config = {
       // storage `backend` above). Per-agent `agents.memory_provider` overrides
       // this. Known providers: 'semantic' (hybrid store), 'none' (no-op).
       provider:            (process.env.MEMORY_PROVIDER ?? 'semantic').trim().toLowerCase(),
+      // ── memory-defense (Phase 1): the only content scan on any memory_index
+      // write path. See memory/memory-defense.ts. Upstream (Hindsight) ships its
+      // equivalent DISABLED by default; we deliberately do not — sixty-plus
+      // agents hold broker credentials and write into a permanent,
+      // cross-agent-readable store, so off-by-default is the wrong posture.
+      defenseEnabled:      (process.env.MEMORY_DEFENSE_ENABLED ?? 'true').trim().toLowerCase() !== 'false',
+      // DRY_RUN logs every hit (pattern + HMAC fingerprint, never plaintext) and
+      // mutates NOTHING. Default true: the pattern confidences are priors, not
+      // measured rates, so the 48h review has to come before anything starts
+      // rewriting rows that never decay.
+      defenseDryRun:       (process.env.MEMORY_DEFENSE_DRY_RUN ?? 'true').trim().toLowerCase() !== 'false',
+      // Promotes the LOG_ONLY tier (all PII + the sub-0.9 credential rows) to
+      // REDACT, and enables the aggressiveOnly patterns. Off by default: those
+      // rows carry real false-positive rates and REDACT is destructive.
+      defenseAggressive:   (process.env.MEMORY_DEFENSE_AGGRESSIVE ?? 'false').trim().toLowerCase() === 'true',
+      // HMAC key for hit fingerprints. REQUIRED when defense is enabled, and
+      // never a constant — a constant salt turns the audit log into a
+      // brute-force oracle against short matches. Store resolution throws if
+      // this is missing while enabled.
+      defenseSalt:         process.env.MEMORY_DEFENSE_SALT?.trim() || undefined,
     };
   },
   get curator() {

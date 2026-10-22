@@ -8,3 +8,4 @@ import './voidai-rate-limit-state';
 import './forge-mount-paths';
 import './kimi-context-budget';
 import './mcp-build-stamps';
+import './memory-defense-salt';

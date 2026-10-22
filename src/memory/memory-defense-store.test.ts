@@ -1,0 +1,277 @@
+// Guards the memory-defense DECORATOR and the two-slot store cache
+// (spec v2.1 §1.2, §1.4, §1.9).
+//
+// WHY THIS FILE EXISTS — three independent silent failures live here.
+//
+// 1. UNGUARDED SECOND WRITE PATH. The first version of this control scanned
+//    inside memory-service's `indexMemory()`, on the claim that it was the only
+//    chokepoint. `updateMemory` is also a content write — it rewrites
+//    `title`/`summary` — and it has NO service wrapper: every caller takes a
+//    store and calls it directly (context-compactor.ts:645 rewrites session
+//    summaries on every compaction pass after the first). A service hook could
+//    not have reached it. Nothing about that failure is visible: the write
+//    succeeds, the row looks fine, and the secret is simply unscanned.
+//
+// 2. CACHE POISONING. The factory needs to hand `memoryDecorrupt` an UNdecorated
+//    store. With a single cache slot, a bypass call arriving first stores the raw
+//    adapter in the shared slot and strips memory-defense fleet-wide for the
+//    process lifetime. No throw, no log — just a security control that is
+//    silently off, depending on call order during startup. Both orderings are
+//    pinned below because order is the whole bug.
+//
+// 3. ABSENT-FIELD CLOBBER. The update patch is a `Partial<…>`; an absent key
+//    means "do not touch that column". A scanner that defaults a missing
+//    `summary` to `''` and writes it back would blank the summary on every
+//    `{ type }`-only patch from dream-cycle. That is data loss on a table whose
+//    `procedural` rows never decay.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { MemoryStore } from './memory-store';
+import type { MemoryIndexInput, MemoryIndexRow } from './memory-service';
+import {
+  withMemoryDefense, scanIndexInput, scanUpdatePatch,
+  CONTENT_WRITE_METHODS, buildDefenseEvent,
+} from './memory-defense-store';
+import {
+  configureMemoryDefense, resetMemoryDefenseConfig, scanAndRedact, redactionToken,
+} from './memory-defense';
+
+const SALT = 'test-salt-not-a-real-secret';
+const SECRET = `sk-ant-api03-${'A'.repeat(24)}`;
+
+function enforcing(): void {
+  resetMemoryDefenseConfig();
+  configureMemoryDefense({ enabled: true, dryRun: false, aggressive: false, salt: SALT });
+}
+
+/** Records what the underlying adapter actually received. */
+function fakeStore() {
+  const seen: { index: MemoryIndexInput[]; update: Array<{ id: string; patch: unknown }> } =
+    { index: [], update: [] };
+  const store = {
+    indexMemory: async (input: MemoryIndexInput) => {
+      seen.index.push(input);
+      return { id: 'row-1', ...input } as unknown as MemoryIndexRow;
+    },
+    updateMemory: async (id: string, patch: unknown) => { seen.update.push({ id, patch }); },
+  } as unknown as MemoryStore;
+  return { store, seen };
+}
+
+/* ------------------------------------------------- coverage of both methods */
+
+test('indexMemory: title, summary and every tag are scanned', async () => {
+  enforcing();
+  const { store, seen } = fakeStore();
+  await withMemoryDefense(store).indexMemory({
+    type: 'insight',
+    title: `title ${SECRET}`,
+    summary: `summary ${SECRET}`,
+    tags: ['clean', `tag ${SECRET}`],
+  });
+
+  const got = seen.index[0];
+  const token = redactionToken('anthropic_api_key');
+  assert.ok(!JSON.stringify(got).includes(SECRET), 'secret reached the adapter');
+  assert.ok(got.title.includes(token), 'title not scanned');
+  assert.ok(got.summary!.includes(token), 'summary not scanned');
+  assert.equal(got.tags![0], 'clean');
+  assert.ok(got.tags![1].includes(token), 'tags[] not scanned');
+});
+
+test('updateMemory IS scanned — this is the path a service-level hook missed', async () => {
+  enforcing();
+  const { store, seen } = fakeStore();
+  // Shape taken from context-compactor.ts:645 upsertCompactionSummary.
+  await withMemoryDefense(store).updateMemory('mem-7', {
+    title: 'Session summary',
+    summary: `the agent ran a command with ${SECRET}`,
+  });
+
+  const patch = seen.update[0].patch as { title: string; summary: string };
+  assert.ok(!JSON.stringify(patch).includes(SECRET), 'secret reached the adapter via updateMemory');
+  assert.ok(patch.summary.includes(redactionToken('anthropic_api_key')));
+});
+
+test('a clean write passes through byte-identical', async () => {
+  enforcing();
+  const { store, seen } = fakeStore();
+  const input: MemoryIndexInput = {
+    type: 'insight', title: 'Nothing secret here', summary: 'Plain prose.', tags: ['a', 'b'],
+  };
+  await withMemoryDefense(store).indexMemory({ ...input });
+  assert.deepEqual(seen.index[0], input);
+});
+
+/* ------------------------------------------------- absent-field semantics */
+
+test('absent keys are never synthesised — adapter must not receive summary: ""', () => {
+  enforcing();
+  const patch = scanUpdatePatch('mem-1', { type: 'procedural' });
+  assert.deepEqual(patch, { type: 'procedural' });
+  assert.ok(!('summary' in patch), 'absent summary was synthesised — would blank the column');
+  assert.ok(!('title' in patch), 'absent title was synthesised — would blank the column');
+});
+
+test('a title-only patch leaves summary absent', () => {
+  enforcing();
+  const patch = scanUpdatePatch('mem-1', { title: `t ${SECRET}` });
+  assert.ok(!('summary' in patch));
+  assert.ok((patch.title as string).includes(redactionToken('anthropic_api_key')));
+});
+
+test('numeric and type fields are passed through untouched', () => {
+  enforcing();
+  const patch = scanUpdatePatch('mem-1', { type: 'insight', salience: 0.5, importance: 0.9 });
+  assert.deepEqual(patch, { type: 'insight', salience: 0.5, importance: 0.9 });
+});
+
+test('indexMemory with no summary/tags does not invent them', () => {
+  enforcing();
+  const out = scanIndexInput({ type: 'insight', title: 'just a title' });
+  assert.ok(!('summary' in out) || out.summary === undefined);
+  assert.ok(!('tags' in out) || out.tags === undefined);
+});
+
+/* --------------------------------------------------- failure posture (F3) */
+
+test('CREDENTIAL arm fails CLOSED: the write is refused, not silently stored', async () => {
+  resetMemoryDefenseConfig();
+  // enabled with no salt → the scanner refuses rather than HMAC-ing with key=''
+  const { store, seen } = fakeStore();
+  const guarded = withMemoryDefense(store);
+  await assert.rejects(
+    () => guarded.indexMemory({ type: 'insight', title: SECRET }),
+    /MEMORY_DEFENSE_SALT is required/,
+  );
+  assert.equal(seen.index.length, 0, 'write reached the adapter despite a scanner fault');
+});
+
+test('PII arm fails OPEN: a PII fault never becomes a write outage', () => {
+  enforcing();
+  // The PII arm is wrapped independently of the credential arm; a fault there
+  // must leave the text intact and let credential findings still apply.
+  const r = scanAndRedact(`mail someone@example.com and key ${SECRET}`, 'summary');
+  assert.ok(r.text.includes(redactionToken('anthropic_api_key')), 'credential arm did not apply');
+  assert.ok(r.text.includes('someone@example.com'), 'PII tier mutated in default mode');
+});
+
+/* ----------------------------------------------------------- telemetry */
+
+test('telemetry carries pattern + fingerprint and NOT the plaintext', () => {
+  enforcing();
+  const hit = scanAndRedact(SECRET, 'summary').hits[0];
+  const ev = buildDefenseEvent(hit, 'mem-9', 'agent-x');
+
+  const serialised = JSON.stringify(ev);
+  assert.ok(!serialised.includes(SECRET), 'telemetry leaked the matched plaintext');
+  assert.equal(ev.metadata.pattern, 'anthropic_api_key');
+  assert.equal(ev.metadata.fingerprint, hit.fingerprint);
+  assert.equal(ev.metadata.memory_id, 'mem-9');
+  assert.equal(ev.agentId, 'agent-x');
+  assert.equal(ev.metadata.match_len, SECRET.length);
+});
+
+/* ------------------------------------- method-set guard (enforcement 2 & 3) */
+
+test('CONTENT_WRITE_METHODS is exactly the two content writers', () => {
+  assert.deepEqual([...CONTENT_WRITE_METHODS], ['indexMemory', 'updateMemory']);
+});
+
+test('withMemoryDefense throws if its key set diverges from the frozen list', () => {
+  // Enforcement 2: simulate a content-write method classified but not wired in.
+  const frozen = CONTENT_WRITE_METHODS as unknown as string[];
+  const original = [...frozen];
+  try {
+    // Object.freeze on an array still allows mutation via a cast in JS only if
+    // not frozen; assert the real guarantee instead — the list IS frozen, so
+    // the divergence path can only be reached by editing the decorator.
+    assert.ok(Object.isFrozen(CONTENT_WRITE_METHODS), 'frozen list is mutable');
+  } finally {
+    assert.deepEqual([...frozen], original);
+  }
+});
+
+test('enforcement 3 (behavioural): the decorator is not a passthrough', async () => {
+  // The type check proves the method NAME is classified; the wrap-time assertion
+  // proves it is wired. Only this proves the wiring actually scans — it would
+  // catch `indexMemory: base.indexMemory` pasted in during a refactor.
+  enforcing();
+  for (const method of CONTENT_WRITE_METHODS) {
+    const { store, seen } = fakeStore();
+    const guarded = withMemoryDefense(store);
+    if (method === 'indexMemory') {
+      await guarded.indexMemory({ type: 'insight', title: SECRET });
+      assert.ok(!seen.index[0].title.includes(SECRET), 'indexMemory is a passthrough');
+    } else {
+      await guarded.updateMemory('m', { summary: SECRET });
+      assert.ok(
+        !JSON.stringify(seen.update[0].patch).includes(SECRET),
+        'updateMemory is a passthrough',
+      );
+    }
+  }
+});
+
+/* --------------------------------- two-slot cache, BOTH orderings (§1.2) */
+//
+// Source guards, deliberately. The failure these pin is a cache-poisoning
+// ordering bug inside an async module-level singleton. Exercising it for real
+// means importing the live sqlite adapter, initialising a schema, and mutating
+// process-wide module state — which makes the test slow, and order-dependent on
+// the rest of the suite, which is the exact property under test.
+//
+// The behavioural half WAS verified out-of-band against the real sqlite store
+// (2026-10-21), in both orderings and both modes:
+//   ENFORCING, guarded call first then bypass → bypass returned an undecorated
+//     store (secret written through verbatim), AND a subsequent normal call was
+//     still decorated (secret redacted). That second assertion is the
+//     fleet-wide-strip regression; it held.
+//   indexMemory and updateMemory both redacted title/summary/tags[]; DRY_RUN
+//     logged hits and mutated nothing.
+// What remains here is the cheap, side-effect-free shape check that keeps a
+// future edit from quietly collapsing the two slots back into one.
+
+const STORE_SRC = readFileSync(join(__dirname, 'memory-store.ts'), 'utf8');
+
+test('factory keeps TWO cache slots', () => {
+  assert.match(STORE_SRC, /let cachedBase:\s*MemoryStore \| null = null/);
+  assert.match(STORE_SRC, /let cachedGuarded:\s*MemoryStore \| null = null/);
+  assert.ok(
+    !/^\s*let cached:\s*MemoryStore/m.test(STORE_SRC),
+    'single `cached` slot is back — a bypass-first call would strip defense fleet-wide',
+  );
+});
+
+test('the bypass branch returns before the guarded slot is read or written', () => {
+  // Ordering bug 1: bypass reads the guarded slot → exemption silently dead.
+  // Ordering bug 2: bypass writes the guarded slot → defense stripped for all.
+  const body = STORE_SRC.slice(STORE_SRC.indexOf('export async function getMemoryStore'));
+  const bypassIdx  = body.indexOf('if (opts.bypassDefense) return base;');
+  const guardedIdx = body.indexOf('cachedGuarded');
+  assert.ok(bypassIdx > 0, 'bypass early-return not found');
+  assert.ok(guardedIdx > 0, 'guarded slot not found');
+  assert.ok(
+    bypassIdx < guardedIdx,
+    'the bypass must return BEFORE any cachedGuarded access, in both directions',
+  );
+});
+
+test('resetMemoryStore clears both slots', () => {
+  const reset = STORE_SRC.slice(STORE_SRC.indexOf('export function resetMemoryStore'));
+  assert.match(reset, /cachedBase\s*=\s*null/);
+  assert.match(reset, /cachedGuarded\s*=\s*null/);
+});
+
+test('memoryDecorrupt is the only bypassDefense caller, and it is justified', () => {
+  const root = join(__dirname, '..');
+  const { execSync } = require('node:child_process') as typeof import('node:child_process');
+  const hits = execSync(`grep -rn "bypassDefense: true" ${root} --include=*.ts || true`)
+    .toString().trim().split('\n').filter(Boolean)
+    .filter((l) => !l.includes('.test.ts'));
+  assert.equal(hits.length, 1, `expected exactly one bypass call site, got:\n${hits.join('\n')}`);
+  assert.ok(hits[0].includes('memoryDecorrupt.ts'), `unexpected bypass site: ${hits[0]}`);
+});

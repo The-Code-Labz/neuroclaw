@@ -24,3 +24,15 @@ jobs:
 
       - name: Typecheck
         run: npx tsc --noEmit
+
+      # memory-defense is the only content scan on any memory_index write path,
+      # and both of its failure directions are silent: a pattern that stops
+      # matching leaks a credential into a row that never decays, and a pattern
+      # that matches too much redacts real memory in place with no undo. The
+      # suite is pure and sync (no DB, no network), so it is cheap to gate on.
+      # It also pins the ReDoS linearity claim — 1 MB adversarial input per
+      # pattern, 50 ms budget each. That gate has already caught two real
+      # regressions (email_address at 625 ms, pem_private_key at 585 ms), which
+      # is why it runs here and not just as a local npm script.
+      - name: Test memory-defense
+        run: npm run test:memory-defense

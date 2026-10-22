@@ -1,10 +1,29 @@
 /**
  * broker/memoryScrub.ts — scrubber pass for NeuroVault writes (spec v3 §9 / §15).
  *
- * Defense-in-depth: text destined for long-term memory (memories table,
- * vault notes, memory_index summaries, dream-cycle extracts) is run through
- * this helper first. We fetch every secret value from the active storage
- * adapter and pass them to `scrubOutput`.
+ * Defense-in-depth: VALUE-based scrubbing. We fetch every secret value from the
+ * active storage adapter and pass them to `scrubOutput`, so a broker-held
+ * credential pasted into text is replaced exactly, with no false positives.
+ *
+ * ACTUAL COVERAGE — read this before trusting it:
+ *   The only live call site is `memory-service.ts` `saveMemory()`, which writes
+ *   the **`memories`** table. That is all this function protects.
+ *
+ *   This docstring previously claimed "memories table, vault notes, memory_index
+ *   summaries, dream-cycle extracts". The `memory_index` claim was FALSE, and had
+ *   been for the life of the function — `memory_index` is the table every agent
+ *   actually reads and writes, and nothing had ever scanned it.
+ *
+ *   `memory_index` is now covered by `memory/memory-defense.ts`: a synchronous
+ *   PATTERN-based scanner on the store write path. The two are complementary,
+ *   not redundant. This helper catches any broker-held value but costs ~70
+ *   storage reads per call (async — it would ride every assistant turn, which is
+ *   why it is NOT on the index path). memory-defense is free and sync but only
+ *   catches shapes it has a pattern for.
+ *
+ *   Residual gap, stated plainly: a broker-held secret whose value matches no
+ *   memory-defense pattern is still writable to `memory_index`. Closing that is
+ *   Phase 1b.
  *
  * Best-effort: if loading values throws, we return the input unchanged and
  * log a warning rather than blocking the memory write.
