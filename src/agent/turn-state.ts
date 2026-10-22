@@ -30,6 +30,11 @@ export interface TurnState {
   startedAt:       number;                // Date.now()
   lastActivityAt:  number;                // Date.now() of most recent updateActivity()
   currentActivity: string;                // 'thinking' | 'tool: <name>' | 'waiting_llm' | …
+  /**
+   * Date.now() of the one history compaction allowed per registered turn.
+   * undefined until the compactor passes its gate. See isCompactionSafe().
+   */
+  compactionGateUsedAt?: number;
 }
 
 const active = new Map<string, TurnState>();
@@ -80,6 +85,45 @@ export function isTurnFinished(sessionId: string): boolean {
   const s = active.get(sessionId);
   if (!s) return true;            // no active turn → safe to run compactor
   return s.signal !== null;
+}
+
+/**
+ * True when it is safe to splice this session's history array.
+ *
+ * WHY THIS IS NOT isTurnFinished(): the compactor runs ONCE per turn, from the
+ * top of each chatStream* variant — after getOrCreateHistory(), before the
+ * prompt build, before the agent `while` loop. But routes.ts calls startTurn()
+ * before invoking the agent at all, so by the time the compactor asks, a turn
+ * is always registered with signal === null. isTurnFinished() therefore
+ * returned false on every single production call and compaction never ran —
+ * 0 events with a real session_id in hive_mind, against 279 skip lines in three
+ * days. The gate was defending against a mid-loop call site that does not exist.
+ *
+ * What the guard actually needs to prevent is a SECOND splice while the agent
+ * loop holds a reference to the array. So: allow the first compaction of a
+ * registered turn, refuse every later one until the turn is cleared or
+ * restarted. A finished turn, or no turn at all (post-turn callback, Discord
+ * path, diagnostics), stays permitted as before.
+ *
+ * Fails closed: an unrecognised second call is refused, not allowed.
+ */
+export function isCompactionSafe(sessionId: string): boolean {
+  const s = active.get(sessionId);
+  if (!s) return true;                        // no turn → safe (unchanged)
+  if (s.signal !== null) return true;         // turn finished → safe (unchanged)
+  return s.compactionGateUsedAt === undefined; // running → only the first call
+}
+
+/**
+ * Record that the one permitted compaction for this turn has been taken.
+ * Called the moment the compactor passes the gate — NOT on success — because
+ * the hazard is the splice attempt itself, and a pass that produced no plan
+ * must still consume the budget. No-op when no turn is registered.
+ */
+export function markCompactionGateUsed(sessionId: string): void {
+  const s = active.get(sessionId);
+  if (!s) return;
+  s.compactionGateUsedAt = Date.now();
 }
 
 export function getTurnState(sessionId: string): TurnState | undefined {

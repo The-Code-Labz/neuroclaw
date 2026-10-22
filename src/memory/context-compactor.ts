@@ -13,7 +13,7 @@ import { estimateTokens } from '../system/langfuse';
 import { bgChatCompletion } from '../agent/openai-client';
 import { saveSessionSummaryTool } from './memory-tools';
 import { retrieve } from './memory-retriever';
-import { isTurnFinished } from '../agent/turn-state';
+import { isCompactionSafe, markCompactionGateUsed } from '../agent/turn-state';
 
 // ── Model context-window registry ───────────────────────────────────────────
 // Maps model name prefixes → token capacity. Compaction fires at 75% so agents
@@ -385,14 +385,22 @@ export interface MaybeCompactInput {
  */
 export async function maybeCompactHistory(input: MaybeCompactInput): Promise<CompactionPlan | null> {
   if (!config.compaction.enabled) return null;
-  // v3.2: never compact mid-turn. The agent loop bumps turn-state on each
-  // iteration; isTurnFinished() returns true only when the loop has marked
-  // done/paused/stopped (or no turn is registered at all — e.g. when the
-  // post-turn scheduled callback runs after the loop has cleared its entry).
-  if (input.sessionId && !isTurnFinished(input.sessionId)) {
-    logger.debug('compactor: skipped, turn still in progress', { sessionId: input.sessionId });
+  // Never splice a history array the agent loop is already iterating over.
+  //
+  // This used to gate on isTurnFinished(), which deadlocked: routes.ts calls
+  // startTurn() before invoking the agent, and every compaction call site sits
+  // at the TOP of a chatStream* variant — before the loop — so a turn was
+  // always registered and unfinished. Result: compaction never ran in
+  // production (0 hive_mind events carrying a real session_id, 279 skip lines
+  // in three days). isCompactionSafe() permits that first pre-loop call and
+  // refuses every later one, which is the splice the guard actually exists for.
+  if (input.sessionId && !isCompactionSafe(input.sessionId)) {
+    logger.debug('compactor: skipped, compaction already taken this turn', { sessionId: input.sessionId });
     return null;
   }
+  // Consume the per-turn budget on GATE PASS, not on success — a pass that
+  // produces no plan must still block a later mid-loop attempt.
+  if (input.sessionId) markCompactionGateUsed(input.sessionId);
   const { history } = input;
   if (history.length < 2) return null;
 
