@@ -781,7 +781,20 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
       void import('../infra/higgsfield-auth').then(({ primeHiggsfieldConfigured }) => primeHiggsfieldConfigured());
     })
     .catch((err: unknown) => logger.warn('broker: startup key resolution failed', { err: (err as Error).message }))
-    .finally(() => startCatalogRefresh());
+    .finally(() => startCatalogRefresh())
+    // memory-defense: fail at BOOT, not at the first memory write.
+    // getMemoryStore() already refuses to build a guarded store without
+    // MEMORY_DEFENSE_SALT, but it is lazy — and a persistent scanner fault does
+    // not present as an outage, it presents as memory capture silently going
+    // dark, because every consumer catches and degrades. Chained AFTER broker
+    // resolution so a broker-held salt still counts, and outside the .catch()
+    // above so it cannot be downgraded to a warn.
+    .then(() => import('../memory/memory-defense-store')
+      .then(({ assertMemoryDefenseStartup }) => assertMemoryDefenseStartup()))
+    .catch((err: unknown) => {
+      logger.error((err as Error).message);
+      process.exit(1);
+    });
 
   assertKbEmbeddingHealthy(); // fail loud if KB_ENABLED && embeddings off/mismatched (no-op when KB off)
   assertMemoryEmbeddingHealthy(); // fail loud if MEMORY_BACKEND=supabase && embeddings off/mismatched (no-op on sqlite)

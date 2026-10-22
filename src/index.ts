@@ -31,6 +31,20 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
+  // memory-defense: fail at BOOT, not at the first memory write. getMemoryStore()
+  // already refuses to build a guarded store without MEMORY_DEFENSE_SALT, but it
+  // is lazy — and a persistent scanner fault does not present as an outage, it
+  // presents as memory capture silently going dark, because every consumer
+  // catches and degrades. Checked after broker resolution so a broker-held salt
+  // still counts.
+  try {
+    const { assertMemoryDefenseStartup } = await import('./memory/memory-defense-store');
+    await assertMemoryDefenseStartup();
+  } catch (err) {
+    logger.error((err as Error).message);
+    process.exit(1);
+  }
+
   const alfred = getAgentByName('A.S.A.G.I') ?? getAgentByName('Alfred');
   if (!alfred) {
     logger.error('No default agent found in DB \u2014 schema seed may have failed.');

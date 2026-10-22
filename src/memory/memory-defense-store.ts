@@ -188,7 +188,18 @@ export function scanUpdatePatch(id: string, patch: UpdatePatch): UpdatePatch {
  * classified as 'content-write' above but never wired in here would otherwise
  * pass `tsc` and silently write unscanned text.
  */
-export function withMemoryDefense(base: MemoryStore): MemoryStore {
+export function withMemoryDefense(
+  base: MemoryStore,
+  /**
+   * The frozen list the wired key set is checked against. Injectable ONLY so a
+   * test can force a divergence and assert the throw. Without this seam the
+   * enforcement-2 test cannot construct the failure it claims to guard, and
+   * stays green even when the assertion below is deleted outright — A.S.A.G.I
+   * proved exactly that by removing the throw and watching the old test pass.
+   * Production callers must never pass this.
+   */
+  expectedMethods: readonly string[] = CONTENT_WRITE_METHODS,
+): MemoryStore {
   // `async` deliberately, even though the scanner is synchronous. The scanner
   // THROWS on a credential-arm fault (fail-closed), and a method whose declared
   // type is `Promise<T>` must never throw synchronously — a caller using
@@ -204,7 +215,7 @@ export function withMemoryDefense(base: MemoryStore): MemoryStore {
   };
 
   const wired = Object.keys(overrides).sort();
-  const expected = [...CONTENT_WRITE_METHODS];
+  const expected = [...expectedMethods].sort();
   if (wired.length !== expected.length || wired.some((k, i) => k !== expected[i])) {
     throw new Error(
       'memory-defense: decorator key set diverged from CONTENT_WRITE_METHODS — ' +
@@ -214,4 +225,30 @@ export function withMemoryDefense(base: MemoryStore): MemoryStore {
   }
 
   return { ...base, ...overrides };
+}
+
+/**
+ * Validate memory-defense config at STARTUP rather than at first write.
+ *
+ * `getMemoryStore()` already refuses to build a guarded store without a salt,
+ * but it is lazy — on a quiet instance the first memory write can be hours
+ * after boot, and A.S.A.G.I traced what a persistent credential-arm fault
+ * actually looks like downstream: not an outage. Every consumer catches and
+ * degrades (session-archiver stops advancing its watermark, memory-pipeline
+ * routes to the DLQ, dream-cycle's writes stop counting), so a bad salt deploy
+ * presents as memory capture silently going dark, with warn-level logs as the
+ * only trace. No 500s, no crash loop, nothing anyone would notice for a day.
+ *
+ * Hence: fail at boot, where a human is watching. Called from both entry
+ * points AFTER broker secret resolution, so a broker-held salt still counts.
+ */
+export async function assertMemoryDefenseStartup(): Promise<void> {
+  const { config } = await import('../config');
+  const { assertSalt } = await import('./memory-defense');
+  assertSalt({
+    enabled:    config.memory.defenseEnabled,
+    dryRun:     config.memory.defenseDryRun,
+    aggressive: config.memory.defenseAggressive,
+    salt:       config.memory.defenseSalt,
+  });
 }

@@ -52,6 +52,28 @@ export interface DefensePattern {
 const LG = String.raw`(?<![A-Za-z0-9_\-㐀-䶿一-鿿぀-ヿ가-힯])`;
 const RG = String.raw`(?![A-Za-z0-9_\-㐀-䶿一-鿿぀-ヿ가-힯])`;
 
+/**
+ * PATTERN TABLE PROVENANCE — read before interpreting DRY_RUN evidence.
+ *
+ * 22 rows, authored by Jibril and frozen as spec-memory-defense.md v2.1 §1.3.
+ * TWO rows were then changed during implementation, both because they failed the
+ * ReDoS gate in §1.3 — so the live table is NOT byte-identical to the spec, and
+ * a §1.8 rollout reviewer comparing the two should know which rows moved:
+ *
+ *   - `email_address`   gained a left guard over its own local-part class
+ *                       (625ms -> 6.7ms on 1MB; also a correctness fix).
+ *   - `pem_private_key` body tempered with `(?!-----BEGIN )`
+ *                       (585ms -> 2.9ms on 1MB).
+ *
+ * Both were re-verified byte-identical to the originals on real-world inputs,
+ * and Jibril independently reproduced the measurements and swept real 2048-bit
+ * RSA / P-256 keys across pkcs1 and pkcs8 for false negatives (zero) before
+ * signing off. Details in each row's `notes`.
+ *
+ * The `confidence` values are PRIORS, not measured rates. Upstream (Hindsight)
+ * has no confidence field at all — the tiering is ours, and recalibrating it
+ * against the DRY_RUN window is step 3 of the rollout, not an optional polish.
+ */
 export const DEFENSE_PATTERNS: DefensePattern[] = [
   {
     id: 'anthropic_api_key', label: 'Anthropic API key', class: 'CREDENTIAL',

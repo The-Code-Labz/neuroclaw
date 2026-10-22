@@ -181,18 +181,36 @@ test('CONTENT_WRITE_METHODS is exactly the two content writers', () => {
   assert.deepEqual([...CONTENT_WRITE_METHODS], ['indexMemory', 'updateMemory']);
 });
 
-test('withMemoryDefense throws if its key set diverges from the frozen list', () => {
-  // Enforcement 2: simulate a content-write method classified but not wired in.
-  const frozen = CONTENT_WRITE_METHODS as unknown as string[];
-  const original = [...frozen];
-  try {
-    // Object.freeze on an array still allows mutation via a cast in JS only if
-    // not frozen; assert the real guarantee instead — the list IS frozen, so
-    // the divergence path can only be reached by editing the decorator.
-    assert.ok(Object.isFrozen(CONTENT_WRITE_METHODS), 'frozen list is mutable');
-  } finally {
-    assert.deepEqual([...frozen], original);
-  }
+test('the frozen list cannot be mutated at runtime', () => {
+  assert.ok(Object.isFrozen(CONTENT_WRITE_METHODS), 'CONTENT_WRITE_METHODS is mutable');
+});
+
+test('enforcement 2: withMemoryDefense THROWS when its key set diverges', () => {
+  // The previous version of this test only asserted Object.isFrozen, and was
+  // tautological: A.S.A.G.I deleted the wrap-time throw from the decorator
+  // entirely and this test still passed. It guarded nothing.
+  //
+  // Forcing the real divergence needs the expected list to be injectable, so
+  // the decorator takes it as a parameter for exactly this purpose. A method
+  // classified 'content-write' but never wired into the overrides is the
+  // failure being simulated — it passes `tsc` (the name IS classified) and
+  // would silently write unscanned text.
+  const { store } = fakeStore();
+
+  assert.throws(
+    () => withMemoryDefense(store, ['indexMemory', 'updateMemory', 'rewriteSummary']),
+    /key set diverged from CONTENT_WRITE_METHODS/,
+    'a classified-but-unwired content writer did not trip the wrap-time assertion',
+  );
+
+  // And the inverse: a method wired but no longer classified.
+  assert.throws(
+    () => withMemoryDefense(store, ['indexMemory']),
+    /key set diverged from CONTENT_WRITE_METHODS/,
+  );
+
+  // Sanity: the real list must NOT throw, or the check is just broken.
+  assert.doesNotThrow(() => withMemoryDefense(store));
 });
 
 test('enforcement 3 (behavioural): the decorator is not a passthrough', async () => {
