@@ -5904,7 +5904,7 @@ Requires ABACUS_API_KEY in .env.`,
   {
     name:        'run_subtask',
     core:        true,
-    description: 'Spawn a sub-agent for a discrete, independent task. CALL THIS in parallel (multiple times per turn) when your task has independent components across different domains. Sub-agents return structured output (JSON, diffs, summaries) — not prose. Only the primary agent may call this; sub-agents cannot spawn further sub-agents. AUTO-CONTINUATION: when the sub-agent(s) finish you are brought back automatically with the results (unless notify_policy is "never") — so end your turn telling the user you will report back, and never ask them to reply or check in to get the result.',
+    description: 'Spawn a sub-agent for a discrete, independent task. CALL THIS in parallel (multiple times per turn) when your task has independent components across different domains. Sub-agents return structured output (JSON, diffs, summaries) — not prose. Only the primary agent may call this; sub-agents cannot spawn further sub-agents. NEVER use this for SSH/remote-host work, even with agent_name set to a real ssh_enabled specialist — sub-agents spawn at a depth where ssh_run is hard-blocked regardless of persona, so the credential-holding agent\'s own permissions never carry over; use assign_task_to_agent or message_agent to that agent directly instead. AUTO-CONTINUATION: when the sub-agent(s) finish you are brought back automatically with the results (unless notify_policy is "never") — so end your turn telling the user you will report back, and never ask them to reply or check in to get the result.',
     schema: z.object({
       task:          z.string().describe('What the sub-agent should do — be specific and self-contained'),
       context:       z.string().describe('Relevant context the sub-agent needs (max ~2000 tokens). Do NOT paste the full conversation — summarize what matters.'),
@@ -6066,6 +6066,34 @@ Requires ABACUS_API_KEY in .env.`,
         logger.info('run_subtask: auto-granting bash_run on shell-hint match', {
           agentId: ctx.agentId, sessionId: ctx.sessionId, task: args.task.slice(0, 160),
         });
+      }
+      // SSH-intent guard: run_subtask ALWAYS spawns at spawnDepth 1, and
+      // gateSsh() hard-blocks ssh_run/ssh_upload/ssh_download at depth >= 1
+      // unconditionally (no broker identity for a disposable sub-agent to bind
+      // the SSH credential to — intentional, not a bug, so don't try to lift it
+      // here). If the caller named a REAL persistent agent who legitimately has
+      // ssh_enabled=1 on their own row, and the task text signals SSH/remote-host
+      // work, spawning anyway only burns a full sub-agent turn before it hits
+      // that wall and reports back empty-handed — confirmed as a repeat failure
+      // (multiple prior tasks in audit_logs died this exact way). Refuse up
+      // front and point at the dispatch path that actually carries the agent's
+      // real permissions: assign_task_to_agent / message_agent hits their real
+      // agentId at spawnDepth 0, where their own ssh_enabled flag applies.
+      const SSH_INTENT_RE = /\bssh\b|\bscp\b|\bremote\s+(?:host|machine|box|server)\b/i;
+      if (args.agent_name && SSH_INTENT_RE.test(args.task)) {
+        const realAgent = getDb().prepare(
+          `SELECT ssh_enabled, temporary FROM agents WHERE lower(name) = lower(?) AND status = 'active' LIMIT 1`,
+        ).get(args.agent_name) as { ssh_enabled: number; temporary: number } | undefined;
+        if (realAgent && realAgent.temporary === 0 && realAgent.ssh_enabled === 1) {
+          logger.info('run_subtask: refused — ssh-intent task targeting a real ssh_enabled agent by name', {
+            agentId: ctx.agentId, sessionId: ctx.sessionId, targetAgentName: args.agent_name, task: args.task.slice(0, 160),
+          });
+          return {
+            ok:      false,
+            error:   'ssh_blocked_for_subagent',
+            message: `'${args.agent_name}' has ssh_enabled on their own agent record, but run_subtask always spawns a disposable sub-agent at depth 1, which hard-blocks ssh_run/ssh_upload/ssh_download regardless of persona name (no broker identity to bind the SSH credential to — intentional, not a bug). This task reads as needing SSH/remote-host access, so spawning here would just fail the same way. Use assign_task_to_agent (to: "${args.agent_name}", execute_now: true) or message_agent instead — that reaches ${args.agent_name}'s real agent record directly, where ssh_run actually works.`,
+          };
+        }
       }
       const handle = runSubAgentAsync({
         task:                 args.task,
