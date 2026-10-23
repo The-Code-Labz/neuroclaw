@@ -2459,7 +2459,7 @@ Requires VENICE_API_KEY in .env.`,
   // stripped out on 2026-07-27 (commit e23582f6) after repeated failed
   // attempts across weeks; these three wrapper tools were dead code calling a
   // tool that no longer exists on the sidecar. For Gemini/Nano-Banana output
-  // use abacus_image, voidai_image, or voidai_gemini_pro_image instead — all
+  // use abacus_image, voidai_image, voidai_gemini_pro_image, or voidai_nanobanana21_image instead — all
   // direct-API, no browser session required.
   {
     name:        'grok_web_generate_image',
@@ -3786,6 +3786,77 @@ Requires VOIDAI_API_KEY in .env.`,
       };
     },
   },
+  {
+    name:        'voidai_nanobanana21_image',
+    description: `Generate or edit an image via VoidAI's direct API using Nano-Banana 2.1 (gemini-nano-banana-2.1) and display it inline in chat.
+
+operation: "generate" (default, text→image) or "edit" (transform input_image per the prompt). edit REQUIRES input_image (an https URL or base64 data URL).
+
+Direct API — no browser or logged-in web session. This is a newer Gemini image model distinct from the default voidai_image (gemini-3.1-flash-image, "Nano-Banana 2") and from voidai_gemini_pro_image (gemini-3-pro-image) — use this one specifically when you want Nano-Banana 2.1. Params: aspect_ratio (default "1:1"), resolution (STANDARD/2K/4K). Images are posted inline (chat bubble + Discord).
+
+Requires VOIDAI_API_KEY in .env.`,
+    schema: S.voidaiNanoBanana21ImageSchema,
+    shape:  S.voidaiNanoBanana21ImageShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      if (!config.voidai.apiKey) return { ok: false, error: 'VOIDAI_API_KEY is not configured. Set it in .env to use voidai_nanobanana21_image.' };
+
+      const operation = args.operation ?? 'generate';
+      if (operation === 'edit' && !args.input_image?.trim()) {
+        return { ok: false, error: 'operation "edit" requires input_image (an https URL or base64 data URL).' };
+      }
+      let inputImage: string | undefined;
+      if (args.input_image?.trim()) {
+        const resolved = await resolveImageInput(args.input_image, ctx, 'data-url');
+        if (!resolved.ok) return { ok: false, error: resolved.error };
+        inputImage = resolved.value;
+      }
+
+      let result: Awaited<ReturnType<typeof generateVoidaiImage>>;
+      try {
+        result = await generateVoidaiImage({
+          operation,
+          prompt,
+          inputImage,
+          aspectRatio: args.aspect_ratio?.trim() || undefined,
+          resolution:  args.resolution,
+          model:       'gemini-nano-banana-2.1',
+        });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const allowedMimes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+      const normalizeMime = (m: string): string => {
+        const lower = (m || '').toLowerCase();
+        if (lower === 'image/jpg') return 'image/jpeg';
+        return allowedMimes.has(lower) ? lower : 'image/png';
+      };
+
+      const delivered: string[] = [];
+      const attempts: unknown[] = [];
+      for (const item of result.items) {
+        const res = await deliverAndArchive(
+          { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
+          ctx,
+          { source: 'voidai_nanobanana21_image', prompt, model: result.model },
+        );
+        attempts.push(res);
+        if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
+      }
+      logHive('tool_result', `voidai_nanobanana21_image[${operation}] ${result.model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model: result.model, operation }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      if (delivered.length === 0) return deliveryFailedResult('VoidAI produced image(s)', attempts);
+      return {
+        ok: true,
+        model: result.model,
+        operation,
+        urls: delivered,
+        usage: result.usage,
+        instructions: 'Image(s) already delivered inline. Reference them in your reply; the markdown was returned by send_image_to_user.',
+      };
+    },
+  },
   // ── Curated image wrappers (Option B, per-agent-image-tools-spec.md) ──────
   // First-class native ToolDefs proxying to the MCP image servers. core:false —
   // they ship upfront only for agents whose extra_core_tools allowlist includes
@@ -3845,7 +3916,7 @@ quality "standard" (default) = grok-imagine-image, "hd" = grok-imagine-image-qua
   // NOTE: gemini_image_generate / gemini_image_edit removed 2026-08-09 —
   // see the gemini_web_generate_image removal note above. Same dead
   // sidecar handlers, same fix: use abacus_image / voidai_image /
-  // voidai_gemini_pro_image instead.
+  // voidai_gemini_pro_image / voidai_nanobanana21_image instead.
   // NOTE: abacus_video was removed — Abacus's RouteLLM API only supports
   // text/image/audio modalities via /v1/chat/completions. Video model ids
   // (sora, veo3, kling_*) appear in /v1/models but are NOT invocable here

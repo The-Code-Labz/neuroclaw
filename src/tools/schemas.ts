@@ -1215,6 +1215,23 @@ export const voidaiGeminiProImageShape = {
 };
 export const voidaiGeminiProImageSchema = z.object(voidaiGeminiProImageShape);
 
+// ── VoidAI Nano-Banana 2.1 image tool (gemini-nano-banana-2.1) ───────────────
+// Thin dedicated peer of voidai_image/voidai_gemini_pro_image that pins the
+// newer Nano-Banana 2.1 model id, so it's a first-class, discoverable-by-name
+// registry citizen instead of a "pass the magic model string" override on
+// voidai_image. Live-verified against VoidAI's chat/completions image
+// extension 2026-10-22 (real image returned).
+export const voidaiNanoBanana21ImageShape = {
+  prompt:       z.string().describe('Text describing the image to generate, or the edit instruction to apply to input_image.'),
+  operation:    z.enum(['generate', 'edit']).optional().describe("Default 'generate' (text→image). 'edit' transforms input_image per the prompt and REQUIRES input_image."),
+  input_image:  z.string().optional().describe('For edit: the source image. Accepts an https URL, a session upload id (from list_uploads), a local file path, a base64 string, or a "data:image/...;base64," URI. PREFER the upload id or file path for local images — read server-side, never inlined into your context. Ignored for generate.'),
+  aspect_ratio: z.string().optional().describe('Aspect ratio, e.g. "1:1", "16:9", "2:3", "3:4". Default "1:1".'),
+  resolution:   z.enum(['STANDARD', '2K', '4K']).optional().describe('Output resolution. STANDARD≈1K (default), plus 2K and 4K.'),
+  alt:          z.string().optional().describe('Alt text for the displayed image. Defaults to the prompt.'),
+  caption:      z.string().optional().describe('Optional caption shown below the image.'),
+};
+export const voidaiNanoBanana21ImageSchema = z.object(voidaiNanoBanana21ImageShape);
+
 // abacusVideoShape removed — Abacus RouteLLM has no video generation endpoint
 // (see note in registry.ts). Re-add if/when a real video API ships.
 
