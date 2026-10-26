@@ -16,6 +16,13 @@ export interface RetrievalHit {
   score:    number;             // composite 0–1
   agent_id?: string | null;
   memory_id?: string;
+  /**
+   * Present ONLY on a superseded row surfaced by a history-mode query (vault
+   * integrity P0, change 3). Absent on every normal hit, so this costs zero
+   * tokens on the default path — which is why it is an optional named field
+   * rather than a widened row (see the note below).
+   */
+  status?: 'superseded';
   // NOTE: there is deliberately NO per-hit `raw` DB row here. It used to carry
   // a full memory_index row per hit and had ZERO consumers anywhere in src/
   // (grep-verified 2026-09-26) while `search_memory` is COMPRESSION_EXEMPT —
@@ -170,6 +177,91 @@ export function affinityMultiplier(
   return m;
 }
 
+/* ──────────────────────── supersede exclusion (P0 change 3) ──────────────── */
+
+/**
+ * Queries that WANT the retired rows. A fixed bug must not resurface as an open
+ * one on a normal question, but "has this ever broken before" is a legitimate
+ * question whose answer is exactly the superseded history.
+ *
+ * Word-boundary matched. `was .* ever` is phrase-matched rather than keyed on a
+ * bare "was", which would make half of all English history-mode.
+ */
+const HISTORY_PATTERNS: readonly RegExp[] = Object.freeze([
+  /\bhistory\b/i, /\bhistorical\b/i, /\btimeline\b/i, /\bpreviously\b/i,
+  /\bused to\b/i, /\bwas\s+(?:this|that|it)\s+ever\b/i, /\bever\s+been\b/i,
+  /\bsuperseded\b/i, /\bbefore the fix\b/i,
+]);
+
+export function isHistoryQuery(query: string): boolean {
+  const q = query ?? '';
+  return HISTORY_PATTERNS.some((re) => re.test(q));
+}
+
+/**
+ * Superseded ids, cached briefly.
+ *
+ * A supersede is a rare, deliberate event (a fix landing), so this set is tiny
+ * and nearly static — but recall runs on every turn, and an extra round-trip
+ * per turn to re-read a handful of ids would be pure waste. 60s is short enough
+ * that a freshly-landed supersede takes effect within a minute, which is well
+ * inside the window that matters for "the bug is fixed, stop telling people it
+ * is open".
+ *
+ * Fails OPEN by construction: the adapters return [] when the column does not
+ * exist, so an un-migrated instance gets un-filtered recall rather than empty
+ * recall. Degraded, never dark.
+ */
+const SUPERSEDED_CACHE_TTL_MS = 60_000;
+const SUPERSEDED_FETCH_LIMIT  = 5_000;
+let _supersededCache: { ids: Set<string>; ts: number } | null = null;
+
+async function supersededIds(store: Awaited<ReturnType<typeof getMemoryStore>>): Promise<Set<string>> {
+  if (_supersededCache && Date.now() - _supersededCache.ts < SUPERSEDED_CACHE_TTL_MS) {
+    return _supersededCache.ids;
+  }
+  try {
+    const ids = new Set(await store.listSupersededIds(SUPERSEDED_FETCH_LIMIT));
+    _supersededCache = { ids, ts: Date.now() };
+    return ids;
+  } catch {
+    // Never let the exclusion filter be the reason recall fails.
+    return _supersededCache?.ids ?? new Set<string>();
+  }
+}
+
+/** Test seam / post-supersede invalidation. */
+export function resetSupersededCache(): void { _supersededCache = null; }
+
+/**
+ * Drop (or, in history mode, label) superseded hits.
+ *
+ * Mutates `merged` in place and returns the number of hits affected. Pure apart
+ * from that — exported because this is the behaviour the spec's test plan pins,
+ * and the alternative (driving it through `retrieve()`) needs a live store, an
+ * embedding provider and process-wide module state, which is how a test ends up
+ * asserting on its own mocks instead of on the filter.
+ */
+export function applySupersedeFilter(
+  merged: Map<string, RetrievalHit>,
+  retired: Set<string>,
+  history: boolean,
+): number {
+  if (retired.size === 0) return 0;
+  let touched = 0;
+  for (const [id, hit] of merged) {
+    if (!retired.has(id)) continue;
+    touched++;
+    // History mode KEEPS the row but LABELS it, so a caller asking about the
+    // past can tell "this was true once" from "this is true now". The label is
+    // the point — an unlabelled superseded row in a history answer is the same
+    // confusion as one in a normal answer.
+    if (history) merged.set(id, { ...hit, status: 'superseded' });
+    else merged.delete(id);
+  }
+  return touched;
+}
+
 async function searchStore(
   query: string,
   limit: number,
@@ -273,6 +365,21 @@ async function searchStore(
       continue;
     }
     merged.set(r.id, rowToHit(r, source, scored));
+  }
+
+  // ── P0 change 3: supersede exclusion ──────────────────────────────────────
+  //
+  // Applied to the MERGED set, before ranking and before MMR selection. That
+  // position matters: filtering after selection would let a superseded row
+  // consume one of the `limit` slots and then vanish, silently returning fewer
+  // results than asked for — and on a top-1 question, returning nothing at all
+  // where a live answer existed one rank down.
+  //
+  // Both passes are covered here, which is the whole reason this lives in the
+  // retriever rather than in the supabase RPC: the lexical pass never goes
+  // through match_memories, and sqlite never goes through it at all.
+  if (config.memory.supersedeExclude && merged.size > 0) {
+    applySupersedeFilter(merged, await supersededIds(store), isHistoryQuery(query));
   }
 
   // D7 — relevance order first (that stays the contract), then diversify the

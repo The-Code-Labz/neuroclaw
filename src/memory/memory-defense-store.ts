@@ -42,12 +42,25 @@ const METHOD_CLASS = {
   // sibling tables. Out of Phase 1 scope — named here so the omission is a
   // decision on the record rather than an oversight.
   attachMemoryGraph:          'other',
+  // ── vault integrity P0 (2026-10-25) — mutating, no agent-authored text ──
+  // `reinforceMemory` writes an integer and a timestamp. `linkSupersede` writes
+  // two foreign keys. `markDegraded` writes a type plus a `degraded_reason`
+  // string that the weekly audit GENERATES from a failed source check — it is
+  // machine-composed from a config key or file path, never agent prose, so
+  // there is no credential or PII surface for the scanner to protect. If a
+  // future change ever lets a caller supply that reason text, this entry must
+  // move up to 'content-write'.
+  reinforceMemory:            'other',
+  linkSupersede:              'other',
+  markDegraded:               'other',
   // ── reads ──
   getMemoryIndexById:         'other',
   searchMemoryIndex:          'other',
   listEmbeddedMemoryIndex:    'other',
   listMemoryIndex:            'other',
   matchByVector:              'other',
+  listSupersededIds:          'other',
+  listIntegrityAuditRows:     'other',
   findDuplicateId:            'other',
   getStats:                   'other',
   countByType:                'other',

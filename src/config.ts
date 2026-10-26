@@ -338,6 +338,67 @@ export const config = {
       // brute-force oracle against short matches. Store resolution throws if
       // this is missing while enabled.
       defenseSalt:         process.env.MEMORY_DEFENSE_SALT?.trim() || undefined,
+      // ── vault integrity P0 (2026-10-25): claim-level dedup + verifiability
+      // gate. See docs/specs/2026-10-25-memory-vault-integrity-p0.md and
+      // memory/memory-integrity-store.ts.
+      //
+      // TWO booleans, mirroring the defense module's enabled/dryRun pair rather
+      // than inventing a third convention:
+      //   dedupEnabled=false  → guard does not run at all (kill switch).
+      //   dedupEnforce=false  → SHADOW: the decision is computed and logged but
+      //                         every write still inserts. This is how the live
+      //                         similarity distribution gets measured, and it is
+      //                         the shipping default because the 0.92/0.80
+      //                         thresholds are placeholders until calibrated
+      //                         against the dream-cycle Jaccard corpus
+      //                         (dream-cycle.ts:514, DEDUP_JACCARD = 0.65).
+      // Enabling enforcement before that calibration would start SUPPRESSING
+      // real writes on numbers nobody has validated.
+      dedupEnabled:        (process.env.MEMORY_DEDUP_ENABLED ?? 'true').trim().toLowerCase() !== 'false',
+      dedupEnforce:        (process.env.MEMORY_DEDUP_ENFORCE ?? 'false').trim().toLowerCase() === 'true',
+      dedupThresholdHigh:  Math.max(0, Math.min(1, parseFloat(process.env.MEMORY_DEDUP_THRESHOLD_HIGH ?? '0.92'))),
+      dedupThresholdLink:  Math.max(0, Math.min(1, parseFloat(process.env.MEMORY_DEDUP_THRESHOLD_LINK ?? '0.80'))),
+      // Nearest-neighbour fetch width for the dedup probe. 5 per the spec.
+      dedupNeighbors:      Math.max(1, parseInt(process.env.MEMORY_DEDUP_NEIGHBORS ?? '5', 10)),
+      // The Type Guard has no thresholds to calibrate — it is deterministic
+      // lexical logic plus an existence check — so unlike dedup it ships ON.
+      // The flag exists for incident rollback, not for a rollout ramp.
+      typeGuardEnforce:    (process.env.MEMORY_TYPE_GUARD_ENFORCE ?? 'true').trim().toLowerCase() !== 'false',
+      // Exclude superseded rows from default recall (change 3). On by default:
+      // a fixed bug resurfacing as an open one is the incident this closes.
+      supersedeExclude:    (process.env.MEMORY_SUPERSEDE_EXCLUDE ?? 'true').trim().toLowerCase() !== 'false',
+    };
+  },
+  get memoryIntegrity() {
+    return {
+      // Weekly re-confirmation of decay-exempt rows (change 4). Ships ENABLED
+      // but see `auditEnforce` — the first week is log-only by design.
+      auditEnabled:      (process.env.MEMORY_INTEGRITY_AUDIT_ENABLED ?? 'true').trim().toLowerCase() !== 'false',
+      // Log-only until a dry-run week has been reviewed. When false the audit
+      // records pass/fail to memory_integrity_log and downgrades NOTHING, so the
+      // 3-strike counter can be inspected before it starts rewriting types.
+      auditEnforce:      (process.env.MEMORY_INTEGRITY_AUDIT_ENFORCE ?? 'false').trim().toLowerCase() === 'true',
+      // Day of week (0=Sun) + HH:MM. The spec quotes cron "0 3 * * 1"; this
+      // runner is a plain setTimeout loop (read-mostly, idempotent, no job_queue
+      // row needed), so the schedule is expressed in the two fields it needs
+      // rather than by pulling a cron parser onto the path.
+      auditDayOfWeek:    Math.max(0, Math.min(6, parseInt(process.env.MEMORY_INTEGRITY_AUDIT_DOW ?? '1', 10))),
+      auditRunTime:      process.env.MEMORY_INTEGRITY_AUDIT_TIME?.trim() || '03:00',
+      // Consecutive weekly failures before a decay-exempt row is downgraded.
+      auditStrikes:      Math.max(1, parseInt(process.env.MEMORY_INTEGRITY_AUDIT_STRIKES ?? '3', 10)),
+      // Only re-check rows older than this. Rows flagged
+      // unverified_architecture_claim bypass it and are checked from day 1.
+      auditMinAgeDays:   Math.max(0, parseInt(process.env.MEMORY_INTEGRITY_AUDIT_MIN_AGE_DAYS ?? '30', 10)),
+      // Per-run row cap. A bound, not a target: the audit must never become the
+      // reason a deploy is slow, and an unbounded scan over a 28k-row corpus
+      // with a growing permanent tier is how that happens.
+      auditMaxRows:      Math.max(1, parseInt(process.env.MEMORY_INTEGRITY_AUDIT_MAX_ROWS ?? '2000', 10)),
+      // Fraction of checked rows failing in ONE run that counts as a
+      // mass-degradation event. A refactor landing looks exactly like this, and
+      // the right response is a batch vault update, not silently decaying a few
+      // hundred true procedures.
+      massDegradationRatio: Math.max(0, Math.min(1, parseFloat(process.env.MEMORY_INTEGRITY_MASS_DEGRADE_RATIO ?? '0.25'))),
+      massDegradationMin:   Math.max(1, parseInt(process.env.MEMORY_INTEGRITY_MASS_DEGRADE_MIN ?? '10', 10)),
     };
   },
   get curator() {

@@ -38,7 +38,7 @@ import { boundErrorText } from '../utils/bound-error-text';
 import { escapeHtmlText } from '../skills/canvas/srcdoc';
 import { getMemories, saveMemory } from '../memory/memory-service';
 import { getMemoryStore } from '../memory/memory-store';
-import { searchMemoriesReadOnly } from '../memory/memory-retriever';
+import { searchMemoriesReadOnly, resetSupersededCache } from '../memory/memory-retriever';
 import { buildMemoryGraph, MAX_GRAPH_NODES } from '../memory/memory-graph';
 import {
   startImport, cancelImport, importEvents,
@@ -4724,6 +4724,67 @@ except Exception as e:
          AND created_at > datetime('now','-1 day')
     `).get() as { n: number }).n;
     return c.json({ total, byType, lastHour, lastDay, cappedHour, compactedDay });
+  });
+
+  /**
+   * POST /api/memory/supersede — link a stale memory to the one that replaces it.
+   * Vault integrity P0, change 3. Body: { old_id, new_id, reason }.
+   *
+   * THE FIX-LANDING CONVENTION. When a fix ships, the agent that confirms it
+   * calls this to link bug-memory → fix-memory. Before this existed the only
+   * available move was to hand-write a tombstone memory and hope retrieval
+   * ranked it above the stale row — which is a lottery, and one we lost: a
+   * fixed bug was retrieved as open and nearly got a duplicate report filed.
+   */
+  app.post('/api/memory/supersede', async (c) => {
+    let body: { old_id?: unknown; new_id?: unknown; reason?: unknown };
+    try { body = await c.req.json(); } catch { return c.json({ error: 'invalid JSON body' }, 400); }
+
+    const oldId  = typeof body.old_id === 'string' ? body.old_id.trim() : '';
+    const newId  = typeof body.new_id === 'string' ? body.new_id.trim() : '';
+    const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+
+    if (!oldId || !newId) return c.json({ error: 'old_id and new_id are required' }, 400);
+    // Self-supersede would make a row invisible to default recall with itself
+    // named as the replacement — unrecoverable through this API, since the
+    // replacement it points at is the hidden row.
+    if (oldId === newId)  return c.json({ error: 'old_id and new_id must differ' }, 400);
+
+    const store = await getMemoryStore();
+    // Resolve BOTH rows before mutating. The adapters also refuse a link to a
+    // nonexistent id, but checking here is what lets us answer 404 with WHICH
+    // id was wrong instead of a bare "false" the caller cannot act on.
+    const [oldRow, newRow] = await Promise.all([
+      store.getMemoryIndexById(oldId),
+      store.getMemoryIndexById(newId),
+    ]);
+    if (!oldRow) return c.json({ error: `old_id not found: ${oldId}` }, 404);
+    if (!newRow) return c.json({ error: `new_id not found: ${newId}` }, 404);
+
+    const ok = await store.linkSupersede(oldId, newId);
+    if (!ok) return c.json({ error: 'supersede link failed — see server logs' }, 500);
+
+    // Audit row, per spec. logAudit is the existing append-only trail; the
+    // reason is operator-supplied text and belongs on the record.
+    try {
+      const { logAudit } = await import('../db');
+      logAudit('memory_superseded', 'memory_index', oldId, {
+        new_id: newId, reason: reason || null,
+        old_title: oldRow.title, new_title: newRow.title,
+      });
+    } catch { /* best-effort — the link already landed */ }
+
+    // Drop the retriever's 60s cache so the stale row stops being recalled NOW
+    // rather than up to a minute from now. A fix landing is exactly the moment
+    // someone is likely to ask about it.
+    resetSupersededCache();
+
+    return c.json({
+      ok: true,
+      superseded: { id: oldId, title: oldRow.title },
+      replacement: { id: newId, title: newRow.title },
+      reason: reason || null,
+    });
   });
 
   // ── Memory Import ──────────────────────────────────────────────────────────

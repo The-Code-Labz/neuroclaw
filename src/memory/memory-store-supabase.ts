@@ -115,17 +115,70 @@ export function sanitizeLexicalQuery(raw: string, maxChars: number): { q: string
   return { q: (lastSpace > 0 ? cut.slice(0, lastSpace) : cut).trim(), truncated: true };
 }
 
+/**
+ * Has this instance's `memory_index` got the vault-integrity columns yet?
+ *
+ * The supabase half of that migration (sql/2026-10-25-memory-integrity-p0.sql)
+ * is a MANUAL SQL-editor paste — this project exposes no exec_sql/migration RPC
+ * (see hydrateCreatedAt above for the same constraint). So a code deploy can
+ * and will land before the DDL does, and `indexMemory` is the one method here
+ * that THROWS rather than fail-softs: sending a column that does not exist yet
+ * would turn every memory write in the fleet into an error until someone pastes
+ * SQL.
+ *
+ * Latched to false on the first 42703 ("column does not exist"), after which the
+ * integrity fields are dropped from the payload and writes continue unstamped.
+ * `resetIntegrityColumnProbe()` clears it once the DDL lands (or just restart).
+ */
+let _integrityColumns = true;
+
+/** Does this PostgREST error mean "that column isn't there"? */
+function isMissingColumnError(err: { code?: string; message?: string } | null): boolean {
+  if (!err) return false;
+  if (err.code === '42703') return true;
+  const m = (err.message ?? '').toLowerCase();
+  return m.includes('could not find') || m.includes('does not exist') || m.includes('unknown column');
+}
+
+/** Test seam / post-migration re-probe. */
+export function resetIntegrityColumnProbe(): void { _integrityColumns = true; }
+
 export const supabaseStore: MemoryStore = {
   async indexMemory(input: MemoryIndexInput): Promise<MemoryIndexRow> {
     const id = randomUUID();
     const sb = getSupabase();
-    const insert = {
+    const base = {
       id, type: input.type, title: input.title, summary: input.summary ?? null,
       tags: input.tags ?? [],                       // jsonb array
       importance: input.importance ?? 0.5, salience: input.salience ?? 0.5,
       agent_id: input.agent_id ?? null, session_id: input.session_id ?? null,
     };
-    const { data, error } = await sb.from('memory_index').insert(insert).select(COLS).single();
+    // Written in THIS insert, not a follow-up update: a row that is live and
+    // retrievable but not yet stamped is, on the `procedural` path, a
+    // decay-exempt unverified claim — the exact hole the Type Guard closes.
+    const integrity = {
+      verified_source: input.verified_source ?? null,
+      // Stamped only when a source actually resolved, so null reads as "never
+      // verified" rather than "verified at an unknown time".
+      verified_at: input.verified_source ? new Date().toISOString() : null,
+      unverified_architecture_claim: input.unverified_architecture_claim ?? false,
+      related_claim_ids: input.related_claim_ids?.length ? input.related_claim_ids : null,
+      degraded_reason: input.degraded_reason ?? null,
+    };
+
+    let { data, error } = _integrityColumns
+      ? await sb.from('memory_index').insert({ ...base, ...integrity }).select(COLS).single()
+      : await sb.from('memory_index').insert(base).select(COLS).single();
+
+    if (error && _integrityColumns && isMissingColumnError(error)) {
+      _integrityColumns = false;
+      logger.warn(
+        'mem: memory_index is missing the vault-integrity columns — writes will continue UNSTAMPED. ' +
+        'Apply sql/2026-10-25-memory-integrity-p0.sql, then restart.',
+        { err: error.message },
+      );
+      ({ data, error } = await sb.from('memory_index').insert(base).select(COLS).single());
+    }
     if (error) throw new Error(`mem insert: ${error.message}`);
     // Lazy embedding via the job queue (target=memory → pinned 1536 vector).
     const embedSource = (input.summary ?? input.title ?? '').trim();
@@ -167,6 +220,74 @@ export const supabaseStore: MemoryStore = {
   async touchMemoryAccess(id): Promise<void> {
     const { error } = await getSupabase().from('memory_index').update({ last_accessed: new Date().toISOString() }).eq('id', id);
     if (error) logger.warn('mem: touchMemoryAccess failed', { id, err: error.message });
+  },
+
+  // ── vault integrity P0 (2026-10-25) ───────────────────────────────────────
+
+  async reinforceMemory(id): Promise<void> {
+    // Read-modify-write, because PostgREST cannot express `col = col + 1`.
+    // NOT a correctness problem here: `access_count` is a reinforcement SIGNAL,
+    // not a ledger. The worst case under concurrency is two simultaneous
+    // reinforcements of the same claim recording one increment — which
+    // understates corroboration by one and changes no decision. Taking a
+    // transaction (an RPC round-trip) to protect a soft counter would cost more
+    // than the inaccuracy. COALESCE-equivalent null handling: rows predating
+    // the migration read null, and null+1 must not become NaN.
+    const sb = getSupabase();
+    const { data, error: readErr } = await sb.from('memory_index')
+      .select('access_count').eq('id', id).maybeSingle();
+    if (readErr) { logger.warn('mem: reinforceMemory read failed', { id, err: readErr.message }); return; }
+    const current = Number((data as { access_count?: unknown } | null)?.access_count ?? 0);
+    const next = (Number.isFinite(current) ? current : 0) + 1;
+
+    const { error } = await sb.from('memory_index')
+      .update({ access_count: next, last_accessed: new Date().toISOString() }).eq('id', id);
+    if (error) logger.warn('mem: reinforceMemory failed', { id, err: error.message });
+  },
+
+  async linkSupersede(oldId, newId): Promise<boolean> {
+    if (!oldId || !newId || oldId === newId) return false;
+    const sb = getSupabase();
+    // Two statements, because PostgREST has no multi-row transaction. The
+    // FORWARD half goes first and is the one that actually changes behaviour
+    // (it hides the stale row from recall). If the back-link then fails we
+    // report FALSE and log loudly: the caller must not record a supersede it
+    // cannot prove, and a set-forward/unset-back row is still SAFE — the stale
+    // memory is suppressed, it merely lacks a pointer to its replacement.
+    // The reverse order would be the dangerous one.
+    const { error: fwd } = await sb.from('memory_index')
+      .update({ superseded_by_id: newId }).eq('id', oldId);
+    if (fwd) { logger.warn('mem: linkSupersede forward failed', { oldId, newId, err: fwd.message }); return false; }
+
+    const { error: back } = await sb.from('memory_index')
+      .update({ supersedes_id: oldId }).eq('id', newId);
+    if (back) {
+      logger.warn('mem: linkSupersede back-link failed — old row IS suppressed but unlinked', {
+        oldId, newId, err: back.message,
+      });
+      return false;
+    }
+    return true;
+  },
+
+  async markDegraded(id, reason, newType): Promise<void> {
+    const { error } = await getSupabase().from('memory_index')
+      .update({ type: newType, degraded_reason: reason }).eq('id', id);
+    if (error) logger.warn('mem: markDegraded failed', { id, err: error.message });
+  },
+
+  async listSupersededIds(limit): Promise<string[]> {
+    const { data, error } = await getSupabase().from('memory_index')
+      .select('id').not('superseded_by_id', 'is', null).limit(limit);
+    if (error) {
+      // Column absent (migration not pasted yet) — fail OPEN. Un-filtered
+      // recall is a degradation; throwing would take recall down entirely.
+      if (!isMissingColumnError(error)) {
+        logger.warn('mem: listSupersededIds failed', { err: error.message });
+      }
+      return [];
+    }
+    return (data ?? []).map((r: Record<string, unknown>) => r.id as string);
   },
 
   async detachSession(sessionId): Promise<void> {
@@ -241,6 +362,40 @@ export const supabaseStore: MemoryStore = {
         .filter((r: { similarity: number }) => r.similarity >= 0.30)   // parity with sqlite cosine threshold
         .slice(0, limit);
     } catch (err) { logger.warn('mem: matchByVector threw', { err: (err as Error).message }); return []; }
+  },
+
+  async listIntegrityAuditRows(limit): Promise<MemoryIndexRow[]> {
+    // Oldest first — the audit filters on AGE, so newest-first would examine
+    // exactly the rows that cannot qualify.
+    const { data, error } = await getSupabase().from('memory_index')
+      .select(`${COLS}, verified_source, verified_at, unverified_architecture_claim, degraded_reason, access_count, superseded_by_id`)
+      .or('type.in.(procedural,preference),unverified_architecture_claim.is.true')
+      .order('created_at', { ascending: true })
+      .limit(limit);
+    if (error) {
+      if (!isMissingColumnError(error)) {
+        logger.warn('mem: listIntegrityAuditRows failed', { err: error.message });
+      }
+      return [];   // migration not applied → audit no-ops
+    }
+    // Explicit field-by-field projection, NOT `{ ...toRow(raw), ...raw }`.
+    // Spreading the raw row last would put supabase's native representations
+    // back on top of toRow's coercions — `tags` would revert from the JSON
+    // STRING that MemoryIndexRow declares to a jsonb array, and every consumer
+    // doing JSON.parse(row.tags) would break on a type the compiler still
+    // believes is `string | null`.
+    return (data ?? []).map((r) => {
+      const raw = r as Record<string, unknown>;
+      return {
+        ...toRow(raw),
+        verified_source:               (raw.verified_source as string | null) ?? null,
+        verified_at:                   (raw.verified_at as string | null) ?? null,
+        unverified_architecture_claim: raw.unverified_architecture_claim ?? false,
+        degraded_reason:               (raw.degraded_reason as string | null) ?? null,
+        access_count:                  raw.access_count == null ? null : Number(raw.access_count),
+        superseded_by_id:              (raw.superseded_by_id as string | null) ?? null,
+      };
+    });
   },
 
   async findDuplicateId(opts): Promise<string | null> {

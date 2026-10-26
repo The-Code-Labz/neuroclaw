@@ -25,10 +25,17 @@ export const sqliteStore: MemoryStore = {
   async indexMemory(input: MemoryIndexInput): Promise<MemoryIndexRow> {
     const id = randomUUID();
     const db = getDb();
+    // The three integrity columns are written in THIS insert, not a follow-up
+    // update: a row that is live and retrievable but not yet stamped is, on the
+    // `procedural` path, a decay-exempt unverified claim — the exact hole the
+    // Type Guard exists to close. No window, by construction.
     db.prepare(`
       INSERT INTO memory_index (id, type, title, summary, tags, importance, salience,
-                                agent_id, session_id, vault_note_id, vault_path)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                agent_id, session_id, vault_note_id, vault_path,
+                                verified_source, verified_at,
+                                unverified_architecture_claim, related_claim_ids,
+                                degraded_reason)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       input.type,
@@ -41,6 +48,13 @@ export const sqliteStore: MemoryStore = {
       input.session_id    ?? null,
       input.vault_note_id ?? null,
       input.vault_path    ?? null,
+      input.verified_source ?? null,
+      // verified_at is stamped only when a source actually resolved, so a null
+      // here is "never verified" rather than "verified at an unknown time".
+      input.verified_source ? new Date().toISOString() : null,
+      input.unverified_architecture_claim ? 1 : 0,          // no boolean in sqlite
+      input.related_claim_ids?.length ? JSON.stringify(input.related_claim_ids) : null,
+      input.degraded_reason ?? null,
     );
     logAudit('memory_indexed', 'memory_index', id, { type: input.type, title: input.title });
 
@@ -83,6 +97,45 @@ export const sqliteStore: MemoryStore = {
 
   async touchMemoryAccess(id): Promise<void> {
     getDb().prepare(`UPDATE memory_index SET last_accessed = datetime('now') WHERE id = ?`).run(id);
+  },
+
+  // ── vault integrity P0 (2026-10-25) ───────────────────────────────────────
+
+  async reinforceMemory(id): Promise<void> {
+    // COALESCE, not a bare +1: `access_count` arrived by ALTER TABLE, so every
+    // row that predates the migration holds NULL, and `NULL + 1` is NULL in
+    // SQL. Without this the counter would stay permanently null on exactly the
+    // oldest rows — the ones most likely to be reinforcement targets.
+    getDb().prepare(`
+      UPDATE memory_index
+         SET access_count  = COALESCE(access_count, 0) + 1,
+             last_accessed = datetime('now')
+       WHERE id = ?
+    `).run(id);
+  },
+
+  async linkSupersede(oldId, newId): Promise<boolean> {
+    if (!oldId || !newId || oldId === newId) return false;
+    const db = getDb();
+    // Both halves in ONE transaction. A half-written link is worse than none:
+    // `superseded_by_id` set without `supersedes_id` hides the old row from
+    // recall with no trail back to what replaced it, and the reverse leaves the
+    // stale row fully retrievable while reporting success.
+    const tx = db.transaction((o: string, n: string) => {
+      const a = db.prepare('UPDATE memory_index SET superseded_by_id = ? WHERE id = ?').run(n, o);
+      const b = db.prepare('UPDATE memory_index SET supersedes_id    = ? WHERE id = ?').run(o, n);
+      if (a.changes === 0 || b.changes === 0) throw new Error('supersede: one or both ids do not exist');
+      return true;
+    });
+    try { return tx(oldId, newId); }
+    catch { return false; }
+  },
+
+  async markDegraded(id, reason, newType): Promise<void> {
+    getDb().prepare(`
+      UPDATE memory_index SET type = ?, degraded_reason = ? WHERE id = ?
+    `).run(newType, reason, id);
+    logAudit('memory_degraded', 'memory_index', id, { newType, reason });
   },
 
   async detachSession(sessionId): Promise<void> {
@@ -192,6 +245,38 @@ export const sqliteStore: MemoryStore = {
     }
     scored.sort((a, b) => b.similarity - a.similarity);
     return scored.slice(0, limit);
+  },
+
+  async listSupersededIds(limit): Promise<string[]> {
+    try {
+      const rows = getDb().prepare(`
+        SELECT id FROM memory_index WHERE superseded_by_id IS NOT NULL LIMIT ?
+      `).all(limit) as Array<{ id: string }>;
+      return rows.map(r => r.id);
+    } catch {
+      // Column absent (migration not yet run) — fail OPEN. Un-filtered recall
+      // is a degradation; an exception here would propagate into retrieve() and
+      // take recall down entirely.
+      return [];
+    }
+  },
+
+  async listIntegrityAuditRows(limit): Promise<MemoryIndexRow[]> {
+    try {
+      // Oldest first: the audit filters on AGE (>= 30 days), so fetching the
+      // NEWEST n rows and then asking which are old is the classic inversion —
+      // it would examine exactly the rows that cannot qualify. Same trap
+      // documented on listMemoryIndex's `order` option.
+      return getDb().prepare(`
+        SELECT * FROM memory_index
+        WHERE type IN ('procedural', 'preference')
+           OR unverified_architecture_claim = 1
+        ORDER BY created_at ASC
+        LIMIT ?
+      `).all(limit) as MemoryIndexRow[];
+    } catch {
+      return [];   // column absent → audit no-ops rather than throwing
+    }
   },
 
   async findDuplicateId(opts): Promise<string | null> {

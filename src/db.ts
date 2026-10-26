@@ -1008,6 +1008,58 @@ export function runMigrations(database: Database.Database): void {
     // Float32 BLOB; embedding_model lets us re-embed when the model changes.
     'ALTER TABLE memory_index ADD COLUMN embedding BLOB',
     'ALTER TABLE memory_index ADD COLUMN embedding_model TEXT',
+    // ── vault integrity P0 (2026-10-25) — docs/specs/2026-10-25-memory-vault-integrity-p0.md
+    // The sqlite half of the consolidated migration. The supabase half is
+    // sql/2026-10-25-memory-integrity-p0.sql (manual paste — this project
+    // exposes no exec_sql RPC). KEEP THE TWO IN STEP: the integrity code is
+    // backend-agnostic and reads these fields through the tolerant helpers in
+    // memory/memory-integrity.ts, which is what lets sqlite's INTEGER-for-bool
+    // and JSON-string-for-array stand in for pg's boolean and text[].
+    //
+    // NOTE: no REFERENCES clause on the supersede columns. SQLite cannot add a
+    // foreign key via ALTER TABLE at all (it requires a table rebuild), and
+    // referential integrity here is enforced by linkSupersede(), which refuses
+    // the link unless BOTH ids resolve to real rows.
+    'ALTER TABLE memory_index ADD COLUMN supersedes_id TEXT',
+    'ALTER TABLE memory_index ADD COLUMN superseded_by_id TEXT',
+    'ALTER TABLE memory_index ADD COLUMN verified_source TEXT',
+    'ALTER TABLE memory_index ADD COLUMN verified_at TEXT',
+    // Nullable with no DEFAULT, unlike the pg side's `not null default 0`.
+    // Deliberate: every pre-existing row reads NULL here, and reinforceMemory()
+    // uses COALESCE(access_count, 0) + 1 precisely because `NULL + 1` is NULL —
+    // a silent no-op on exactly the oldest rows if that were missed.
+    'ALTER TABLE memory_index ADD COLUMN access_count INTEGER',
+    'ALTER TABLE memory_index ADD COLUMN related_claim_ids TEXT',       // JSON array (no array type)
+    'ALTER TABLE memory_index ADD COLUMN unverified_architecture_claim INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE memory_index ADD COLUMN degraded_reason TEXT',
+    'CREATE INDEX IF NOT EXISTS idx_memory_index_superseded ON memory_index(superseded_by_id)',
+    // Partial index: the weekly audit's candidate set is the decay-exempt tier
+    // plus the flagged rows, which together are a small minority of the table.
+    'CREATE INDEX IF NOT EXISTS idx_memory_index_unverified ON memory_index(unverified_architecture_claim) WHERE unverified_architecture_claim = 1',
+    // Append-only audit trail for the weekly re-confirmation job. Lives in the
+    // LOCAL db even when MEMORY_BACKEND=supabase: this is operational telemetry
+    // about the audit, not memory content, and it is read by the same process
+    // that writes it (the 3-strike counter). Same treatment as job_queue and
+    // the audit log. No FK to memory_index for that reason — the referenced row
+    // may live in another backend entirely, and the log must outlive a row that
+    // gets pruned.
+    `CREATE TABLE IF NOT EXISTS memory_integrity_log (
+      id         TEXT PRIMARY KEY,
+      row_id     TEXT NOT NULL,
+      -- MILLISECOND precision, unlike the second-resolution timestamps
+      -- elsewhere in this schema. The 3-strike counter orders by this column,
+      -- and same-second ties made SQLite fall back to physical order — which is
+      -- oldest-first, the inverse of the query's intent. consecutiveFailures()
+      -- additionally breaks ties on rowid, so correctness does not DEPEND on
+      -- this; it just stops the tie happening in the first place.
+      check_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      status     TEXT NOT NULL,            -- 'pass' | 'fail' | 'downgraded' | 'promoted'
+      detail     TEXT
+    )`,
+    // (row_id, check_at DESC) is the exact shape of the 3-strike lookup: "the
+    // last N checks for this row, newest first".
+    'CREATE INDEX IF NOT EXISTS idx_mem_integrity_row ON memory_integrity_log(row_id, check_at DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_mem_integrity_at  ON memory_integrity_log(check_at DESC)',
     // v1.7: graph-lite — entities + relationships extracted alongside each memory.
     // Lifts Graphiti's auto-extraction principle without taking on Neo4j. The
     // extractor folds entity/relationship discovery into its existing JSON

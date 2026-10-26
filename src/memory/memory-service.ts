@@ -83,6 +83,24 @@ export interface MemoryIndexRow {
   last_accessed:   string | null;
   embedding?:       Buffer | null;
   embedding_model?: string | null;
+
+  // ── vault integrity P0 (2026-10-25) ──────────────────────────────────────
+  // All OPTIONAL, and deliberately loosely typed where the two backends
+  // disagree on representation: sqlite has no boolean (INTEGER 0/1) and no
+  // array type (`related_claim_ids` is a JSON string), while supabase has a
+  // real `boolean` and `text[]`. Narrowing here would force a row-mapper onto
+  // the sqlite adapter, which today returns rows straight from `SELECT *` — a
+  // much larger blast radius than the three tolerant readers in
+  // memory-integrity.ts (`normalizeClaimIds`, `truthy`, `isSuperseded`). Read
+  // these fields through those helpers, never by direct comparison.
+  supersedes_id?:                 string | null;
+  superseded_by_id?:              string | null;
+  verified_source?:               string | null;
+  verified_at?:                   string | null;
+  access_count?:                  number | null;
+  related_claim_ids?:             unknown;        // text[] (pg) | JSON string (sqlite)
+  unverified_architecture_claim?: unknown;        // boolean (pg) | 0|1 (sqlite)
+  degraded_reason?:               string | null;
 }
 
 export interface MemoryIndexInput {
@@ -96,6 +114,30 @@ export interface MemoryIndexInput {
   session_id?:   string | null;
   vault_note_id?: string | null;
   vault_path?:   string | null;
+
+  // ── vault integrity P0 — set by the integrity decorator, not by callers ──
+  // These exist on the INPUT so the guard can stamp its verdict in the same
+  // INSERT as the row it judged. A second UPDATE would leave a window in which
+  // the row is live, retrievable, and unstamped — and on the `procedural` path
+  // that window is a decay-exempt unverified claim, which is the whole bug.
+  verified_source?:               string | null;
+  unverified_architecture_claim?: boolean;
+  related_claim_ids?:             string[];
+  /**
+   * Why this row's `type` is not what its author asked for.
+   *
+   * Dual-purpose by design, and the two uses are the same question asked at
+   * different times: the Type Guard writes it at INSERT ("requested
+   * procedural, downgraded — unverifiable"), and the weekly audit overwrites it
+   * on a 3-strike downgrade ("source no longer resolves"). Both answer "why is
+   * this row typed the way it is", which is what an operator reading the column
+   * wants to know.
+   *
+   * The guard's string also carries the REQUESTED type, which is load-bearing:
+   * promotion (spec change 4) has to restore a flagged row to `procedural` or
+   * `preference`, and without this it would have to guess which.
+   */
+  degraded_reason?:               string | null;
 }
 
 // ── memory_index DAO — delegates to the active MemoryStore (sqlite|supabase) ──

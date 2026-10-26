@@ -63,6 +63,17 @@ export type HiveAction =
   | 'memory_capped'
   | 'memory_type_coerced'   // write_vault_note: unmapped `type` normalised at the boundary
   | 'memory_graph_attached'
+  // ── vault integrity P0 (2026-10-25) — memory/memory-integrity-store.ts +
+  // memory-integrity-audit.ts. The `_shadow` variants fire while the guards run
+  // in measure-only mode and are what the threshold calibration reads, so they
+  // are first-class events rather than debug logs.
+  | 'memory_dedup_shadow'              // replication guard: decision recorded, write allowed
+  | 'memory_dedup_reinforced'          // replication guard: duplicate suppressed, existing row reinforced
+  | 'memory_type_guard_shadow'         // type guard: downgrade recorded, type left alone
+  | 'memory_type_guard_downgrade'      // type guard: unverifiable architecture claim → insight
+  | 'memory_integrity_audit'           // weekly re-confirmation run summary
+  | 'memory_integrity_downgraded'      // decay-exempt row downgraded after N failed re-checks
+  | 'memory_integrity_mass_degradation'// refactor-shaped failure storm; downgrades suppressed
   | 'memory_provider_fallback'
   | 'triage_llm_used'
   | 'triage_depth_penalty'

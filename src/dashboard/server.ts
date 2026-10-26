@@ -32,6 +32,7 @@ import { startGitBackupScheduler } from '../system/git-backup';
 import { startCatalogRefresh } from '../system/model-catalog';
 import { seedDefaultAreas } from '../db';
 import { startDreamScheduler } from '../memory/dream-cycle';
+import { startIntegrityAuditScheduler } from '../memory/memory-integrity-audit';
 import { startHeartbeatScheduler } from '../system/heartbeat';
 import { startSentinel } from '../system/sentinel';
 import { startStaleRunSweeper, scheduleRestartRunReconcile } from '../system/stale-run-sweeper';
@@ -818,6 +819,7 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   }
   seedDefaultAreas();
   startDreamScheduler();
+  startIntegrityAuditScheduler();   // weekly re-confirmation of decay-exempt memory rows
   startHeartbeatScheduler();
   startSentinel();
   startRunDelivery();      // v3.x: deliver finished background runs to their origin surface
