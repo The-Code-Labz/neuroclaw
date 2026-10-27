@@ -733,6 +733,39 @@ const ECHO_MIN_LINE = 40;
 const ECHO_HISTORY_TAIL_CHARS = 40_000;
 
 /**
+ * Strip STRUCTURAL DECORATION so a context line is compared on its prose
+ * payload, not on the markdown wrapper the injector put around it.
+ *
+ * WHY THIS EXISTS — the defect that made v4's literal algorithm inert. The real
+ * injected memory line is built at memory-tools.ts:83 as:
+ *
+ *     `- **${h.title}** — ${h.summary.slice(0, 160)}`
+ *
+ * so its full form is `- **Kubuntu RustDesk fix** — Kubuntu 24.04 was …`.
+ * History, by contrast, holds raw conversation prose: it contains the SUMMARY
+ * text but never the `- ` bullet and never `title — ` glued to the front of it.
+ * Whole-line containment therefore never matched in production — measured
+ * `dropped = 0` against the exact production shape, i.e. the guard would have
+ * shipped Felicity's duplicate untouched. Spec test 9 hid this by using a
+ * fixture (`title — summary`) that no real history ever contains.
+ *
+ * So: drop list/heading markers and a leading bold label, then match the
+ * remainder. The 160-char truncation is harmless — a truncated summary is a
+ * verbatim PREFIX of the original, which substring containment handles natively.
+ *
+ * The DROPPED UNIT is still the whole line: if the payload is an echo, the
+ * decorated bullet goes with it (an echoed summary's title contributes nothing
+ * but duplication). Approved by A.S.A.G.I 2026-10-26 as an amendment to §3.1.
+ */
+function stripEchoDecoration(line: string): string {
+  return line
+    // list markers (`- `, `* `, `+ `, `1. `, `1) `) and ATX headings
+    .replace(/^\s*(?:[-*+]\s+|\d+[.)]\s+|#{1,6}\s+)/, '')
+    // a leading **Bold label** / __label__ followed by a dash or colon separator
+    .replace(/^\s*(?:\*\*|__)[^*_]+?(?:\*\*|__)\s*[—–:-]\s*/, '');
+}
+
+/**
  * Normalize for comparison only — never for output. Collapses whitespace runs,
  * lowercases, and strips markdown emphasis so `**Title** — summary` in a memory
  * block matches `title — summary` in history. The returned string is a
@@ -844,7 +877,12 @@ export function filterEchoContextParts(
     if (typeof part !== 'string' || !part.trim()) { out.push(part); continue; }
     const kept: string[] = [];
     for (const line of part.split('\n')) {
-      const norm = normalizeForEcho(line);
+      // Compare on the PROSE PAYLOAD, not the decorated line. The MIN_LINE
+      // floor applies to the payload too: measuring the decorated form would
+      // let a bullet + title prefix buy admission for a short payload, which
+      // inverts the floor's purpose (it exists because short lines collide
+      // legitimately).
+      const norm = normalizeForEcho(stripEchoDecoration(line));
       if (norm.length < ECHO_MIN_LINE) { kept.push(line); continue; }
       if ((haystack && haystack.includes(norm)) || keptLines.has(norm)) { dropped++; continue; }
       keptLines.add(norm);

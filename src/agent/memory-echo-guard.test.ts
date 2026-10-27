@@ -190,21 +190,63 @@ test('8. a part whose every long line is dropped produces no output', () => {
 
 // ── 9. Markdown normalization ─────────────────────────────────────────────────
 
-test('9. markdown emphasis is normalized before comparison', () => {
-  const styled = '**Echo guard spec approved** — folded three review rounds into v4.';
-  const plain  = 'echo guard spec approved — folded three review rounds into v4.';
-  const { dropped } = filterEchoContextParts([styled], `[Assistant] ${plain}`);
+test('9. a REAL production memory line is matched against REAL conversation prose', () => {
+  // THE TEST THAT WOULD HAVE CAUGHT THE INERT-GUARD DEFECT.
+  //
+  // The original fixture here asserted that `**Title** — summary` matches
+  // history `title — summary`. That fixture is fiction: history is raw
+  // conversation prose and never contains the extractor's TITLE, let alone
+  // glued to the summary with an em-dash. It passed while the feature was dead.
+  //
+  // This fixture is the real shapes on both sides:
+  //   memory  — exactly memory-tools.ts:83's `- **${title}** — ${summary.slice(0,160)}`
+  //   history — the assistant prose that summary was distilled FROM, title-free
+  const title   = 'Kubuntu RustDesk LAN fix';
+  const summary = 'Kubuntu 24.04 was reinstalled and RustDesk now connects over the LAN '
+                + 'without a relay, after the firewall rule was widened to the subnet.';
+  const memoryLine = `- **${title}** — ${summary.slice(0, 160)}`;
+  const history    = `[Assistant] ${summary}`;
 
-  assert.equal(dropped, 1, '**bold** in memory must match plain text in history');
+  assert.ok(
+    !history.includes(title),
+    'fixture integrity: real history must NOT contain the extractor title',
+  );
+
+  const { parts: out, dropped } = filterEchoContextParts([memoryLine], history);
+  assert.equal(dropped, 1, 'production memory-line shape must match prose history');
+  assert.deepEqual(out, [], 'the whole decorated bullet goes, title included');
 });
 
-test('9b. whitespace runs and case are normalized before comparison', () => {
+test('9b. markdown emphasis, whitespace runs and case are normalized', () => {
   const { dropped } = filterEchoContextParts(
-    [`  ${LONG_LINE.toUpperCase()}  `],
+    [`  **${LONG_LINE.toUpperCase()}**  `],
     `[Assistant]    ${LONG_LINE.replace(/ /g, '   ')}`,
   );
   assert.equal(dropped, 1);
 });
+
+test('9c. decoration cannot buy admission past the MIN_LINE floor', () => {
+  // A long title in front of a SHORT payload must not clear the floor: the
+  // floor is measured on the payload, not the decorated line.
+  const shortPayload = 'it finally worked';
+  const decorated = `- **A Very Long Extractor Generated Title Indeed** — ${shortPayload}`;
+  assert.ok(decorated.length > 40, 'decorated form is long…');
+  assert.ok(shortPayload.length < 40, '…but the payload is not');
+
+  const { dropped } = filterEchoContextParts([decorated], `[Assistant] ${shortPayload}`);
+  assert.equal(dropped, 0, 'short payloads stay unfiltered regardless of decoration');
+});
+
+test('9d. structural headings and bare bullets are never mistaken for echoes', () => {
+  // The memory block ships a heading + separator scaffold. Those must survive.
+  const block = ['', '---', '## Relevant long-term memory', '', '### Other', `- ${LONG_LINE}`].join('\n');
+  const { parts: out } = filterEchoContextParts([block], `[Assistant] ${LONG_LINE}`);
+
+  assert.ok(out[0].includes('## Relevant long-term memory'), 'heading survives');
+  assert.ok(out[0].includes('### Other'), 'sub-heading survives');
+  assert.ok(!out[0].includes(LONG_LINE), 'the echoed bullet does not');
+});
+
 
 // ── 10. Family A reachability: filtered context reaches withTurnContext ───────
 
@@ -326,4 +368,35 @@ test('12b. control — with the guard disabled the same assembly DOES duplicate'
     ) + `\n\n## Recent conversation\n[Assistant] ${LONG_LINE}`;
     assert.equal(sys.split(LONG_LINE).length - 1, 2, 'flag off must preserve the old behaviour');
   });
+});
+
+// ── 13. The ORPHANED-RESULT case: why test 11b is load-bearing ────────────────
+
+test('13. an orphaned filter result reproduces the bug and is invisible to output tests', () => {
+  // The shared chokepoint reduces the odds of mis-wiring but does NOT make it
+  // unrepresentable: a transport can call echoFilterTierContext and then join
+  // `tiers.context` anyway, orphaning the result. This test pins that claim down
+  // so the division of labour between tests 11b and 12 is documented behaviour
+  // rather than a comment someone can refactor away.
+  const history = [{ role: 'assistant' as const, content: LONG_LINE }];
+  const tiers = tiersWith([`## Relevant long-term memory\n- ${LONG_LINE}`]);
+
+  // The guard itself is correct and reports the drop…
+  const echo = echoFilterTierContext(tiers, history, { transport: 'claude-cli' });
+  assert.equal(echo.dropped, 1, 'the filter does its job');
+
+  // …but a site that ignores `echo.context` ships the duplicate anyway.
+  const orphaned = flattenAnthropicSystemBlocks(buildAnthropicSystemBlocks(tiers))
+    + `\n\n## Recent conversation\n[Assistant] ${LONG_LINE}`;
+  assert.equal(
+    orphaned.split(LONG_LINE).length - 1, 2,
+    'orphaning the result reproduces the round-2 bug — output tests on the SHARED '
+    + 'function cannot see this, which is exactly why 11b asserts on alfred.ts source',
+  );
+
+  // And the correctly-wired assembly does not.
+  const wired = flattenAnthropicSystemBlocks(
+    buildAnthropicSystemBlocks({ ...tiers, context: echo.context }),
+  ) + `\n\n## Recent conversation\n[Assistant] ${LONG_LINE}`;
+  assert.equal(wired.split(LONG_LINE).length - 1, 1, 'consuming echo.context fixes it');
 });
