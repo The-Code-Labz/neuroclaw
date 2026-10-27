@@ -104,6 +104,7 @@ import {
   type CronJob,
 } from '../db';
 import { getSkillTelemetry } from '../db';
+import { listDistinctGalleryAgents } from '../db';
 import { listPendingConfirmations, resolvePendingConfirmation, getPendingConfirmation } from '../db';
 import {
   listSshMachines, getSshMachine, createSshMachine, updateSshMachine, deleteSshMachine, querySshAudit,
@@ -1475,6 +1476,18 @@ export function registerApiRoutes(app: Hono<any>): void {
   // ── Sessions / Messages ──────────────────────────────────────────────────
   app.get('/api/sessions', (c) => {
     return c.json(getSessionsWithPreviews(100));
+  });
+
+  // Full distinct agent roster for the Gallery's agent-select dropdown —
+  // independent of whatever page/filter/search is currently active, so every
+  // agent that has ever archived an image is always selectable, not just
+  // whichever ones happen to be in the currently loaded page of results.
+  app.get('/api/gallery/agents', async (c) => {
+    try {
+      return c.json({ ok: true, agents: listDistinctGalleryAgents() });
+    } catch (err) {
+      return c.json({ ok: false, error: err instanceof Error ? err.message : String(err), agents: [] }, 500);
+    }
   });
 
   // Agent-image gallery — metadata index (SQLite) joined with fresh Supabase

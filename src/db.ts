@@ -7647,6 +7647,21 @@ export function getAgentImage(id: string): AgentImageRecord | null {
   return row ?? null;
 }
 
+// Full distinct agent roster for the Gallery's "select any agent" dropdown.
+// Deliberately independent of any current page/filter/search state — the UI
+// used to derive this list from whatever page of results happened to be
+// loaded, which meant agents outside that page (or filtered out by a search
+// term) could never be selected at all. This always reflects every agent
+// that has ever archived an image, regardless of what's currently on screen.
+export function listDistinctGalleryAgents(): { id: string; name: string }[] {
+  return getDb().prepare(`
+    SELECT DISTINCT agent_id AS id, agent_name AS name
+    FROM agent_images
+    WHERE agent_id IS NOT NULL
+    ORDER BY agent_name COLLATE NOCASE
+  `).all() as { id: string; name: string }[];
+}
+
 // ── Agent file archive (mirrors agent_images; see send_document) ─────────────
 
 export interface AgentFileRecord {

@@ -84,7 +84,18 @@ const Gallery = () => {
   const [searchInput, setSearchInput] = React.useState('');
   const [searchQuery, setSearchQuery] = React.useState('');
   const [lightboxIndex, setLightboxIndex] = React.useState(null);
+  const [agentOptions, setAgentOptions] = React.useState([]);
   const loaderRef = React.useRef(null);
+
+  // Full agent roster for the select — fetched once from the whole archive,
+  // not derived from whatever page of (possibly filtered) results happens to
+  // be loaded. That's what let agents silently disappear from the dropdown
+  // the moment a search term filtered them out of the visible page.
+  React.useEffect(() => {
+    window.NC_API.get('/api/gallery/agents')
+      .then(data => setAgentOptions(data?.agents || []))
+      .catch(() => {});
+  }, []);
 
   // Debounce free-text search (prompt/caption/model/agent) so every keystroke
   // doesn't fire a request — settles 350ms after the user stops typing.
@@ -208,13 +219,15 @@ const Gallery = () => {
     return () => observer.disconnect();
   }, [hasMore, loading, load]);
 
-  // Agent filter options derived from loaded items (plus the active filter if not present)
+  // Agent filter options come from the full archive-wide roster (agentOptions,
+  // fetched once above) — not from whatever page of results is loaded, so an
+  // active search/filter never hides an agent from the dropdown.
   const agents = React.useMemo(() => {
     const map = new Map();
-    items.forEach(it => { if (it.agent_id) map.set(it.agent_id, it.agent_name || it.agent_id.slice(0, 8)); });
+    agentOptions.forEach(a => { if (a.id) map.set(a.id, a.name || a.id.slice(0, 8)); });
     if (filterAgent && !map.has(filterAgent)) map.set(filterAgent, filterAgent.slice(0, 8));
     return Array.from(map.entries()).sort((a, b) => a[1].localeCompare(b[1]));
-  }, [items, filterAgent]);
+  }, [agentOptions, filterAgent]);
 
   const lightboxItem = lightboxIndex != null ? items[lightboxIndex] : null;
 
