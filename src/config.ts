@@ -253,6 +253,16 @@ export const config = {
       // doesn't see custom tools) get baseline memory awareness.
       preinjectEnabled:    (process.env.MEMORY_PREINJECT_ENABLED ?? 'true').toLowerCase() !== 'false',
       preinjectMax:        parseInt(process.env.MEMORY_PREINJECT_MAX ?? '5', 10),
+      // Echo guard — drop pre-injected context lines whose normalized form
+      // already appears in this turn's recent history. Memory rows (especially
+      // session_summary) are distilled FROM conversation content, so a
+      // retrieved row can be near-verbatim to text already in the request; the
+      // model then sees it twice and re-narrates it. Default ON: the filter
+      // removes only near-exact duplicates, so worst case it costs one
+      // retrieval and it can never inject a WRONG memory. Flag off =
+      // byte-identical passthrough.
+      preinjectDedupEnabled:          (process.env.MEMORY_PREINJECT_DEDUP ?? 'true').toLowerCase() !== 'false',
+      preinjectDedupLookbackMessages: parseInt(process.env.MEMORY_PREINJECT_DEDUP_LOOKBACK ?? '20', 10),
       // Composite-score floor for pre-injection. Raised 0.45 -> 0.58 on
       // 2026-10-08 after a 12-query nonsense probe against the live corpus
       // (Jibril, harness-measured) showed 0.45 ADMITS JUNK: gibberish queries

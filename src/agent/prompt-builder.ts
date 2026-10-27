@@ -19,6 +19,7 @@ import type { MemoryContext } from '../memory/memory-provider';
 import { getContext as getUserContext } from '../system/user-profiler';
 import { resolveWorkspace } from '../system/workspace';
 import { logger } from '../utils/logger';
+import { logHive } from '../system/hive-mind';
 import { config } from '../config';
 import { buildCachedSystemBlocks } from '../system/prompt-cache';
 
@@ -471,7 +472,18 @@ export function materializeHistory<T extends { role: string; content?: unknown }
   opts: MaterializeHistoryOptions,
 ): T[] {
   applyStablePrompt(baseHistory, opts.sessionId, opts.agentId, tiers.stable);
-  return withTurnContext(baseHistory, tiers.context);
+  // Echo guard (Family A). Filtering HERE covers both turn-context transports
+  // (chatStreamOpenAI / chatStreamPlainOpenAI) in one place, because both reach
+  // the prompt exclusively through this function. Note applyStablePrompt ran
+  // first, so baseHistory[0] is now the stable system message —
+  // serializeRecentHistoryText drops the `system` role so the persona text
+  // never becomes a match source.
+  const echo = echoFilterTierContext(tiers, baseHistory, {
+    sessionId: opts.sessionId,
+    agentId:   opts.agentId,
+    transport: 'turn-context',
+  });
+  return withTurnContext(baseHistory, echo.context);
 }
 
 // ── Three-tier prompt builder ─────────────────────────────────────────────────
@@ -677,4 +689,238 @@ export function buildAnthropicSystemBlocks(tiers: PromptTiers): Anthropic.Messag
  */
 export function flattenAnthropicSystemBlocks(blocks: Anthropic.Messages.TextBlockParam[]): string {
   return blocks.map(b => b.text).join('\n\n');
+}
+
+// ── Memory-injection echo guard ───────────────────────────────────────────────
+//
+// WHY: memory rows — especially `session_summary` rows — are DISTILLED FROM
+// CONVERSATION CONTENT. When pre-injection retrieves such a row whose summary
+// is near-verbatim to text already sitting in this turn's message history, the
+// model receives the same content twice in one request and re-narrates it.
+// That is the mechanism behind the 2026-10-26 incident: a verbatim
+// multi-paragraph block of an agent's own earlier output re-appearing inside a
+// later assistant message, character-for-character.
+//
+// The compactor already has `stripReinjectedMemories` (memory content stripped
+// OUT of compaction summaries). This closes the opposite direction: memory
+// content already present in history must not be re-injected at prompt-build
+// time. Together they seal both seams of the memory<->context<->summary loop.
+//
+// Deliberately NOT fuzzy/semantic: embedding similarity at prompt-build time
+// would add per-turn latency and false-positive risk on every request. This is
+// normalized near-exact containment — deterministic, no I/O, microseconds.
+// See docs/specs/2026-10-26-memory-injection-echo-guard.md §6 for non-goals.
+
+/**
+ * Minimum normalized line length eligible for echo-dropping.
+ *
+ * Short lines are structurally ambiguous — a 20-char line like "## Recent work"
+ * or "- fixed the timeout" recurs legitimately across unrelated memories and
+ * history, so dropping on a match would delete useful content for a
+ * coincidence. 40 chars is long enough that a full normalized match means the
+ * same authored sentence, not a collision. The accepted cost: exact-duplicate
+ * lines under 40 chars are never filtered (documented trade-off, not an
+ * oversight).
+ */
+const ECHO_MIN_LINE = 40;
+
+/**
+ * Cap on history text fed to normalization, applied as a TAIL slice so the most
+ * recent (most echo-prone) turns always survive the cut. Bounds normalization
+ * cost on very long histories; echoes older than this window are an accepted
+ * miss.
+ */
+const ECHO_HISTORY_TAIL_CHARS = 40_000;
+
+/**
+ * Normalize for comparison only — never for output. Collapses whitespace runs,
+ * lowercases, and strips markdown emphasis so `**Title** — summary` in a memory
+ * block matches `title — summary` in history. The returned string is a
+ * comparison key; the surviving ORIGINAL text is what ships to the model.
+ */
+function normalizeForEcho(s: string): string {
+  return s
+    .replace(/\*\*/g, '')
+    .replace(/__/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * Serialize recent history into a normalized comparison corpus for the echo
+ * guard. Transport-agnostic: handles both `{role, content: string}` (OpenAI
+ * shape) and Anthropic content-block arrays, extracting text blocks only and
+ * skipping non-text (image/tool) blocks without crashing.
+ *
+ * This is NOT the text that ships to the model — transports build that with
+ * their own flatten (e.g. `flattenAnthropicHistoryAsText`, which is role-tagged
+ * and uncapped). This output exists solely as the filter's reference corpus and
+ * is deliberately capped; because matching is normalized SUBSTRING containment,
+ * any line verbatim in the shipped flatten is also present here, modulo the
+ * documented older-echo tail miss.
+ */
+export function serializeRecentHistoryText(
+  messages: Array<{ role: string; content?: unknown }>,
+  opts?: { maxMessages?: number; maxCharsPerMessage?: number },
+): string {
+  const maxMessages       = opts?.maxMessages       ?? config.memory.preinjectDedupLookbackMessages;
+  const maxCharsPerMessage = opts?.maxCharsPerMessage ?? 8_000;
+  if (!Array.isArray(messages) || messages.length === 0) return '';
+
+  // Exclude the `system` role BEFORE the tail slice. In Family A, history[0] is
+  // a system message carrying the ENTIRE stable prompt (applyStablePrompt), and
+  // admitting it would (a) make dedup depend on history LENGTH — the stable
+  // prompt only falls inside a 20-message window on short sessions — and (b)
+  // let a context line be dropped for duplicating persona text rather than
+  // conversation text. The echo guard is about re-narrated CONVERSATION
+  // content. Anthropic histories carry no system role, so this is a no-op there.
+  const convo = messages.filter(m => m?.role !== 'system');
+  if (convo.length === 0) return '';
+
+  // Tail slice: recent turns are the echo-prone ones.
+  const recent = maxMessages > 0 ? convo.slice(-maxMessages) : convo;
+  const out: string[] = [];
+
+  for (const msg of recent) {
+    const content = msg?.content;
+    let text = '';
+    if (typeof content === 'string') {
+      text = content;
+    } else if (Array.isArray(content)) {
+      text = content
+        .map(b => {
+          if (typeof b === 'string') return b;
+          if (b && typeof b === 'object') {
+            const blk = b as { type?: unknown; text?: unknown };
+            // Text blocks only. Image/tool_use/tool_result blocks carry no
+            // comparable prose and must not throw here.
+            if (blk.type === 'text' && typeof blk.text === 'string') return blk.text;
+          }
+          return '';
+        })
+        .filter(Boolean)
+        .join('\n');
+    }
+    if (!text) continue;
+    out.push(text.length > maxCharsPerMessage ? text.slice(-maxCharsPerMessage) : text);
+  }
+
+  return out.join('\n\n');
+}
+
+/**
+ * Asymmetric near-exact echo filter over the context tier. Pure — no I/O, no
+ * config read beyond the flag, unit-testable without any transport.
+ *
+ * A context line is dropped iff its full normalized form is a substring of the
+ * normalized history text, OR of the normalized lines already kept this turn
+ * (cross-part check: inbox vs memory block vs extraSystemContext).
+ *
+ * ASYMMETRY IS DELIBERATE: containment is tested as line-in-history, never
+ * history-in-line. History PARAPHRASING a memory does not drop the memory — a
+ * distilled version of loosely-related chatter may still add value. Only
+ * near-verbatim echoes match.
+ *
+ * Parts whose every line is dropped are omitted entirely; all callers already
+ * handle empty/absent parts.
+ */
+export function filterEchoContextParts(
+  parts: string[],
+  historyText: string,
+): { parts: string[]; dropped: number } {
+  if (!config.memory.preinjectDedupEnabled) return { parts, dropped: 0 };
+  if (!Array.isArray(parts) || parts.length === 0) return { parts, dropped: 0 };
+
+  const haystack = normalizeForEcho(historyText.slice(-ECHO_HISTORY_TAIL_CHARS));
+  // Lines kept so far this turn, for cross-part dedup. Seeded empty: this
+  // fires even when historyText is '' (the Codex app-server branch), which is
+  // why the filter is still worth calling there.
+  const keptLines = new Set<string>();
+  const out: string[] = [];
+  let dropped = 0;
+
+  for (const part of parts) {
+    if (typeof part !== 'string' || !part.trim()) { out.push(part); continue; }
+    const kept: string[] = [];
+    for (const line of part.split('\n')) {
+      const norm = normalizeForEcho(line);
+      if (norm.length < ECHO_MIN_LINE) { kept.push(line); continue; }
+      if ((haystack && haystack.includes(norm)) || keptLines.has(norm)) { dropped++; continue; }
+      keptLines.add(norm);
+      kept.push(line);
+    }
+    // A part reduced to nothing but structural whitespace/short scaffolding is
+    // dropped wholesale rather than shipped as an orphan heading.
+    const rebuilt = kept.join('\n');
+    if (rebuilt.trim()) out.push(rebuilt);
+  }
+
+  return { parts: out, dropped };
+}
+
+/**
+ * The single wiring chokepoint for the system-prompt-concat transports
+ * ("Family B": Claude CLI, Codex CLI, Opencode CLI, Antigravity CLI --print,
+ * plain Anthropic). Each of those sites joins `tiers.context` into a raw system
+ * prompt string, so `withTurnContext` NEVER executes there and the Family A
+ * filter inside `materializeHistory` cannot reach them.
+ *
+ * WHY THIS IS SHARED RATHER THAN FIVE HAND-ROLLED COPIES: at every Family B
+ * site the context tier is joined BEFORE the history text is computed, so the
+ * filter must run before the existing join — five independent hoists, each an
+ * opportunity to get the order wrong (that exact mistake was caught in review
+ * round 2). One tested chokepoint collapses five chances to five call sites of
+ * a function that cannot be ordered incorrectly.
+ *
+ * It takes history text as a PARAMETER and deliberately does NOT return it:
+ * the normalized/capped comparison corpus must be impossible to accidentally
+ * wire into the real prompt in place of the transport's own role-tagged
+ * flatten. Those are two same-typed strings, and a mis-wire would not crash or
+ * fail a test — it would silently ship a lowercased, capped, role-stripped
+ * blob to the model and surface weeks later as "the agent forgets things".
+ * Not returning it makes that failure mode unrepresentable.
+ *
+ * @param history  Raw message history (Anthropic or OpenAI shape).
+ * @param opts.skipHistory  Suppress history-side matching (Codex app-server
+ *   branch, where history ships as structured Responses-API items and the text
+ *   flatten is deliberately omitted — filtering against text that never appears
+ *   in that request would silently drop legitimate memory lines). Cross-part
+ *   dedup still runs.
+ * @param opts.sessionId  When supplied, a `memory_echo_dropped` hive event is
+ *   emitted for rollout measurement. Gating the event on this (rather than
+ *   firing unconditionally) keeps the pure-core unit tests free of a SQLite
+ *   write — `logHive` hits the DB, and a prompt-assembly test should not need a
+ *   database to assert on a string.
+ */
+export function echoFilterTierContext(
+  tiers: PromptTiers,
+  history: Array<{ role: string; content?: unknown }>,
+  opts?: { skipHistory?: boolean; sessionId?: string; agentId?: string; transport?: string },
+): { context: string[]; dropped: number } {
+  const historyText = opts?.skipHistory ? '' : serializeRecentHistoryText(history);
+  const { parts, dropped } = filterEchoContextParts(tiers.context, historyText);
+  if (dropped > 0) {
+    logger.debug('memory: echo-guard dropped duplicate lines', {
+      dropped,
+      keptParts:     parts.length,
+      originalParts: tiers.context.length,
+      skipHistory:   opts?.skipHistory === true,
+      transport:     opts?.transport,
+    });
+    if (opts?.sessionId) {
+      // Metadata carries COUNTS ONLY — never the dropped text. The dropped
+      // lines are verbatim conversation content by definition, so logging them
+      // would copy user/assistant prose into the hive table.
+      logHive(
+        'memory_echo_dropped',
+        `echo guard dropped ${dropped} duplicate context line(s)`,
+        opts.agentId,
+        { dropped, keptParts: parts.length, transport: opts.transport, skipHistory: opts.skipHistory === true },
+        undefined,
+        opts.sessionId,
+      );
+    }
+  }
+  return { context: parts, dropped };
 }

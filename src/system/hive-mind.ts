@@ -63,6 +63,12 @@ export type HiveAction =
   | 'memory_capped'
   | 'memory_type_coerced'   // write_vault_note: unmapped `type` normalised at the boundary
   | 'memory_graph_attached'
+  // Echo guard: pre-injected context lines dropped because their normalized
+  // form already appeared in the turn's recent history. Expect one spike as the
+  // backlog of history-verbatim session_summary rows clears, then near zero.
+  // A SUSTAINED high rate means the extractor is emitting history-verbatim
+  // summaries — fix the extractor prompt, not the guard.
+  | 'memory_echo_dropped'
   // ── vault integrity P0 (2026-10-25) — memory/memory-integrity-store.ts +
   // memory-integrity-audit.ts. The `_shadow` variants fire while the guards run
   // in measure-only mode and are what the threshold calibration reads, so they

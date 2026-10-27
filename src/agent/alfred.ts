@@ -83,6 +83,7 @@ import {
   clearHistory,
   buildAnthropicSystemBlocks,
   flattenAnthropicSystemBlocks,
+  echoFilterTierContext,
   type ChatImageAttachment,
 } from './prompt-builder';
 export { clearHistory } from './prompt-builder';
@@ -1008,10 +1009,20 @@ async function chatStreamClaudeCli(
     includeInbox: !suppressUserMessage, // caller already drained inbox on fallback path
     includeTurnContextFraming: false,    // context is concatenated to system prompt, not prepended to user message
   });
+  // Echo guard — HOISTED ABOVE the context join below. This transport
+  // concatenates the context tier into the system prompt string, so
+  // withTurnContext (and the Family A filter inside materializeHistory) never
+  // runs here; without this call the incident transport is unprotected. The
+  // join at :buildAnthropicSystemBlocks happens BEFORE priorHistoryText is
+  // computed, which is why the filter must sit here and not next to the
+  // flatten below.
+  const echo = echoFilterTierContext(tiers, history, {
+    sessionId, agentId, transport: 'claude-cli',
+  });
   // For the Claude SDK CLI transport the blocks are flattened to a string, but
   // we still build them through prompt-cache.ts so a future raw Anthropic /v1/
   // messages path can pass cache_control through unchanged.
-  const anthropicSystemBlocks = buildAnthropicSystemBlocks(tiers);
+  const anthropicSystemBlocks = buildAnthropicSystemBlocks({ ...tiers, context: echo.context });
   const activeSystemPrompt = flattenAnthropicSystemBlocks(anthropicSystemBlocks);
 
   const priorHistoryText = flattenAnthropicHistoryAsText(history);
@@ -1323,7 +1334,18 @@ async function chatStreamCodexCli(
     extraSystemContext,
     includeTurnContextFraming: false,
   });
-  const activeSystemPrompt = [tiers.stable, ...tiers.context].join('\n\n');
+  // Echo guard — hoisted above the join. `skipHistory` MIRRORS the
+  // useCodexAppServer ternary below: on the app-server branch history ships as
+  // structured Responses-API items and the text flatten is deliberately
+  // omitted, so matching against a history text that never appears in that
+  // request would silently drop legitimate memory lines. The call is still made
+  // unconditionally — cross-part dedup (inbox vs memory vs extra context) runs
+  // independently of the history side.
+  const echo = echoFilterTierContext(tiers, history, {
+    skipHistory: useCodexAppServer,
+    sessionId, agentId, transport: 'codex-cli',
+  });
+  const activeSystemPrompt = [tiers.stable, ...echo.context].join('\n\n');
 
   // App-server path uses persistent threads: history is injected as structured
   // Responses-API items, so the lossy text flatten is omitted to avoid duplicate
@@ -1466,7 +1488,12 @@ async function chatStreamOpencodeCli(
     extraSystemContext,
     includeTurnContextFraming: false,
   });
-  const activeSystemPrompt = [tiers.stable, ...tiers.context].join('\n\n');
+  // Echo guard — hoisted above the join (context is concatenated into the
+  // system prompt here, so withTurnContext never runs).
+  const echo = echoFilterTierContext(tiers, history, {
+    sessionId, agentId, transport: 'opencode-cli',
+  });
+  const activeSystemPrompt = [tiers.stable, ...echo.context].join('\n\n');
 
   const priorHistoryText = flattenAnthropicHistoryAsText(history);
   const finalSystemPrompt = priorHistoryText
@@ -1588,7 +1615,24 @@ async function chatStreamAntigravityCli(
     includeTurnContextFraming: false,
   });
   const activeSystemPrompt = tiers.stable;
-  const contextBlock = tiers.context.join('\n\n') || undefined;
+  // Echo guard. This site has no history flatten to hoist: the `--print` branch
+  // builds its own priorHistoryText further down, and the tmux branch never
+  // flattens history at all — so this is a freestanding call placed above the
+  // single `contextBlock` join that BOTH branches consume.
+  //
+  // SCOPE (spec §3.2 / §6): for the tmux branch this is best-effort only. agy
+  // owns native conversation context there (see comment below), so the DB
+  // `history` array does not reflect what has accumulated inside the long-lived
+  // tmux pane — the real echo risk in that branch is invisible to this filter.
+  // Filtering against DB history still catches echoes of NeuroClaw-side turns
+  // and costs nothing, so it runs for both branches; the persistent-session
+  // echo is a documented, deliberately unaddressed gap needing an
+  // AgySessions-side mechanism. antigravity-session.ts is NOT touched here.
+  // The `--print` fallback branch is fully covered.
+  const echo = echoFilterTierContext(tiers, history, {
+    sessionId, agentId, transport: 'antigravity-cli',
+  });
+  const contextBlock = echo.context.join('\n\n') || undefined;
 
   const model = agentRecord?.model || config.antigravity.model;
   const trace = createChatTrace(sessionId, agentId, agentRecord?.name, userMessage);
@@ -2007,7 +2051,12 @@ async function chatStreamPlainAnthropic(
     includeTurnContextFraming: false,
     includeHermesAwareness:  false,
   });
-  let sys = [tiers.stable, ...tiers.context].join('\n\n');
+  // Echo guard — hoisted above the join (context is concatenated into the
+  // system prompt here, so withTurnContext never runs).
+  const echo = echoFilterTierContext(tiers, history, {
+    sessionId, agentId, transport: 'plain-anthropic',
+  });
+  let sys = [tiers.stable, ...echo.context].join('\n\n');
   const priorText = flattenAnthropicHistoryAsText(history);
   if (priorText) sys += `\n\n## Recent conversation\n${priorText}`;
 
