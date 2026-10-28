@@ -148,6 +148,172 @@ export function logTokenBudgetHeader(
   );
 }
 
+// ─── Byte-budget capping (history boundary) ──────────────────────────────────
+
+/*
+ * WHY A SEPARATE BYTE CAP, AND WHY IT RUNS ON EVERY TURN
+ * ──────────────────────────────────────────────────────
+ * `getOrCreate*History()` restored session history from the DB with no LIMIT,
+ * so a long-lived session rebuilt its ENTIRE transcript into the prompt after
+ * every process restart. Two distinct pathologies were measured in the live
+ * corpus, and they need two different remedies:
+ *
+ *   1. One oversized message. A Discord text attachment is inlined verbatim
+ *      into the message body and then persisted, so it rides along in every
+ *      later prompt. Worst live case: a single 819,546-char message that was
+ *      75% of its whole session, sitting at rank 2 from the newest.
+ *      → Remedy: truncate that message's text IN PLACE (pass 1).
+ *
+ *   2. Many normal messages. One live session holds 535 messages totalling
+ *      1.38 MB with no oversized message at all — a per-message cap changes
+ *      literally nothing for it.
+ *      → Remedy: drop oldest (pass 2).
+ *
+ * Measured: a per-message cap ALONE still left 20 of 23 over-budget sessions
+ * over budget. Both passes are load-bearing; neither is sufficient.
+ *
+ * ORDERING IS THE FIX, NOT AN IMPLEMENTATION DETAIL.
+ * Pass 1 runs before any tail protection. The pre-existing `truncateOldest`
+ * protected the last 2 messages BY COUNT, so the 819k message at rank 2 was
+ * protected whole and the budget could never be met — a count-based tail rule
+ * cannot bound a byte-based problem. Truncating in place first means an
+ * oversized message is clipped even when it sits inside the protected tail.
+ *
+ * WHY PASS 1 ONLY TOUCHES STRING CONTENT.
+ * Array content carries Anthropic `tool_use`/`tool_result` blocks keyed by id.
+ * Rewriting a block's text risks desyncing those ids, and the API rejects the
+ * turn with "tool_use ids must have corresponding tool_result blocks". String
+ * content cannot carry that structure, so clipping it is pair-safe by
+ * construction. DB-restored content is always a string.
+ */
+
+/** Default ceiling on a whole history, in characters (~4 chars/token). */
+const DEFAULT_MAX_HISTORY_CHARS = 480_000;  // ~120k tokens
+
+/** Default ceiling on any SINGLE message, in characters. */
+const DEFAULT_MAX_MESSAGE_CHARS = 60_000;   // ~15k tokens
+
+function envInt(name: string, fallback: number): number {
+  const v = process.env[name];
+  if (!v) return fallback;
+  const n = parseInt(v, 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+export interface CapHistoryResult {
+  dropped:      number;
+  clipped:      number;
+  charsBefore:  number;
+  charsAfter:   number;
+}
+
+/**
+ * Does this message carry a tool RESULT (i.e. it is the second half of a
+ * tool-call pair)? Dropping its partner while keeping it orphans the result
+ * and the provider rejects the turn. Covers both wire formats:
+ *   - OpenAI:    { role: 'tool', ... }
+ *   - Anthropic: { role: 'user', content: [{ type: 'tool_result', ... }] }
+ */
+function carriesToolResult(m: { role?: string; content?: unknown }): boolean {
+  if (m.role === 'tool') return true;
+  if (!Array.isArray(m.content)) return false;
+  return m.content.some(
+    (b) => typeof b === 'object' && b !== null && (b as { type?: string }).type === 'tool_result',
+  );
+}
+
+/**
+ * Bound a history IN PLACE by byte weight. Mutating the caller's array is
+ * deliberate: the history maps hand out the same array reference every turn,
+ * so clipping in place makes the reduction persist instead of being re-paid
+ * on each turn.
+ *
+ * Always keeps the newest message, and keeps index 0 when it is the system
+ * message (it holds the persona/stable prefix — dropping it would change the
+ * agent's identity rather than merely shortening its memory).
+ */
+export function capHistoryByBytes<T extends { role?: string; content?: unknown }>(
+  history: T[],
+  opts: { maxTotalChars?: number; maxMessageChars?: number; label?: string } = {},
+): CapHistoryResult {
+  const maxTotal = opts.maxTotalChars
+    ?? envInt('MAX_HISTORY_CHARS', DEFAULT_MAX_HISTORY_CHARS);
+  const maxMsg = opts.maxMessageChars
+    ?? envInt('MAX_MESSAGE_CHARS', DEFAULT_MAX_MESSAGE_CHARS);
+
+  const cost = (m: { content?: unknown }) => toText(m.content).length;
+  const charsBefore = history.reduce((n, m) => n + cost(m), 0);
+  let clipped = 0;
+
+  // ── Pass 1: clip oversized STRING content in place (pair-safe) ────────────
+  for (const m of history) {
+    if (typeof m.content !== 'string' || m.content.length <= maxMsg) continue;
+    const original = m.content.length;
+    // Keep the head (the actual request usually leads) and the tail (a closing
+    // ask often trails), elide the bulk in the middle.
+    const headLen = Math.floor(maxMsg * 0.7);
+    const tailLen = maxMsg - headLen;
+    m.content = (
+      m.content.slice(0, headLen)
+      + `\n\n[... ${original - maxMsg} chars elided by history cap `
+      + `(message was ${original} chars; re-send the file if it is needed again) ...]\n\n`
+      + m.content.slice(original - tailLen)
+    ) as T['content'];
+    clipped++;
+  }
+
+  // ── Pass 2: drop oldest until under the total budget ──────────────────────
+  const hasSystem = history[0]?.role === 'system';
+  const firstDroppable = hasSystem ? 1 : 0;
+  const systemCost = hasSystem ? cost(history[0]!) : 0;
+
+  let dropped = 0;
+  const total = () => history.reduce((n, m) => n + cost(m), 0);
+
+  if (total() > maxTotal) {
+    // Walk backward from the newest, keeping as much tail as fits. The system
+    // message is mandatory, so its cost is charged up front.
+    let kept = systemCost;
+    let cutBefore = history.length; // exclusive index of oldest kept message
+    for (let i = history.length - 1; i >= firstDroppable; i--) {
+      const c = cost(history[i]!);
+      // Always keep the newest message even if it alone exceeds the budget —
+      // a turn with no current message is useless, and pass 1 already bounded
+      // any string content it carries.
+      if (kept + c > maxTotal && i < history.length - 1) break;
+      kept += c;
+      cutBefore = i;
+    }
+
+    // Don't orphan a tool_result whose matching tool_use was just dropped.
+    while (cutBefore < history.length - 1 && carriesToolResult(history[cutBefore]!)) {
+      cutBefore++;
+    }
+
+    if (cutBefore > firstDroppable) {
+      dropped = cutBefore - firstDroppable;
+      history.splice(firstDroppable, dropped);
+    }
+  }
+
+  const charsAfter = total();
+  if (clipped > 0 || dropped > 0) {
+    logger.warn(
+      `[HISTORY CAP] bounded history${opts.label ? ` for ${opts.label}` : ''}: `
+      + `${charsBefore} → ${charsAfter} chars (clipped=${clipped} dropped=${dropped})`,
+      {
+        event: 'history_capped',
+        label: opts.label,
+        charsBefore, charsAfter, clipped, dropped,
+        maxTotal, maxMsg,
+        remaining: history.length,
+      },
+    );
+  }
+
+  return { dropped, clipped, charsBefore, charsAfter };
+}
+
 // ─── Truncation strategies ───────────────────────────────────────────────────
 
 export type TruncateStrategy = 'throw' | 'truncate_oldest' | 'truncate_tools';
@@ -168,6 +334,22 @@ function truncateOldest(
 ): { history: Array<{ role?: string; content: unknown }>; truncated: boolean } {
   let working = [...messages];
   let truncated = false;
+
+  // A count-based tail rule cannot bound a byte-based problem: the protected
+  // last-2 window held an 819,546-char message in the live corpus, so the
+  // drop loop below would exhaust every droppable message and still be over
+  // budget. Clip oversized STRING content first so the protected tail is
+  // bounded by size as well as count. Clones rather than mutating, because
+  // `working` is only a shallow copy of the caller's array and this function
+  // is contractually side-effect-free on the caller's message objects.
+  const maxMsg = envInt('MAX_MESSAGE_CHARS', DEFAULT_MAX_MESSAGE_CHARS);
+  working = working.map((m) => {
+    if (typeof m.content !== 'string' || m.content.length <= maxMsg) return m;
+    const clipped = { ...m };
+    capHistoryByBytes([clipped], { maxTotalChars: Number.MAX_SAFE_INTEGER, maxMessageChars: maxMsg });
+    truncated = true;
+    return clipped;
+  });
 
   // Identify the floor index: never drop below 3 messages total
   //   index 0  → system message (if present)

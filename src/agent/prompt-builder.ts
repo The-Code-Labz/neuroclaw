@@ -19,6 +19,7 @@ import type { MemoryContext } from '../memory/memory-provider';
 import { getContext as getUserContext } from '../system/user-profiler';
 import { resolveWorkspace } from '../system/workspace';
 import { logger } from '../utils/logger';
+import { capHistoryByBytes } from '../utils/token-guard';
 import { logHive } from '../system/hive-mind';
 import { config } from '../config';
 import { buildCachedSystemBlocks } from '../system/prompt-cache';
@@ -358,6 +359,13 @@ export function getOrCreateOpenAiHistory(
       sessionHistories.set(key, [{ role: 'system', content: initialPromptToUse }]);
     }
   }
+  // Bound by byte weight on EVERY call, not just on restore. The restore block
+  // above runs once per process, but the array keeps growing as live turns push
+  // onto it — so a cap applied only at restore would let a session grow
+  // unbounded for as long as the process lives (days). Capping here, at the one
+  // accessor every turn funnels through, covers restore AND steady-state growth
+  // without touching the nine separate `history.push` sites.
+  capHistoryByBytes(sessionHistories.get(key)!, { label: `openai ${key}` });
   return sessionHistories.get(key)!;
 }
 
@@ -378,6 +386,11 @@ export function getOrCreateAnthropicHistory(
     }
     sessionHistoriesAnthropic.set(key, restored);
   }
+  // Same rationale as the OpenAI accessor above. This array can additionally
+  // carry tool_use/tool_result block pairs accumulated during live turns, which
+  // is why capHistoryByBytes clips only string content and extends its drop
+  // past an orphaned tool_result.
+  capHistoryByBytes(sessionHistoriesAnthropic.get(key)!, { label: `anthropic ${key}` });
   return sessionHistoriesAnthropic.get(key)!;
 }
 
