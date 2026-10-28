@@ -273,10 +273,120 @@ export const config = {
       // irrelevant match over the floor on its own. Observed separation was
       // junk max 0.557 vs real top-1 min 0.600, hence 0.58.
       // This is a STOPGAP with a 0.043 margin on a small sample. The correct
-      // fix is flooring the RELEVANCE term (memory-retriever.ts:204,225) so
-      // popularity can never rescue an irrelevant row — that needs measuring
-      // before it ships. Do not lower this without re-running the junk probe.
+      // fix is flooring the RELEVANCE term (memory-retriever.ts, the floor now
+      // below) so popularity can never rescue an irrelevant row — that needed
+      // measuring before it shipped, and `relevanceFloor` is that fix.
+      // Do not lower this without re-running the junk probe.
       preinjectMinScore:   parseFloat(process.env.MEMORY_PREINJECT_MIN_SCORE ?? '0.58'),
+      // ── Retrieval dilution P0, change 2: relevance-TERM admission floor ────
+      // The structural fix the preinjectMinScore comment above has named since
+      // 2026-10-08. A candidate whose QUERY-RELEVANCE term is below this floor
+      // is skipped in searchStore BEFORE blending, so a popular decay-exempt
+      // row's salience/importance baseline can still rank among admitted rows
+      // but can never ADMIT an irrelevant one. The composite is
+      // 0.6*relevance + 0.4*baseline, so baseline alone contributes up to 0.4
+      // and clearing a 0.58 composite floor needed only relevance ~0.30 —
+      // barely topical. ~29% of the corpus (22.9k rows, 2026-10-28) is
+      // decay-exempt, so that baseline never fades and the population grows
+      // ~73 rows/night from the dream cycle.
+      //
+      // Applies symmetrically to BOTH passes (vector cosine, lexical coverage)
+      // because they are deliberately on one 0-1 scale. The lexical
+      // baseline-only fallback — blank/stopword-only query, where relevance is
+      // UNKNOWABLE rather than zero (memory-scorer.ts:255-259) — is exempt by
+      // design: it fails OPEN. Applies to search_memory as well as preinject
+      // (spec §10 Q4, A.S.A.G.I ruling): junk surfacing in the tool is the same
+      // disease.
+      //
+      // 0 = disabled, byte-identical to pre-floor behaviour (kill switch).
+      //
+      // MEASURED — scripts/memory-recall-probe.ts, live supabase corpus,
+      // 2026-10-28, 27 ground-truth + 14 junk queries, both arms derived from
+      // ONE candidate fetch per query, harness-vs-production top-5 agreement
+      // 100% (135/135 slots):
+      //
+      //   relevance terms, junk queries    vector n=399  min 0.300  mean 0.329
+      //                                                  max 0.422
+      //                                    lexical n=0
+      //   relevance terms, ground truth    vector n=1063 min 0.300  mean 0.494
+      //                                                  max 0.716
+      //                                    lexical n=37  min 0.688
+      //   floor sweep, recall@1 / recall@5   0    51.9% / 77.8%
+      //                                      0.36 51.9% / 77.8%
+      //                                      0.40 51.9% / 77.8%
+      //                                      0.45 51.9% / 77.8%
+      //                                      0.50 44.4% / 66.7%  <- regresses
+      //
+      // 0.40 is the measured default: it floors 481 candidates — 397 of 399
+      // junk (99.5%) — at zero recall cost, and keeps a >=0.05 margin to the
+      // lowest ANSWER-BEARING relevance term (no answer-bearing row sits below
+      // 0.45, since 0.45 is still recall-neutral; the first one appears in
+      // [0.45,0.50) because 0.50 regresses). 0.45 is equally recall-neutral but
+      // has zero measured margin, so it is the ceiling, not the default.
+      // Do not exceed 0.45 without re-running the probe.
+      //
+      // Note the junk mass floor at exactly 0.300: that is matchByVector's own
+      // raw-cosine cutoff, so junk arrives pinned at the store's minimum. Junk
+      // lexical n=0 because nonsense tokens match no FTS row at all — on this
+      // corpus every junk candidate enters through the VECTOR pass, so
+      // LEXICAL_MATCH_FLOOR (0.35, memory-scorer.ts) is not the junk vector.
+      //
+      // HONEST SCOPE: junk admitted ZERO injected lines in EVERY arm, including
+      // baseline. The 0.58 composite stopgap is currently holding on this probe
+      // set. So this floor is not plugging a hole that is leaking today — it
+      // removes the system's dependence on a stopgap with a 0.043 margin, which
+      // corpus growth erodes by construction. Do not read the junk rows of the
+      // probe report as "the floor fixed junk admission"; read them as "junk no
+      // longer needs the stopgap to be excluded".
+      relevanceFloor: parseFloat(process.env.MEMORY_RELEVANCE_FLOOR ?? '0'),
+      // ── Retrieval dilution P0, change 3: exempt-tier preinject cap ─────────
+      // Max decay-exempt lines a single turn's injected memory block may carry.
+      // Even with the relevance floor above, exempt rows stay permanently
+      // competitive among ADMITTED rows (their baseline never decays), and the
+      // block's own "Cite these by title when they apply" instruction amplifies
+      // whatever it lists — a block that is two-thirds immortal procedure is
+      // the measured failure shape behind "the agent is stuck on one thing".
+      // Counted across the whole block, not per group, because user_model/agent
+      // rows are exempt but land in `Other`. Lowest-scoring exempt lines drop
+      // first; non-exempt lines are never dropped by this cap.
+      // 0 = no cap, byte-identical (kill switch).
+      //
+      // MEASURED — scripts/memory-recall-probe.ts --cap-sweep, live corpus,
+      // 2026-10-28, 27 ground-truth queries, MEMORY_PREINJECT_MAX=3,
+      // MEMORY_PREINJECT_MIN_SCORE=0.58, relevance floor 0.40:
+      //
+      //   cap  block lines  exempt lines  exempt dropped  BLOCK RECALL
+      //    0      2.667        1.815            0            66.7%
+      //    1      1.704        0.852           26            55.6%
+      //    2      2.259        1.407           11            59.3%
+      //    3      2.667        1.815            0            66.7%   (no-op at MAX=3)
+      //
+      // The dilution shape is confirmed: 68% of injected lines (1.815 of 2.667)
+      // are decay-exempt, and exempt rows hold 68.8% of top-3 retrieval slots.
+      //
+      // But the cap has a MEASURED COST the spec did not predict, and it is why
+      // this still ships at 0. "Block recall" is whether the right answer
+      // survives into the emitted block — the cap's own axis, since recall@1/@5
+      // are measured on the retrieve() list the cap cannot touch. Capping at 1
+      // costs 11.1 points of it (3 of 27 queries), at 2 costs 7.4 (2 of 27).
+      // Cause: for a procedural or preference QUESTION the correct answer IS an
+      // exempt row, and the cap cannot tell "immortal noise" from "immortal
+      // answer" — it drops by composite score, and score barely discriminates
+      // among exempt rows because they carry stock salience/importance pairs
+      // (0.75/0.68 and 0.85/0.77 repeat across hundreds of live rows), so
+      // "lowest-scoring exempt" is close to "an arbitrary exempt row".
+      //
+      // Also note the cap does NOT backfill: freed slots stay empty (block mean
+      // 2.667 -> 1.704 at cap 1) because the non-exempt rows behind them are
+      // below the 0.58 composite floor. It shrinks blocks; it does not rebalance
+      // them.
+      //
+      // The principled ordering is the RELEVANCE term, not the composite — but
+      // RetrievalHit does not carry it and spec §8 puts hit-shape changes out of
+      // scope. Recommendation on the measurement: 2, not the 1 the spec
+      // proposed, and only after the paired reviewer rules on trading 7.4 points
+      // of block recall for a 22% cut in exempt volume.
+      preinjectExemptMax: parseInt(process.env.MEMORY_PREINJECT_EXEMPT_MAX ?? '0', 10),
       // D5 — blend query relevance into the LEXICAL pass so its scores are on
       // the same scale as the vector pass before the two are merged+sorted.
       // Set false to restore the pre-D5 baseline-only lexical score.

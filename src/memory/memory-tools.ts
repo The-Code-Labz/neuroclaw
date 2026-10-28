@@ -34,6 +34,54 @@ function _pruneMemoryCache(): void {
   }
 }
 
+/* ─────────────── exempt-tier preinject cap (dilution P0, change 3) ───────── */
+
+/**
+ * Cap how many decay-exempt hits one injected block may carry.
+ *
+ * WHY, given the relevance floor already exists: the floor controls ADMISSION,
+ * this controls COMPOSITION. Among rows that legitimately clear the floor,
+ * exempt rows (procedural/preference/user_model/agent) still rank above their
+ * relevance warrants forever, because `rankScore`'s decay multiplier is 1 for
+ * them at every age (halfLifeDaysFor returns null — memory-scorer.ts). Measured
+ * 2026-10-28: 22,267 exempt rows are already older than 60 days and the dream
+ * cycle mints ~73 more per night. The block then hands the model three immortal
+ * procedures under the instruction "Cite these by title when they apply", and
+ * the model force-fits them — the "stuck on one thing / repetitive" symptom.
+ *
+ * Counted across the WHOLE block rather than per group: `user_model` and
+ * `agent` are exempt but categorize() files them under `Other`, so a per-group
+ * cap would miss them. Non-exempt hits are never dropped here — this cap can
+ * only ever make room for time-ranked recall, never shrink it.
+ *
+ * Keep-set is keyed by OBJECT IDENTITY, not title: titles are not unique in the
+ * vault (dream-cycle merges produce near-duplicate titles by construction), and
+ * a title-keyed set would silently keep every row sharing a kept row's title —
+ * i.e. the cap would under-drop exactly on the rows that most need capping.
+ * Safe because every hit object appears in exactly one category array, so the
+ * array handed in has no repeated references.
+ *
+ * `cap <= 0` (or NaN) returns the input array by reference: byte-identical.
+ */
+export function applyExemptCap<T extends { type: string; score?: number }>(
+  hits: T[],
+  cap: number,
+  decayClass: (type: string) => 'exempt' | 'full' | 'slow',
+): { kept: T[]; dropped: number } {
+  if (!(cap > 0)) return { kept: hits, dropped: 0 };
+  const exempt = hits.filter(h => decayClass(h.type) === 'exempt');
+  if (exempt.length <= cap) return { kept: hits, dropped: 0 };
+  // Stable by construction: sort() is stable in V8, so equal scores keep the
+  // incoming (already relevance-ranked) order and the survivor is deterministic.
+  const keep = new Set(
+    [...exempt].sort((a, b) => (b.score ?? 0) - (a.score ?? 0)).slice(0, cap),
+  );
+  return {
+    kept: hits.filter(h => decayClass(h.type) !== 'exempt' || keep.has(h)),
+    dropped: exempt.length - cap,
+  };
+}
+
 function _buildMemoryContextBlockInner(opts: {
   query:    string;
   agentId?: string | null;

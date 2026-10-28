@@ -262,6 +262,46 @@ export function applySupersedeFilter(
   return touched;
 }
 
+/* ─────────────── relevance-term admission floor (dilution P0, change 2) ───── */
+
+/**
+ * Does this candidate's QUERY-RELEVANCE term clear the admission floor?
+ *
+ * The structural fix named in config.ts since 2026-10-08: the composite is
+ * `0.6*relevance + 0.4*baseline`, and for the ~29% of the corpus whose type is
+ * decay-exempt that baseline NEVER fades — so popularity alone contributes up
+ * to 0.4 and a barely-topical row (relevance ~0.30) clears the 0.58 composite
+ * floor on salience/importance it earned for some unrelated reason. Flooring
+ * the RELEVANCE term instead means popularity may still ORDER admitted rows but
+ * can never ADMIT one.
+ *
+ * Exported for tests, mirroring applySupersedeFilter's precedent: pure, so it
+ * is pinnable without a live store or an embedding provider. Note that the unit
+ * test of this function is NOT sufficient on its own — it cannot observe
+ * whether searchStore actually applies the result, and it cannot observe
+ * whether the filter runs BEFORE the blend (post-blend is the one placement
+ * that reproduces the whole defect, since the blend is where popularity enters).
+ * memory-retrieval-dilution.test.ts pins both of those separately.
+ *
+ * `relevance === null` means UNKNOWABLE, not zero, and returns true — fail
+ * OPEN. The only caller that passes null is the lexical baseline-only fallback
+ * (blank / stopword-only / punctuation query, qTokens empty), where
+ * memory-scorer.ts:255-259 is explicit that fabricating a number is wrong in
+ * both directions. Dropping those candidates would turn an unparseable query
+ * from "degraded ranking" into "no results", which is a worse failure than the
+ * one this floor fixes. NaN/Infinity take the same path: a floor is a safety
+ * net, and a safety net that deletes recall when its input is malformed is a
+ * second defect, not a stricter version of the first.
+ */
+export function passesRelevanceFloor(
+  relevance: number | null,
+  floor: number,
+): boolean {
+  if (!(floor > 0)) return true;                              // disabled / NaN floor
+  if (relevance === null || !Number.isFinite(relevance)) return true;  // unknowable
+  return relevance >= floor;
+}
+
 async function searchStore(
   query: string,
   limit: number,
