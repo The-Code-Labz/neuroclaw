@@ -79,3 +79,18 @@ Key environment variables:
 - `MEMORY_EMBEDDINGS_ENABLED` — Enable vector search (false)
 - `MEMORY_PREINJECT_ENABLED` — Auto-inject memories (true)
 - `MEMORY_PREINJECT_MAX` — Memories to inject per turn (5)
+- `MEMORY_PREINJECT_MIN_SCORE` — Composite-score floor for injection (0.58)
+- `MEMORY_RELEVANCE_FLOOR` — Query-relevance-TERM admission floor, applied in
+  `searchStore` before blending, so a popular decay-exempt row's baseline can
+  order admitted rows but never admit an irrelevant one. Covers both retrieval
+  passes and `search_memory` as well as preinject; the lexical baseline-only
+  fallback (unknowable relevance) is exempt by design. `0` = disabled,
+  byte-identical (0)
+- `MEMORY_PREINJECT_EXEMPT_MAX` — Max decay-exempt lines per injected block;
+  lowest-scoring exempt lines drop first, non-exempt lines are never dropped.
+  `0` = no cap, byte-identical (0)
+
+Measure `MEMORY_RELEVANCE_FLOOR` / `MEMORY_PREINJECT_EXEMPT_MAX` with
+`npx tsx scripts/memory-recall-probe.ts` — it runs both arms against one corpus
+snapshot and prints the recall / junk-admission / relevance-histogram /
+exempt-share tables the defaults in `src/config.ts` are justified from.

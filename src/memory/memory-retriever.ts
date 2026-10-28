@@ -3,6 +3,7 @@ import { mmrSelect } from './memory-diversity';
 import { getMemoryStore } from './memory-store';
 import { embedText } from './embeddings';
 import { rankScore, clamp01, lexTokens, lexicalRelevanceFor } from './memory-scorer';
+import { logger } from '../utils/logger';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -262,6 +263,46 @@ export function applySupersedeFilter(
   return touched;
 }
 
+/* ─────────────── relevance-term admission floor (dilution P0, change 2) ───── */
+
+/**
+ * Does this candidate's QUERY-RELEVANCE term clear the admission floor?
+ *
+ * The structural fix named in config.ts since 2026-10-08: the composite is
+ * `0.6*relevance + 0.4*baseline`, and for the ~29% of the corpus whose type is
+ * decay-exempt that baseline NEVER fades — so popularity alone contributes up
+ * to 0.4 and a barely-topical row (relevance ~0.30) clears the 0.58 composite
+ * floor on salience/importance it earned for some unrelated reason. Flooring
+ * the RELEVANCE term instead means popularity may still ORDER admitted rows but
+ * can never ADMIT one.
+ *
+ * Exported for tests, mirroring applySupersedeFilter's precedent: pure, so it
+ * is pinnable without a live store or an embedding provider. Note that the unit
+ * test of this function is NOT sufficient on its own — it cannot observe
+ * whether searchStore actually applies the result, and it cannot observe
+ * whether the filter runs BEFORE the blend (post-blend is the one placement
+ * that reproduces the whole defect, since the blend is where popularity enters).
+ * memory-retrieval-dilution.test.ts pins both of those separately.
+ *
+ * `relevance === null` means UNKNOWABLE, not zero, and returns true — fail
+ * OPEN. The only caller that passes null is the lexical baseline-only fallback
+ * (blank / stopword-only / punctuation query, qTokens empty), where
+ * memory-scorer.ts:255-259 is explicit that fabricating a number is wrong in
+ * both directions. Dropping those candidates would turn an unparseable query
+ * from "degraded ranking" into "no results", which is a worse failure than the
+ * one this floor fixes. NaN/Infinity take the same path: a floor is a safety
+ * net, and a safety net that deletes recall when its input is malformed is a
+ * second defect, not a stricter version of the first.
+ */
+export function passesRelevanceFloor(
+  relevance: number | null,
+  floor: number,
+): boolean {
+  if (!(floor > 0)) return true;                              // disabled / NaN floor
+  if (relevance === null || !Number.isFinite(relevance)) return true;  // unknowable
+  return relevance >= floor;
+}
+
 async function searchStore(
   query: string,
   limit: number,
@@ -304,10 +345,28 @@ async function searchStore(
   // Every OTHER query-side caller in the tree already passes an explicit low
   // floor — doc-rag.ts:199/567/658 and kb-search.ts:8/25 all pass 1. This call
   // site was the sole omission. memory-vector-recall.test.ts pins that.
+  // Dilution P0 change 2 — relevance floor. Read ONCE for the whole call so
+  // both passes provably use the same value: re-reading the getter per
+  // candidate would let a mid-call env change floor the vector pass and not the
+  // lexical one, and the two passes being on one scale is the house rule the
+  // blend symmetry below depends on.
+  const relevanceFloor = config.memory.relevanceFloor;
+  let flooredOut = 0;
+
   const queryEmb = await embedText(query, QUERY_MIN_CHARS);
   if (queryEmb) {
     const hits = await store.matchByVector(Array.from(queryEmb.vector), poolSize);
     for (const row of hits) {
+      // Dilution P0 change 2 — PRE-BLEND, and the position is the fix. Cosine
+      // is defined for every row the index returned, so relevance is always
+      // known on this pass and the floor is unconditional. Skipping here (not
+      // after the blend) is what stops a popular decay-exempt row from being
+      // ADMITTED by its 0.4*baseline alone; a post-blend floor would still see
+      // the popularity it exists to discount. Skipped rows never enter
+      // `merged`, so they also never reach rowSink, MMR, or retrieve()'s
+      // touchMemoryAccess loop — the D2 invariant that reading must not age a
+      // row is strengthened, not weakened.
+      if (!passesRelevanceFloor(row.similarity, relevanceFloor)) { flooredOut++; continue; }
       const baseline = rankScore({ salience: row.salience, importance: row.importance, created_at: row.created_at, type: row.type });
       const blended  = clamp01((0.6 * row.similarity + 0.4 * baseline) * affinityMultiplier(row, opts));
       merged.set(row.id, rowToHit(row, source, blended));
@@ -326,12 +385,27 @@ async function searchStore(
   const qTokens  = lexRelOn ? lexTokens(query) : new Set<string>();
   const blendLex = lexRelOn && qTokens.size > 0;
   for (const r of lexical) {
+    // Dilution P0 change 2 — same floor, same pre-blend position, so the two
+    // passes stay on one scale (that symmetry is the premise of the merge
+    // below). `blendLex === false` means the query produced no tokens, where
+    // relevance is UNKNOWABLE rather than zero — pass null and the floor fails
+    // OPEN. Fabricating a 0 here would be the harsher reading the spec's §10 Q2
+    // rejected: it would turn a query FTS cannot parse from "degraded ranking"
+    // into "no results at all", on a sqlite path where `LIKE '%%'` matches
+    // every row. A floor that empties recall when its input is unknowable is a
+    // second defect, not a stricter first one.
+    const lexRel = blendLex ? lexicalRelevanceFor(qTokens, r) : null;
+    if (!passesRelevanceFloor(lexRel, relevanceFloor)) { flooredOut++; continue; }
     const base = rankScore({ salience: r.salience, importance: r.importance, created_at: r.created_at, type: r.type });
     // Same 0.6/0.4 shape as the vector pass above — that symmetry is the whole
     // point: the two passes are merged and sorted on one list below, so their
     // scores have to mean the same thing.
-    const scored = blendLex
-      ? clamp01((0.6 * lexicalRelevanceFor(qTokens, r) + 0.4 * base) * affinityMultiplier(r, opts))
+    // Reuses `lexRel` from the floor check above rather than recomputing it.
+    // Not just to save a call: the value the floor admitted on and the value
+    // the blend scores on MUST be the same number, or the gate and the score
+    // are reasoning about different relevance.
+    const scored = lexRel !== null
+      ? clamp01((0.6 * lexRel + 0.4 * base) * affinityMultiplier(r, opts))
       : clamp01(base * affinityMultiplier(r, opts));
 
     // D6 — DUAL-PROVENANCE: keep the STRONGER of the two blends, don't discard
@@ -380,6 +454,16 @@ async function searchStore(
   // through match_memories, and sqlite never goes through it at all.
   if (config.memory.supersedeExclude && merged.size > 0) {
     applySupersedeFilter(merged, await supersededIds(store), isHistoryQuery(query));
+  }
+
+  // Dilution P0 change 2 — §9 step 3 asks for this counter so the floor can be
+  // confirmed ARMED from logs after a restart, rather than inferred from a
+  // config value that may not be the one the process loaded. Debug level: this
+  // fires on every turn the floor drops anything, which is most of them.
+  if (flooredOut > 0) {
+    logger.debug('memory: relevance floor dropped candidates', {
+      query: query.slice(0, 60), floored: flooredOut, kept: merged.size, floor: relevanceFloor,
+    });
   }
 
   // D7 — relevance order first (that stays the contract), then diversify the

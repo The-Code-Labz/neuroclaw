@@ -7,7 +7,7 @@ import { logHive } from '../system/hive-mind';
 import {
   indexMemory, listMemoryIndex, type MemoryIndexRow,
 } from './memory-service';
-import { initialSalience, clamp01, isKnownMemoryType } from './memory-scorer';
+import { initialSalience, clamp01, isKnownMemoryType, decayClassFor } from './memory-scorer';
 import { retrieve, toAgentFacing, type AgentFacingRetrieval } from './memory-retriever';
 import { findDuplicateMemoryId } from './memory-pipeline';
 
@@ -32,6 +32,54 @@ function _pruneMemoryCache(): void {
   for (const [k, v] of _memoryCtxCache) {
     if (v.ts < cutoff) _memoryCtxCache.delete(k);
   }
+}
+
+/* ─────────────── exempt-tier preinject cap (dilution P0, change 3) ───────── */
+
+/**
+ * Cap how many decay-exempt hits one injected block may carry.
+ *
+ * WHY, given the relevance floor already exists: the floor controls ADMISSION,
+ * this controls COMPOSITION. Among rows that legitimately clear the floor,
+ * exempt rows (procedural/preference/user_model/agent) still rank above their
+ * relevance warrants forever, because `rankScore`'s decay multiplier is 1 for
+ * them at every age (halfLifeDaysFor returns null — memory-scorer.ts). Measured
+ * 2026-10-28: 22,267 exempt rows are already older than 60 days and the dream
+ * cycle mints ~73 more per night. The block then hands the model three immortal
+ * procedures under the instruction "Cite these by title when they apply", and
+ * the model force-fits them — the "stuck on one thing / repetitive" symptom.
+ *
+ * Counted across the WHOLE block rather than per group: `user_model` and
+ * `agent` are exempt but categorize() files them under `Other`, so a per-group
+ * cap would miss them. Non-exempt hits are never dropped here — this cap can
+ * only ever make room for time-ranked recall, never shrink it.
+ *
+ * Keep-set is keyed by OBJECT IDENTITY, not title: titles are not unique in the
+ * vault (dream-cycle merges produce near-duplicate titles by construction), and
+ * a title-keyed set would silently keep every row sharing a kept row's title —
+ * i.e. the cap would under-drop exactly on the rows that most need capping.
+ * Safe because every hit object appears in exactly one category array, so the
+ * array handed in has no repeated references.
+ *
+ * `cap <= 0` (or NaN) returns the input array by reference: byte-identical.
+ */
+export function applyExemptCap<T extends { type: string; score?: number }>(
+  hits: T[],
+  cap: number,
+  decayClass: (type: string) => 'exempt' | 'full' | 'slow',
+): { kept: T[]; dropped: number } {
+  if (!(cap > 0)) return { kept: hits, dropped: 0 };
+  const exempt = hits.filter(h => decayClass(h.type) === 'exempt');
+  if (exempt.length <= cap) return { kept: hits, dropped: 0 };
+  // Stable by construction: sort() is stable in V8, so equal scores keep the
+  // incoming (already relevance-ranked) order and the survivor is deterministic.
+  const keep = new Set(
+    [...exempt].sort((a, b) => (b.score ?? 0) - (a.score ?? 0)).slice(0, cap),
+  );
+  return {
+    kept: hits.filter(h => decayClass(h.type) !== 'exempt' || keep.has(h)),
+    dropped: exempt.length - cap,
+  };
 }
 
 function _buildMemoryContextBlockInner(opts: {
@@ -70,11 +118,36 @@ function _buildMemoryContextBlockInner(opts: {
         { label: 'Preferences', key: 'preferences' },
         { label: 'Other',       key: 'memory' },
       ];
-      let kept = 0, dropped = 0;
-      for (const g of groupBy) {
-        const all = (result[g.key] as Array<{ title: string; summary: string; score?: number }> | undefined) ?? [];
+      // Dilution P0 change 3 — the exempt cap counts across the WHOLE block, so
+      // the minScore survivors have to be collected before anything is
+      // rendered. Two phases, not one loop: `user_model`/`agent` rows are
+      // decay-exempt but categorize() files them under `Other`, so a cap
+      // applied per group would miss them and report a block as compliant
+      // while it carried three immortal rows.
+      type Hit = { type: string; title: string; summary: string; score?: number };
+      let dropped = 0;
+      const groups = groupBy.map((g) => {
+        const all = (result[g.key] as Hit[] | undefined) ?? [];
         const arr = minScore > 0 ? all.filter(h => (h.score ?? 1) >= minScore) : all;
         dropped += all.length - arr.length;
+        return { label: g.label, arr };
+      });
+
+      // Flattened in GROUP ORDER, which is also the cap's tie-break order:
+      // exempt rows carry stock salience/importance pairs, so equal composite
+      // scores are common and the survivor of a tie is decided by this
+      // sequence. Changing the group order silently changes which memory the
+      // agent is shown.
+      const flat = groups.flatMap(g => g.arr);
+      const cap  = applyExemptCap(flat, cfg.preinjectExemptMax, decayClassFor);
+      // Identity set, not titles — see applyExemptCap. When the cap is off this
+      // set contains every hit, so the filter below is a provable no-op and the
+      // emitted block is byte-identical.
+      const survivors = new Set(cap.kept);
+
+      let kept = 0;
+      for (const g of groups) {
+        const arr = g.arr.filter(h => survivors.has(h));
         if (arr.length === 0) continue;
         kept += arr.length;
         lines.push('');
@@ -88,6 +161,11 @@ function _buildMemoryContextBlockInner(opts: {
       if (kept === 0) return '';
       if (dropped > 0) {
         logger.debug('memory: preinject dropped low-scoring hits', { kept, dropped, minScore });
+      }
+      if (cap.dropped > 0) {
+        logger.debug('memory: preinject exempt cap dropped lines', {
+          kept, exemptDropped: cap.dropped, cap: cfg.preinjectExemptMax,
+        });
       }
       lines.push('');
       lines.push('Cite these by title when they apply. Prefer reusing existing procedures over re-deriving them. ' +
