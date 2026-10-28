@@ -38,8 +38,22 @@ test('vector and lexical passes use the SAME 0.6/0.4 blend shape', () => {
   const vector = code.match(/0\.6\s*\*\s*row\.similarity\s*\+\s*0\.4\s*\*\s*baseline/);
   assert.ok(vector, 'vector pass no longer blends 0.6*similarity + 0.4*baseline');
 
-  const lexical = code.match(/0\.6\s*\*\s*lexicalRelevanceFor\([^)]*\)\s*\+\s*0\.4\s*\*\s*base/);
+  // The relevance term is now HOISTED into `lexRel` above the blend, because
+  // the dilution-P0 relevance floor must gate on the SAME number the blend
+  // scores on — a floor that recomputed it could admit on one value and score
+  // on another. So this guard pins two links where it used to pin one, which is
+  // strictly stronger than the inline form: matching only the blend would now
+  // pass even if `lexRel` were bound to something else entirely.
+  const lexical = code.match(/0\.6\s*\*\s*lexRel\s*\+\s*0\.4\s*\*\s*base/);
   assert.ok(lexical, 'lexical pass no longer blends 0.6*relevance + 0.4*baseline — scales diverged');
+
+  const bound = code.match(/lexRel\s*=\s*blendLex\s*\?\s*lexicalRelevanceFor\(\s*qTokens\s*,\s*r\s*\)/);
+  assert.ok(
+    bound,
+    'lexRel must be bound to lexicalRelevanceFor(qTokens, r), null when blendLex is false. ' +
+    'The blend above reads lexRel, so if this binding changes the lexical pass silently scores ' +
+    'on a different quantity than the one the blend names.',
+  );
 });
 
 test('lexical pass never scores on baseline alone while a relevance term exists', () => {

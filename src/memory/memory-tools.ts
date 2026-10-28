@@ -7,7 +7,7 @@ import { logHive } from '../system/hive-mind';
 import {
   indexMemory, listMemoryIndex, type MemoryIndexRow,
 } from './memory-service';
-import { initialSalience, clamp01, isKnownMemoryType } from './memory-scorer';
+import { initialSalience, clamp01, isKnownMemoryType, decayClassFor } from './memory-scorer';
 import { retrieve, toAgentFacing, type AgentFacingRetrieval } from './memory-retriever';
 import { findDuplicateMemoryId } from './memory-pipeline';
 
@@ -118,11 +118,36 @@ function _buildMemoryContextBlockInner(opts: {
         { label: 'Preferences', key: 'preferences' },
         { label: 'Other',       key: 'memory' },
       ];
-      let kept = 0, dropped = 0;
-      for (const g of groupBy) {
-        const all = (result[g.key] as Array<{ title: string; summary: string; score?: number }> | undefined) ?? [];
+      // Dilution P0 change 3 — the exempt cap counts across the WHOLE block, so
+      // the minScore survivors have to be collected before anything is
+      // rendered. Two phases, not one loop: `user_model`/`agent` rows are
+      // decay-exempt but categorize() files them under `Other`, so a cap
+      // applied per group would miss them and report a block as compliant
+      // while it carried three immortal rows.
+      type Hit = { type: string; title: string; summary: string; score?: number };
+      let dropped = 0;
+      const groups = groupBy.map((g) => {
+        const all = (result[g.key] as Hit[] | undefined) ?? [];
         const arr = minScore > 0 ? all.filter(h => (h.score ?? 1) >= minScore) : all;
         dropped += all.length - arr.length;
+        return { label: g.label, arr };
+      });
+
+      // Flattened in GROUP ORDER, which is also the cap's tie-break order:
+      // exempt rows carry stock salience/importance pairs, so equal composite
+      // scores are common and the survivor of a tie is decided by this
+      // sequence. Changing the group order silently changes which memory the
+      // agent is shown.
+      const flat = groups.flatMap(g => g.arr);
+      const cap  = applyExemptCap(flat, cfg.preinjectExemptMax, decayClassFor);
+      // Identity set, not titles — see applyExemptCap. When the cap is off this
+      // set contains every hit, so the filter below is a provable no-op and the
+      // emitted block is byte-identical.
+      const survivors = new Set(cap.kept);
+
+      let kept = 0;
+      for (const g of groups) {
+        const arr = g.arr.filter(h => survivors.has(h));
         if (arr.length === 0) continue;
         kept += arr.length;
         lines.push('');
@@ -136,6 +161,11 @@ function _buildMemoryContextBlockInner(opts: {
       if (kept === 0) return '';
       if (dropped > 0) {
         logger.debug('memory: preinject dropped low-scoring hits', { kept, dropped, minScore });
+      }
+      if (cap.dropped > 0) {
+        logger.debug('memory: preinject exempt cap dropped lines', {
+          kept, exemptDropped: cap.dropped, cap: cfg.preinjectExemptMax,
+        });
       }
       lines.push('');
       lines.push('Cite these by title when they apply. Prefer reusing existing procedures over re-deriving them. ' +
