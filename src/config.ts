@@ -59,6 +59,25 @@ export const config = {
       model:         process.env.ROUTER_MODEL?.trim() || undefined,
     };
   },
+  // spec: kev4b-system-one — local Kev-4B "System One" decision model, used as
+  // a fast lane in front of the cloud route classifier (src/system/router.ts).
+  //
+  // Fail-closed on BOTH flag and URL: there is no default host. An unset or
+  // partially-set config leaves the cloud classifier as the sole path, which is
+  // the pre-existing behaviour. A default URL here would mean a typo in the env
+  // silently points routing at nothing and relies on the fallback to hide it.
+  get kev4b() {
+    return {
+      enabled:   process.env.KEV4B_ENABLED === 'true',
+      url:       (process.env.KEV4B_URL ?? '').trim(),
+      // The box currently runs unauthenticated on the netbird overlay. Wired
+      // through so adding a key is a config change, not a code change.
+      apiKey:    process.env.KEV4B_API_KEY?.trim() || undefined,
+      // Sits in the routing hot path, so the timeout is short by design —
+      // measured responses are ~600-750ms. Exceeding it falls through to cloud.
+      timeoutMs: parseInt(process.env.KEV4B_TIMEOUT_MS ?? '3000', 10),
+    };
+  },
   // spec: ssh-machine-connections — agent SSH capability kill-switch.
   // Fail-closed: absent env → disabled. Per-agent ssh_enabled is the second gate.
   get ssh() {

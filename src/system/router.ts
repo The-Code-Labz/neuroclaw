@@ -3,23 +3,136 @@ import { config } from '../config';
 import { type AgentRecord } from '../db';
 import { logger } from '../utils/logger';
 import { formatAgentCapabilities } from './agent-caps-format';
+import { askChoice, isKev4bEnabled, KEV4B_MAX_OPTIONS } from './kev4b-client';
 import { getLangfuse, estimateTokens } from './langfuse';
+import { shortlistCandidates } from './router-shortlist';
 
 export interface RouteDecision {
   agent:      AgentRecord;
   confidence: number;
   reason:     string;
+  /**
+   * Which classifier produced this. Optional for backward compatibility.
+   *
+   * Load-bearing for telemetry rather than control flow: `confidence` means two
+   * different things per source — a cloud LLM's self-reported 0..1 confidence,
+   * or Kev-4B's computed top-2 probability margin. Those are not the same scale
+   * and must not be averaged, compared, or alerted on as one series. Callers
+   * currently only log the number (none re-threshold it), so this field exists
+   * so the dashboard can keep the two populations apart.
+   */
+  source?:    'kev4b' | 'cloud';
+}
+
+/**
+ * Kev-4B fast lane: ask the local System One model first.
+ *
+ * Returns a decision ONLY when the local model is both available and decisive
+ * (top-2 probability margin >= 0.5, the floor cross-validated on two
+ * independent datasets). Every other outcome returns null, which means "fall
+ * through to the cloud classifier below" — the pre-existing behaviour.
+ *
+ * Routing/agent-selection is one of the three decision classes measured at 100%
+ * accuracy above that margin, which is why this lane may auto-execute rather
+ * than merely advise. Diff-triviality and failure-severity are NOT in that set
+ * and are deliberately absent from this file; see `kev4b-denylist.ts`.
+ *
+ * Fail-open is the correct posture here and only here: the model is one local
+ * box sharing a GTX 1060 with Kokoro, so unavailability is routine, and the cost
+ * of falling through is a cloud call we were already making last week.
+ */
+async function tryKev4bRoute(
+  message: string,
+  candidates: AgentRecord[],
+): Promise<RouteDecision | null> {
+  if (!isKev4bEnabled()) return null;
+
+  // The roster (~85 active agents) cannot be sent: 16 options already returns
+  // HTTP 400 at the box's hard `-ub 384` ceiling. Shortlist first, always.
+  const shortlist = shortlistCandidates(message, candidates, KEV4B_MAX_OPTIONS);
+
+  // Empty means the shortlister REFUSED — no candidate had any lexical signal,
+  // so any menu it built would be arbitrary. A wide margin over an arbitrary
+  // menu is confidently wrong, not confidently right, so these go to the cloud
+  // classifier which can read the entire roster.
+  if (shortlist.length < 2) {
+    logger.debug('router: kev4b skipped, shortlist not informative', { candidates: candidates.length });
+    return null;
+  }
+
+  const criteria: Record<string, string> = {};
+  for (const { agent } of shortlist) {
+    criteria[agent.name] = `${agent.description ?? 'No description'} [capabilities: ${formatAgentCapabilities(agent.capabilities)}]`;
+  }
+
+  const answer = await askChoice(
+    `User message: ${message}`,
+    'Which agent is best suited to handle this message?',
+    criteria,
+    { label: 'route' },
+  );
+  if (!answer) return null;
+
+  if (!answer.decisive) {
+    logger.debug('router: kev4b below margin gate, escalating to cloud', {
+      choice: answer.choice,
+      margin: Number(answer.margin.toFixed(4)),
+    });
+    return null;
+  }
+
+  // Re-resolve against the shortlist we actually offered. `askChoice` already
+  // rejects off-menu names; this maps the name back to the record without
+  // trusting string equality against the full roster.
+  const entry = shortlist.find(s => s.agent.name === answer.choice);
+  if (!entry) return null;
+
+  // The menu is padded with zero-signal agents so a margin can exist at all
+  // (see router-shortlist.ts). They are CONTRAST, not candidates: Kev-4B may
+  // confirm an agent the message actually pointed at, never promote a
+  // distractor it was shown for comparison. Without this check, padding would
+  // turn into a way to auto-route to an alphabetically-early bystander with a
+  // reassuringly wide margin.
+  if (entry.score <= 0) {
+    logger.debug('router: kev4b picked a zero-signal distractor, escalating to cloud', {
+      choice: answer.choice,
+      margin: Number(answer.margin.toFixed(4)),
+    });
+    return null;
+  }
+
+  const matched = entry.agent;
+
+  logger.info('router: classified locally (kev4b)', {
+    to:        matched.name,
+    margin:    Number(answer.margin.toFixed(4)),
+    shortlist: shortlist.length,
+  });
+
+  return {
+    agent:      matched,
+    confidence: answer.margin,
+    reason:     `local System One pick, top-2 margin ${answer.margin.toFixed(2)} over ${shortlist.length} shortlisted agents`,
+    source:     'kev4b',
+  };
 }
 
 /**
  * Calls the LLM to classify which agent best fits the message.
  * Returns null if routing is disabled, confidence is below threshold, or parsing fails.
+ *
+ * Tries the local Kev-4B fast lane first (see `tryKev4bRoute`); falls through to
+ * the cloud classifier whenever the local model is unavailable, inapplicable, or
+ * not decisive enough to act on.
  */
 export async function classifyRoute(
   message: string,
   candidates: AgentRecord[],
 ): Promise<RouteDecision | null> {
   if (!config.routing.enabled || candidates.length === 0) return null;
+
+  const localDecision = await tryKev4bRoute(message, candidates);
+  if (localDecision) return localDecision;
 
   const agentList = candidates.map(a => {
     return `- ${a.name}: ${a.description ?? 'No description'} [capabilities: ${formatAgentCapabilities(a.capabilities)}]`;
@@ -87,7 +200,7 @@ export async function classifyRoute(
     }
 
     logger.info('router: classified', { to: matched.name, confidence: parsed.confidence, reason: parsed.reason });
-    return { agent: matched, confidence: parsed.confidence, reason: parsed.reason };
+    return { agent: matched, confidence: parsed.confidence, reason: parsed.reason, source: 'cloud' };
   } catch (err) {
     // Log failure to Langfuse
     if (lf) {
