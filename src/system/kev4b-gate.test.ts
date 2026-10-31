@@ -26,9 +26,9 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 
-import { computeMargin, KEV4B_MARGIN_GATE, KEV4B_MAX_OPTIONS } from './kev4b-client';
+import { computeMargin, KEV4B_MARGIN_GATE, KEV4B_MAX_OPTIONS, KEV4B_MAX_OPTIONS_TOKENS, optionsTokenCost } from './kev4b-client';
 import { screenDiff, screenPaths, tokenize } from './kev4b-denylist';
-import { shortlistCandidates } from './router-shortlist';
+import { describeForMenu, shortlistCandidates } from './router-shortlist';
 
 // ── 1. margin arithmetic ─────────────────────────────────────────────────────
 
@@ -406,4 +406,82 @@ test('the deny-list has no production call site (it ships inert by design)', asy
     'no probability vector and therefore no margin to gate on. Review the call ' +
     'site, then update this test.',
   );
+});
+
+// ── 8. the menu must actually FIT, or the lane is enabled and inert ─────────
+
+test('describeForMenu keeps the lead sentence and drops the capability bloat', () => {
+  const a = agent(
+    'Angelina',
+    'Docker, containers and infrastructure. Also handles compose files, registry mirrors, volume migrations and a long tail of operational chores nobody else wants.',
+  );
+  a.capabilities = ['docker', 'kubernetes', 'compose', 'registry', 'volumes'];
+
+  const rendered = describeForMenu(a);
+  assert.ok(rendered.startsWith('Docker, containers and infrastructure.'), rendered);
+  assert.ok(!rendered.includes('capabilities'), 'capability list is the dominant token cost and must be dropped');
+  assert.ok(!rendered.includes('operational chores'), 'only the lead sentence survives');
+  assert.ok(rendered.length <= 110, `got ${rendered.length} chars`);
+});
+
+test('describeForMenu hard-caps a single run-on sentence', () => {
+  const rendered = describeForMenu(agent('Verbose', `${'word '.repeat(80)}`.trim()));
+  assert.ok(rendered.length <= 110, `got ${rendered.length} chars`);
+  assert.ok(rendered.endsWith('...'), 'truncation must be visible, not silent');
+});
+
+test('describeForMenu survives a missing description', () => {
+  assert.equal(describeForMenu(agent('Nameless', '')), 'No description');
+});
+
+/**
+ * REGRESSION. The full cloud-classifier rendering (description + capability
+ * list) measured 317-865 tokens against real agent records, so askChoice
+ * rejected 6 of 9 realistic messages on budget and the fast lane fired once in
+ * nine. The failure was silent — a skipped debug line — which is precisely the
+ * "enabled but mysteriously never used" mode this feature warns about twice.
+ *
+ * This asserts the compressed rendering of a FULL-SIZE menu of realistically
+ * verbose agents fits, so the regression cannot return unnoticed.
+ */
+test('a full-size menu of realistically verbose agents fits the token budget', () => {
+  const verbose = Array.from({ length: KEV4B_MAX_OPTIONS }, (_, i) => {
+    const a = agent(
+      `Specialist${i}`,
+      `Domain ${i} operations lead. Owns the escalation path, the runbook, the on-call rota and the quarterly review for domain ${i}, plus adjacent concerns.`,
+    );
+    a.capabilities = ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta'];
+    return a;
+  });
+
+  const criteria: Record<string, string> = {};
+  for (const a of verbose) criteria[a.name] = describeForMenu(a);
+
+  const state = 'User message: the deploy keeps failing on the domain 3 runbook step';
+  const instructions = 'Which agent is best suited to handle this message?';
+  const cost = optionsTokenCost(state, instructions, criteria);
+  assert.ok(
+    cost <= KEV4B_MAX_OPTIONS_TOKENS,
+    `compressed ${KEV4B_MAX_OPTIONS}-option menu cost ${cost} tokens, budget ${KEV4B_MAX_OPTIONS_TOKENS}`,
+  );
+
+  // Control: the OLD rendering must genuinely blow the budget, otherwise this
+  // test would pass even if compression were removed.
+  const fatCriteria: Record<string, string> = {};
+  for (const a of verbose) fatCriteria[a.name] = `${a.description} [capabilities: ${(a.capabilities as string[]).join(', ')}]`;
+  assert.ok(
+    optionsTokenCost(state, instructions, fatCriteria) > KEV4B_MAX_OPTIONS_TOKENS,
+    'control failed: the uncompressed rendering should exceed the budget',
+  );
+});
+
+test('the router pre-fits the menu instead of letting askChoice refuse it silently', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync('src/system/router.ts', 'utf8');
+  assert.ok(src.includes('describeForMenu('), 'router must render the compressed menu');
+  assert.ok(src.includes('optionsTokenCost('), 'router must pre-check cost with the client arithmetic');
+  // Reimplementing the cost formula is how the caller and the gate drifted apart.
+  assert.ok(!/estimateTokens\(JSON\.stringify\(criteria\)/.test(src), 'router must not reimplement the budget formula');
+  // The pick must resolve against the possibly-shrunk menu, not the shortlist.
+  assert.ok(src.includes('menu.find('), 'must re-resolve the pick against the offered menu');
 });

@@ -3,9 +3,9 @@ import { config } from '../config';
 import { type AgentRecord } from '../db';
 import { logger } from '../utils/logger';
 import { formatAgentCapabilities } from './agent-caps-format';
-import { askChoice, isKev4bEnabled, KEV4B_MAX_OPTIONS } from './kev4b-client';
+import { askChoice, isKev4bEnabled, KEV4B_MAX_OPTIONS, KEV4B_MAX_OPTIONS_TOKENS, optionsTokenCost } from './kev4b-client';
 import { getLangfuse, estimateTokens } from './langfuse';
-import { shortlistCandidates } from './router-shortlist';
+import { describeForMenu, shortlistCandidates } from './router-shortlist';
 
 export interface RouteDecision {
   agent:      AgentRecord;
@@ -60,17 +60,39 @@ async function tryKev4bRoute(
     return null;
   }
 
-  const criteria: Record<string, string> = {};
-  for (const { agent } of shortlist) {
-    criteria[agent.name] = `${agent.description ?? 'No description'} [capabilities: ${formatAgentCapabilities(agent.capabilities)}]`;
+  // Pre-fit the menu to the token budget using the client's own arithmetic.
+  //
+  // `askChoice` already refuses an over-budget menu, but refusing is a silent
+  // null — so without this step a verbose roster produces a fast lane that is
+  // enabled and never fires. Measured: the full cloud-classifier rendering of
+  // real agent records blew the budget on 6 of 9 realistic messages.
+  //
+  // Shrinking drops from the TAIL, which is lowest-scored first (the shortlist
+  // is sorted by score), so the agents the message actually pointed at are the
+  // last to go and the zero-signal padding is the first.
+  const state = `User message: ${message}`;
+  const instructions = 'Which agent is best suited to handle this message?';
+
+  let menu = shortlist;
+  let criteria: Record<string, string> = {};
+  for (;;) {
+    criteria = {};
+    for (const { agent } of menu) criteria[agent.name] = describeForMenu(agent);
+    if (optionsTokenCost(state, instructions, criteria) <= KEV4B_MAX_OPTIONS_TOKENS) break;
+    // Two options is the arithmetic floor for a margin. Below that there is no
+    // decision to gate, so stop rather than send a menu that cannot be judged.
+    if (menu.length <= 2) {
+      logger.debug('router: kev4b menu cannot fit the token budget, escalating to cloud', {
+        shortlist: shortlist.length,
+        tokens:    optionsTokenCost(state, instructions, criteria),
+        budget:    KEV4B_MAX_OPTIONS_TOKENS,
+      });
+      return null;
+    }
+    menu = menu.slice(0, -1);
   }
 
-  const answer = await askChoice(
-    `User message: ${message}`,
-    'Which agent is best suited to handle this message?',
-    criteria,
-    { label: 'route' },
-  );
+  const answer = await askChoice(state, instructions, criteria, { label: 'route' });
   if (!answer) return null;
 
   if (!answer.decisive) {
@@ -81,10 +103,11 @@ async function tryKev4bRoute(
     return null;
   }
 
-  // Re-resolve against the shortlist we actually offered. `askChoice` already
+  // Re-resolve against the menu we actually offered — `menu`, not `shortlist`,
+  // because budget-fitting above may have dropped entries. `askChoice` already
   // rejects off-menu names; this maps the name back to the record without
   // trusting string equality against the full roster.
-  const entry = shortlist.find(s => s.agent.name === answer.choice);
+  const entry = menu.find(s => s.agent.name === answer.choice);
   if (!entry) return null;
 
   // The menu is padded with zero-signal agents so a margin can exist at all
@@ -107,6 +130,10 @@ async function tryKev4bRoute(
     to:        matched.name,
     margin:    Number(answer.margin.toFixed(4)),
     shortlist: shortlist.length,
+    // Logged separately from `shortlist` so budget-driven shrinkage is visible
+    // in prod: menu << shortlist means the roster's descriptions are crowding
+    // real candidates off the menu, which degrades recall silently otherwise.
+    menu:      menu.length,
   });
 
   return {

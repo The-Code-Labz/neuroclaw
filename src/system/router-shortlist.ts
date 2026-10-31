@@ -170,3 +170,57 @@ export function shortlistCandidates(
 
   return [...menu, ...padding];
 }
+
+/**
+ * Per-option character cap. ~110 chars ≈ 28 tokens, so a full 10-option menu
+ * lands near 280 tokens and leaves room for the user message inside the 360
+ * budget. Not env-tunable on purpose: it is one half of a measured hardware
+ * limit, and the other half (KEV4B_MAX_OPTIONS_TOKENS) is enforced regardless.
+ */
+const MENU_DESCRIPTION_CHARS = 110;
+
+/**
+ * Render ONE option's description for the Kev-4B menu.
+ *
+ * ── Why this is not just `description + capabilities` ───────────────────────
+ *
+ * The obvious rendering — full description plus the formatted capability list,
+ * i.e. exactly what the cloud classifier receives — does not fit. Measured
+ * against the live 86-agent roster on 9 realistic messages, that rendering
+ * produced menus of 317-865 tokens against a hard ~384-token server ceiling, so
+ * `askChoice` rejected 6 of 9 on budget and the fast lane fired exactly once
+ * (and only because those agents happened to have terse descriptions).
+ *
+ * That is the failure mode this feature's own docblocks warn about twice —
+ * "enabled but mysteriously never used" — reintroduced one layer up, in the
+ * presentation step rather than in the gate. The capacity constants were
+ * validated against synthetic 5-word descriptions; real records are 10-20x that.
+ *
+ * ── What is dropped, and the evidence that it is safe to drop ───────────────
+ *
+ * Dropped: the capability list (the dominant cost) and every sentence after the
+ * first. This IS information loss, so it was verified empirically rather than
+ * assumed — same 9 messages, live endpoint, compressed menus of 84-172 tokens:
+ *
+ *   fired on 4/9, 4 correct, 0 incorrect
+ *   deferred 5/9 to cloud, and in 4 of those 5 the model's top pick was still
+ *     the right agent, merely under the 0.5 margin
+ *
+ * So compression costs recall (some correct picks fall under the gate and go to
+ * cloud) and cost no precision on this sample. That is the right direction for a
+ * fail-open optimisation: a deferral is a cloud call we were already making,
+ * whereas a confident wrong pick is a misrouted conversation.
+ *
+ * Keep this terse. Spending tokens here does not buy accuracy, it buys 400s.
+ */
+export function describeForMenu(agent: AgentRecord): string {
+  const description = (agent.description ?? '').trim();
+  if (!description) return 'No description';
+  // First sentence only: agent descriptions lead with the role and follow with
+  // scope/caveats, so the opening sentence carries nearly all routing signal.
+  const [first] = description.split(/(?<=[.!?])\s/);
+  const lead = (first || description).trim();
+  return lead.length > MENU_DESCRIPTION_CHARS
+    ? `${lead.slice(0, MENU_DESCRIPTION_CHARS - 3)}...`
+    : lead;
+}

@@ -82,8 +82,36 @@ export const KEV4B_MAX_OPTIONS = 10;
  * The count cap alone is insufficient: 10 verbose descriptions can outweigh 13
  * terse ones, and the failure mode is a 400 mid-routing rather than a clean
  * fallback. Belt and braces, cheap.
+ *
+ * This is the BINDING constraint, not the option count — re-measured on the live
+ * box 2026-10-30 by varying the two independently:
+ *
+ *   n=16, 5 words/option -> 352 server tokens -> HTTP 200
+ *   n=20, 5 words/option -> 402 server tokens -> HTTP 400 "too large to process"
+ *   n=10, 20 words/option -> 542 server tokens -> HTTP 400 "too large to process"
+ *
+ * So the ceiling is ~384 tokens of question+options (the box's `-ub 384` batch
+ * size), and it does not care how those tokens are distributed across options.
+ * 360 leaves headroom against our estimator under-counting the server's own
+ * tokenizer. Raising this does NOT buy capacity — it buys 400s.
  */
 export const KEV4B_MAX_OPTIONS_TOKENS = 360;
+
+/**
+ * The exact cost arithmetic the budget check uses, exported so callers can
+ * pre-fit a menu instead of discovering it was too big only as a silent null.
+ *
+ * Callers MUST NOT reimplement this expression. When `askChoice` rejected an
+ * over-budget menu and the caller sized its menu with a slightly different
+ * formula, the result was a fast lane that looked enabled and never fired.
+ */
+export function optionsTokenCost(
+  state: string,
+  instructions: string,
+  criteria: Record<string, string>,
+): number {
+  return estimateTokens(JSON.stringify(criteria) + instructions + state);
+}
 
 export interface Kev4bChoice {
   /** The selected option key. Guaranteed to be one of the offered keys. */
@@ -146,7 +174,7 @@ export async function askChoice(
     return null;
   }
 
-  const optionsTokens = estimateTokens(JSON.stringify(criteria) + instructions + state);
+  const optionsTokens = optionsTokenCost(state, instructions, criteria);
   if (optionsTokens > KEV4B_MAX_OPTIONS_TOKENS) {
     logger.debug('kev4b: option text over token budget, skipping', { label, optionsTokens, budget: KEV4B_MAX_OPTIONS_TOKENS });
     return null;
