@@ -370,3 +370,40 @@ test('the fast lane is actually wired into classifyRoute', async () => {
   // Padding is contrast material only — a zero-signal pick must be refused.
   assert.ok(src.includes('entry.score <= 0'), 'must refuse a zero-signal distractor pick');
 });
+
+// ── 7. deny-list is STAGED, not wired — and must not drift into live use ────
+
+test('the deny-list has no production call site (it ships inert by design)', async () => {
+  const { readFileSync, readdirSync, statSync } = await import('node:fs');
+  const { join } = await import('node:path');
+
+  // The deny-list guards the `noul`-shaped category (diff-triviality,
+  // failure-severity) which scored 66-90% and is NOT auto-executable. The
+  // auto-apply call site it was written for does not exist yet, so it is
+  // deliberately dead code.
+  //
+  // Dead code that LOOKS like a safety control is worse than no control: a
+  // future reader sees `kev4b-denylist.ts`, assumes auth-bypass screening is
+  // active, and builds on an assumption the codebase does not honour. This test
+  // pins the deadness. When someone genuinely wires it, this assertion fails and
+  // forces that wiring through review — rather than letting an unreviewed
+  // fail-closed gate switch on as a side effect of an unrelated change.
+  const walk = (dir: string): string[] => readdirSync(dir).flatMap(entry => {
+    const full = join(dir, entry);
+    if (entry === 'node_modules' || entry.startsWith('.')) return [];
+    if (statSync(full).isDirectory()) return walk(full);
+    return full.endsWith('.ts') && !full.endsWith('.test.ts') ? [full] : [];
+  });
+
+  const importers = walk('src').filter(file =>
+    /^\s*import\s[^;]*from\s+['"][^'"]*kev4b-denylist['"]/m.test(readFileSync(file, 'utf8')),
+  );
+  assert.deepEqual(
+    importers,
+    [],
+    `kev4b-denylist is wired into production code (${importers.join(', ')}). ` +
+    'That is a deliberate decision, not a refactor: the noul-type answer carries ' +
+    'no probability vector and therefore no margin to gate on. Review the call ' +
+    'site, then update this test.',
+  );
+});
