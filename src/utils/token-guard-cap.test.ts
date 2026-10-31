@@ -183,3 +183,42 @@ test('mutates the caller array in place so the reduction is not re-paid each tur
   assert.equal(r2.dropped, 0);
   assert.equal(r2.clipped, 0);
 });
+
+test('clipping converges in one pass — the elision notice is charged against the cap', () => {
+  // REGRESSION: the first implementation sized head+tail to maxMsg and then
+  // appended the notice on top, so the clipped result was maxMsg + notice.length
+  // — still over the limit. Since the cap runs every turn, that message was
+  // re-clipped forever: a fixed point 111 chars above the cap, re-chewing the
+  // same string and logging a spurious [HISTORY CAP] warning on every turn.
+  // Observed in production as clipped=1 with charsBefore === charsAfter.
+  const history: Msg[] = [{ role: 'user', content: filler(70_000) }];
+
+  const r1 = capHistoryByBytes(history, { maxTotalChars: 480_000, maxMessageChars: 60_000 });
+  assert.equal(r1.clipped, 1, 'first pass clips');
+  const len1 = (history[0]!.content as string).length;
+  assert.ok(len1 <= 60_000, `clipped result must be within the cap, got ${len1}`);
+
+  // The whole point: the SECOND pass must be a no-op, or every later turn pays
+  // the clip again and the metric stops meaning anything.
+  const r2 = capHistoryByBytes(history, { maxTotalChars: 480_000, maxMessageChars: 60_000 });
+  assert.equal(r2.clipped, 0, 'second pass must not re-clip');
+  assert.equal(r2.charsBefore, r2.charsAfter);
+  assert.equal((history[0]!.content as string).length, len1, 'content stable across turns');
+});
+
+test('clip still preserves head and tail after the notice is charged', () => {
+  // Sensitivity guard: the convergence test above would also pass if the clip
+  // degenerated to an empty string, so pin that real content survives on both
+  // ends and the elided middle is actually gone.
+  const body = 'H'.repeat(40_000) + 'M'.repeat(30_000) + 'T'.repeat(10_000);
+  const history: Msg[] = [{ role: 'user', content: body }];
+
+  capHistoryByBytes(history, { maxTotalChars: 480_000, maxMessageChars: 60_000 });
+  const out = history[0]!.content as string;
+
+  assert.ok(out.startsWith('H'.repeat(1_000)), 'head preserved');
+  assert.ok(out.endsWith('T'.repeat(1_000)), 'tail preserved');
+  assert.ok(out.includes('elided by history cap'), 'notice present');
+  assert.ok(out.length <= 60_000);
+  assert.ok(out.length > 50_000, 'did not degenerate to near-empty');
+});

@@ -246,17 +246,38 @@ export function capHistoryByBytes<T extends { role?: string; content?: unknown }
   let clipped = 0;
 
   // ── Pass 1: clip oversized STRING content in place (pair-safe) ────────────
+  const notice = (elided: number, orig: number) =>
+    `\n\n[... ${elided} chars elided by history cap `
+    + `(message was ${orig} chars; re-send the file if it is needed again) ...]\n\n`;
+
   for (const m of history) {
     if (typeof m.content !== 'string' || m.content.length <= maxMsg) continue;
     const original = m.content.length;
+
+    // The elision notice is part of the result, so it has to be charged against
+    // maxMsg BEFORE the slices are sized. The first version of this sized
+    // head+tail to maxMsg and then appended the notice on top, which landed the
+    // result at maxMsg + notice.length — i.e. still over the limit. Because this
+    // cap runs on every turn, that message was re-clipped forever: a fixed point
+    // at 60111 chars against a 60000 cap, re-chewing the same string and
+    // emitting a spurious [HISTORY CAP] warning every single turn. Measured in
+    // production as clipped=1 with charsBefore === charsAfter, which made the
+    // metric lie — "we clipped something new" was indistinguishable from "we
+    // re-clipped the thing we already clipped."
+    //
+    // Size the notice from `original` rather than the true elided count: elided
+    // is always < original, so it can never have more digits, making this an
+    // upper bound on the notice length. That guarantees the result is <= maxMsg
+    // on the first pass, so the length check above skips it from then on.
+    const reserve = notice(original, original).length;
+    const keep = Math.max(0, maxMsg - reserve);
     // Keep the head (the actual request usually leads) and the tail (a closing
     // ask often trails), elide the bulk in the middle.
-    const headLen = Math.floor(maxMsg * 0.7);
-    const tailLen = maxMsg - headLen;
+    const headLen = Math.floor(keep * 0.7);
+    const tailLen = keep - headLen;
     m.content = (
       m.content.slice(0, headLen)
-      + `\n\n[... ${original - maxMsg} chars elided by history cap `
-      + `(message was ${original} chars; re-send the file if it is needed again) ...]\n\n`
+      + notice(original - keep, original)
       + m.content.slice(original - tailLen)
     ) as T['content'];
     clipped++;
