@@ -1060,6 +1060,46 @@ export function runMigrations(database: Database.Database): void {
     // last N checks for this row, newest first".
     'CREATE INDEX IF NOT EXISTS idx_mem_integrity_row ON memory_integrity_log(row_id, check_at DESC)',
     'CREATE INDEX IF NOT EXISTS idx_mem_integrity_at  ON memory_integrity_log(check_at DESC)',
+    // ── memory cognition worker (2026-11-01) — docs/specs/2026-11-01-memory-cognition-worker-p0.md
+    // The sqlite half of the migration; the supabase half is
+    // sql/2026-11-01-memory-cognition-worker-p0.sql (manual paste — same
+    // precedent as the integrity P0). KEEP THE TWO IN STEP.
+    //
+    // These tables hold SCRUBBED vault prose (C1b: every payload field passes
+    // memory-defense scrubForEgress before insert) and live in the LOCAL db
+    // even when MEMORY_BACKEND=supabase — the same treatment as
+    // memory_integrity_log. C3: payload_json is purged once a job is terminal
+    // and older than MEMORY_COGNITION_PAYLOAD_RETENTION_DAYS; the verdicts in
+    // memory_cognition_results are the calibration corpus and are never pruned.
+    // C4: verdict_json carries verdict + ids, never an echoed copy of the
+    // claim text. No FK to memory_index for the same reason as the integrity
+    // log — the referenced row may live in another backend entirely.
+    `CREATE TABLE IF NOT EXISTS memory_cognition_jobs (
+      id            TEXT PRIMARY KEY,
+      job_type      TEXT NOT NULL,   -- extraction_judge | dedup_arbitrate | audit_confirm
+      payload_json  TEXT NOT NULL,   -- scrubbed (C1b); purged after retention (C3)
+      status        TEXT NOT NULL DEFAULT 'pending', -- pending | running | done | failed
+      shadow        INTEGER NOT NULL DEFAULT 1,      -- 1 = log-only
+      attempt_count INTEGER NOT NULL DEFAULT 0,
+      last_error    TEXT,            -- truncated ~512 chars + scrubbed (C5)
+      result_json   TEXT,
+      created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      completed_at  TEXT
+    )`,
+    `CREATE TABLE IF NOT EXISTS memory_cognition_results (
+      id          TEXT PRIMARY KEY,
+      job_id      TEXT NOT NULL,
+      job_type    TEXT NOT NULL,
+      memory_id   TEXT,              -- target row where applicable; dedup uses existing_id
+      arm_state   INTEGER NOT NULL,  -- 0 = shadow, 1 = armed
+      status      TEXT NOT NULL,     -- judged | failed | skipped
+      verdict_json TEXT NOT NULL,     -- verdict + ids only, never prose (C4)
+      created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    )`,
+    'CREATE INDEX IF NOT EXISTS idx_cognition_pending  ON memory_cognition_jobs(status, job_type)',
+    'CREATE INDEX IF NOT EXISTS idx_cognition_results_memory ON memory_cognition_results(memory_id, created_at)',
+    // C3 purge index: finds terminal jobs whose payload retention has expired.
+    'CREATE INDEX IF NOT EXISTS idx_cognition_purge ON memory_cognition_jobs(status, completed_at) WHERE completed_at IS NOT NULL',
     // v1.7: graph-lite — entities + relationships extracted alongside each memory.
     // Lifts Graphiti's auto-extraction principle without taking on Neo4j. The
     // extractor folds entity/relationship discovery into its existing JSON

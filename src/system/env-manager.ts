@@ -320,6 +320,23 @@ export interface EnvUpdateResult {
   backupPath?: string;
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Protected env keys (C7iii — memory cognition worker security review)
+// ─────────────────────────────────────────────────────────────────────────────
+// Arm flags for the cognition worker are env-sourced and config.memory* are
+// live `get` accessors over process.env, so a write here takes effect with no
+// restart — anyone holding the flat dashboard token could otherwise flip an
+// arm (which can rewrite memory types and suppress memories) live, with no
+// record. Memory flags therefore change only via deliberate file edits that
+// leave a trail. (Nightwing's wider finding — that PATCH /api/env has no
+// denylist at all — is tracked as his own action item; this prefix is the
+// subset that gates THIS spec's arms.)
+const PROTECTED_ENV_PREFIXES = ['MEMORY_COGNITION_'];
+
+export function isProtectedEnvKey(key: string): boolean {
+  return PROTECTED_ENV_PREFIXES.some((p) => key.startsWith(p));
+}
+
 export function updateEnvVariables(
   updates: Record<string, string>,
   options: { backup?: boolean; skipSecretValidation?: boolean } = {}
@@ -343,6 +360,9 @@ export function updateEnvVariables(
     // Basic key validation
     if (!/^[A-Z_][A-Z0-9_]*$/.test(key)) {
       result.errors.push(`${key}: Invalid key format (must be UPPER_SNAKE_CASE)`);
+    }
+    if (isProtectedEnvKey(key)) {
+      result.errors.push(`${key}: protected key — cognition arm flags change only via deliberate .env edits, not live PATCH (C7iii)`);
     }
   }
 
@@ -457,6 +477,11 @@ export function deleteEnvVariable(key: string, backup: boolean = true): EnvUpdat
     added: [],
     errors: [],
   };
+
+  if (isProtectedEnvKey(key)) {
+    result.errors.push(`${key}: protected key — cognition arm flags change only via deliberate .env edits, not live DELETE (C7iii)`);
+    return result;
+  }
 
   if (!fs.existsSync(envPath)) {
     result.errors.push('.env file not found');

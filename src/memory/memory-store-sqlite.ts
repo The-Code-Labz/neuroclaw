@@ -68,8 +68,13 @@ export const sqliteStore: MemoryStore = {
   async updateMemory(id, patch): Promise<void> {
     const fields: string[] = [];
     const args: unknown[] = [];
-    for (const k of ['type', 'title', 'summary', 'salience', 'importance'] as const) {
+    for (const k of ['type', 'title', 'summary', 'salience', 'importance', 'verified_source'] as const) {
       if (patch[k] !== undefined) { fields.push(`${k} = ?`); args.push(patch[k]); }
+    }
+    // Stamp verified_at alongside verified_source — same pairing as indexMemory.
+    if (patch.verified_source !== undefined) {
+      fields.push('verified_at = ?');
+      args.push(new Date().toISOString());
     }
     if (!fields.length) return;
     args.push(id);
@@ -136,6 +141,13 @@ export const sqliteStore: MemoryStore = {
       UPDATE memory_index SET type = ?, degraded_reason = ? WHERE id = ?
     `).run(newType, reason, id);
     logAudit('memory_degraded', 'memory_index', id, { newType, reason });
+  },
+
+  async linkRelatedClaims(id, relatedIds): Promise<void> {
+    // JSON array in a TEXT column (no array type) — same treatment as
+    // indexMemory's related_claim_ids input. Ids only, no prose.
+    getDb().prepare('UPDATE memory_index SET related_claim_ids = ? WHERE id = ?')
+      .run(JSON.stringify(relatedIds), id);
   },
 
   async detachSession(sessionId): Promise<void> {
