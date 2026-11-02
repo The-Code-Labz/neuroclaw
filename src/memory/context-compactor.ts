@@ -14,6 +14,7 @@ import { bgChatCompletion } from '../agent/openai-client';
 import { saveSessionSummaryTool } from './memory-tools';
 import { retrieve } from './memory-retriever';
 import { isCompactionSafe, markCompactionGateUsed } from '../agent/turn-state';
+import { compactionTriggerTokens } from '../utils/token-guard';
 
 // ── Model context-window registry ───────────────────────────────────────────
 // Maps model name prefixes → token capacity. Compaction fires at 75% so agents
@@ -338,6 +339,28 @@ export function resetWeakCtxResolutions(): void { _weakCtxResolutions.clear(); }
 export interface HistoryTurn {
   role: 'user' | 'assistant' | 'system' | 'tool';
   text: string;
+  /**
+   * True serialized char cost of the source message, when it exceeds `text`.
+   *
+   * Anthropic histories carry `tool_use` / `tool_result` content blocks, and
+   * the converters render only the `text` blocks into `text` — deliberately,
+   * because raw tool JSON is noise in a summarizer prompt. But those blocks
+   * are still paid for on the wire. Measured: a tool_result turn holding 4 000
+   * chars of output rendered as `text: ''` and so counted as ZERO tokens, so a
+   * tool-heavy session could sit far above the trigger while the compactor
+   * believed it was nearly empty — an under-trigger independent of the budget
+   * bug this field was added alongside.
+   *
+   * Keeping weight separate from text is the point: accounting gets the honest
+   * number, the summarizer still gets clean prose.
+   */
+  chars?: number;
+}
+
+/** Estimated tokens for one turn, charging the true serialized weight. */
+export function turnTokens(t: HistoryTurn): number {
+  const chars = Math.max(t.chars ?? 0, t.text.length);
+  return Math.ceil(chars / 4);
 }
 
 export interface CompactionPlan {
@@ -404,7 +427,12 @@ export async function maybeCompactHistory(input: MaybeCompactInput): Promise<Com
   const { history } = input;
   if (history.length < 2) return null;
 
-  const totalTokens = estimateHistoryTokens(history);
+  // Count the message that is ABOUT to be appended. It is not in `history`
+  // yet, so excluding it let compaction cut to target, report success, and
+  // then have the incoming turn land on top of the freshly-trimmed array in
+  // the same turn. Discord inlines attachment bodies into the message text,
+  // so one incoming message can be six figures of chars on its own.
+  const totalTokens = estimateHistoryTokens(history) + estimateTokens(input.newUserText ?? '');
   const cw = resolveContextWindow(input.model, config.compaction.contextWindow);
 
   let shouldCompact: boolean;
@@ -412,9 +440,21 @@ export async function maybeCompactHistory(input: MaybeCompactInput): Promise<Com
   let keepRecent: number;
 
   if (cw > 0) {
-    // Ratio-based mode
-    const triggerTokens = Math.floor(cw * config.compaction.triggerRatio);
-    targetTokens = Math.floor(cw * config.compaction.targetRatio);
+    // Budget-derived mode. The trigger comes from historyBudgetChars() — the
+    // SAME number capHistoryByBytes() enforces — so compaction always gets a
+    // chance before the byte cap starts deleting. See the ordering invariant
+    // in token-guard.ts: this used to be `cw * triggerRatio`, which for a
+    // 1M-window model sat 5.8x above the cap and so could never be reached.
+    const triggerTokens = compactionTriggerTokens(cw);
+    // Target is a fraction OF THE TRIGGER, not of the window. Expressed
+    // against the window it was 0.75 while the trigger was 0.70 — target
+    // above trigger, so `remaining > targetTokens` below could never fire,
+    // the deepening loop was dead, and the cut fell through to keepRecent
+    // plus the 60-turn ceiling. Deriving it from the trigger makes
+    // `target < trigger` arithmetic rather than a convention, which gives
+    // real hysteresis: cut well under, then stay quiet until it climbs back.
+    const targetOfTrigger = Math.min(0.95, Math.max(0.3, config.compaction.targetRatio));
+    targetTokens = Math.floor(triggerTokens * targetOfTrigger);
     shouldCompact = totalTokens > triggerTokens;
     keepRecent = Math.max(config.compaction.keepRecentMin, config.compaction.keepRecent);
   } else {
@@ -439,52 +479,103 @@ export async function maybeCompactHistory(input: MaybeCompactInput): Promise<Com
     to = from;
   }
 
-  // Ratio mode: walk backwards from `to` to find the cut that lands us
-  // closest to `targetTokens` without going under `keepRecentMin`.
+  let chainedSummaries: string[] | null = null;   // budget mode only
+  let passes = 0;
+
   if (cw > 0) {
-    let removed = 0;
-    for (let i = from; i <= to; i++) {
-      removed += estimateTokens(history[i].text);
-    }
-    // If removing [from..to] still leaves us above target, we need to eat
-    // into the keepRecent buffer (up to keepRecentMin).
-    let remaining = totalTokens - removed;
-    if (remaining > targetTokens) {
-      const overage = remaining - targetTokens;
-      // Try to reclaim more from the keepRecent zone, but never below keepRecentMin.
-      let extraRemoved = 0;
-      let extraIdx = to + 1;
-      while (
-        extraIdx < history.length - config.compaction.keepRecentMin &&
-        (history.length - extraIdx) > config.compaction.keepRecentMin &&
-        extraRemoved < overage
-      ) {
-        extraRemoved += estimateTokens(history[extraIdx].text);
-        extraIdx++;
+    // Cut ONLY as much as needed to land at/below targetTokens.
+    //
+    // The previous implementation always cut [from .. len-1-keepRecent] on any
+    // trigger, then capped the cut at maxCompactTurns "and let the next turn
+    // trigger again". That catch-up never comes: isCompactionSafe() allows ONE
+    // compaction per registered turn, so a backlog wider than the cap never
+    // converged — the session stayed over threshold indefinitely and the byte
+    // cap had to delete the overflow instead, unsummarized.
+    //
+    // Sub-pass bound: each pass feeds summarizeRange(), which hard-caps its LLM
+    // input at 64K chars. Packing ~56K chars of turn text per pass leaves
+    // headroom for the [role] prefixes and the instruction, so every summarizer
+    // call stays bounded however many turns the cold range holds — the property
+    // maxCompactTurns was trying, and failing, to guarantee by count.
+    const SUBRANGE_CHAR_BUDGET = 56_000;
+
+    // Deep-cut boundary. The tail is protected BY COUNT, not by size — a
+    // handful of pathologically large recent messages can alone exceed the
+    // target, in which case no legal cut exists and the session is stuck. If
+    // even a max-depth count-floor cut leaves us over target, deepen the cut
+    // to keep only the very last turn raw. (The anthropic/openai splice
+    // extenders still pull dangling tool pairs into the cold range, so
+    // boundary tool_use/tool_result pairing stays intact.)
+    let toMax = Math.max(from, history.length - 1 - config.compaction.keepRecentMin);
+    if (totalTokens - estimateRangeTokens(history.slice(from, toMax + 1)) > targetTokens) {
+      const deepest = history.length - 2;
+      if (deepest > toMax) {
+        logger.warn('compactor: keep-recent tail alone exceeds target; cutting below keepRecentMin', {
+          sessionId:  input.sessionId ?? null,
+          tailTokens: estimateRangeTokens(history.slice(deepest + 1)),
+          targetTokens,
+        });
+        toMax = deepest;
       }
-      to = extraIdx - 1;
-      remaining = totalTokens - removed - extraRemoved;
     }
 
-    // Cap single-pass compaction to maxCompactTurns.
-    const maxCompact = config.compaction.maxCompactTurns;
-    if (to - from + 1 > maxCompact) {
-      to = from + maxCompact - 1;
-      remaining = totalTokens - estimateRangeTokens(history.slice(from, to + 1));
+    // Start with an empty cold range and extend only as far as the overage
+    // demands, so a cut is never wider than the budget actually requires.
+    to = from - 1;
+    let remaining = totalTokens;
+    chainedSummaries = [];
+    while (remaining > targetTokens && to < toMax) {
+      // Pack the next sub-range greedily up to the char budget, always >= 1
+      // turn so the loop makes progress even on a single oversized message.
+      let end = to + 1;
+      let chars = 0;
+      while (end <= toMax && (chars < SUBRANGE_CHAR_BUDGET || end === to + 1)) {
+        chars += history[end].text.length;
+        end++;
+      }
+      const sub       = history.slice(to + 1, end);
+      const subTokens = estimateRangeTokens(sub);
+      const subSummary = await summarizeRange(sub);
+      passes++;
+      if (!subSummary || subSummary.trim().length < 20) {
+        // Do not advance the cut across a failed summary. Chained summaries
+        // from earlier passes are still spliced — partial convergence beats
+        // none — and with zero passes we fall through to the null return below.
+        logger.warn('compactor: summarizer returned too little content; stopping chain', {
+          passes, turnsCutSoFar: to - from + 1,
+        });
+        break;
+      }
+      chainedSummaries.push(subSummary);
+      to = end - 1;
+      remaining -= subTokens;
     }
-
-    // If after all that we're still above target, we'll compact what we can
-    // and let the next turn trigger again. This avoids giant summarizer calls.
-    targetTokens = remaining;
+    logger.debug('compactor: cut planned', {
+      from, to, passes, totalTokens, targetTokens, remaining,
+      converged: remaining <= targetTokens,
+    });
+    if (to < from) return null;   // nothing summarized — nothing to splice
   }
 
   const cold = history.slice(from, to + 1);
   if (cold.length === 0) return null;
 
-  const summary = await summarizeRange(cold);
-  if (!summary || summary.trim().length < 20) {
-    logger.warn('compactor: summarizer returned too little content; skipping');
-    return null;
+  let summary: string;
+  if (chainedSummaries) {
+    // Budget mode already summarized the cold range, one summary per sub-pass,
+    // chained oldest-first. Parts are labelled only when there is more than
+    // one, so the single-pass shape stays identical to summaries already
+    // riding in live sessions.
+    summary = chainedSummaries.length === 1
+      ? chainedSummaries[0]
+      : chainedSummaries.map((s, i) => `### Part ${i + 1} of ${chainedSummaries!.length}\n${s}`).join('\n\n');
+  } else {
+    // Legacy absolute-threshold mode: one call over the whole cold range.
+    summary = await summarizeRange(cold);
+    if (!summary || summary.trim().length < 20) {
+      logger.warn('compactor: summarizer returned too little content; skipping');
+      return null;
+    }
   }
 
   // Sequential, not Promise.all: the retrieval query is now DERIVED from the
@@ -552,7 +643,7 @@ export async function maybeCompactHistory(input: MaybeCompactInput): Promise<Com
 
 export function estimateHistoryTokens(history: HistoryTurn[]): number {
   let total = 0;
-  for (const t of history) total += estimateTokens(t.text);
+  for (const t of history) total += turnTokens(t);
   return total;
 }
 

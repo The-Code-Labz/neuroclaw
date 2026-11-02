@@ -44,6 +44,7 @@ import {
   maybeCompactHistory,
   type HistoryTurn,
 } from '../memory/context-compactor';
+import { contentCharCost } from '../utils/token-guard';
 import { config } from '../config';
 import { resolveWorkspace } from '../system/workspace';
 import {
@@ -803,7 +804,12 @@ function openAiHistoryToTurns(history: ChatCompletionMessageParam[]): HistoryTur
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       text = m.content.map((p: any) => (typeof p === 'string' ? p : p?.text ?? '')).filter(Boolean).join('\n');
     }
-    return { role, text };
+    // OpenAI puts requested calls on `tool_calls`, NOT in `content`, so the
+    // content cost alone misses them entirely on an assistant turn.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const calls = (m as any).tool_calls;
+    const chars = contentCharCost(m.content) + (calls ? contentCharCost(calls) : 0);
+    return { role, text, chars };
   });
 }
 
@@ -812,10 +818,19 @@ function anthropicHistoryToTurns(history: Anthropic.Messages.MessageParam[]): Hi
     let text = '';
     if (typeof m.content === 'string') text = m.content;
     else if (Array.isArray(m.content)) {
+      // Text blocks render verbatim; tool blocks render as a one-line
+      // descriptor. The summarizer benefits from knowing WHICH tools ran, but
+      // raw argument/result JSON drowns the prose it exists to condense. The
+      // true weight of those blocks rides on `chars` instead.
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      text = (m.content as any[]).map(b => (b?.type === 'text' ? b.text : '')).filter(Boolean).join('\n');
+      text = (m.content as any[]).map(b => {
+        if (b?.type === 'text')        return b.text ?? '';
+        if (b?.type === 'tool_use')    return `[tool: ${b.name ?? 'unknown'}]`;
+        if (b?.type === 'tool_result') return `[tool result: ${contentCharCost(b.content)} chars]`;
+        return '';
+      }).filter(Boolean).join('\n');
     }
-    return { role: m.role as 'user' | 'assistant', text };
+    return { role: m.role as 'user' | 'assistant', text, chars: contentCharCost(m.content) };
   });
 }
 
