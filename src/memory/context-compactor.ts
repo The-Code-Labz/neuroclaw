@@ -438,6 +438,9 @@ export async function maybeCompactHistory(input: MaybeCompactInput): Promise<Com
   let shouldCompact: boolean;
   let targetTokens: number;
   let keepRecent: number;
+  // Hoisted purely so telemetry can record the threshold that actually fired.
+  // 0 means legacy absolute mode, which has no derived trigger.
+  let triggerFired = 0;
 
   if (cw > 0) {
     // Budget-derived mode. The trigger comes from historyBudgetChars() — the
@@ -456,6 +459,7 @@ export async function maybeCompactHistory(input: MaybeCompactInput): Promise<Com
     const targetOfTrigger = Math.min(0.95, Math.max(0.3, config.compaction.targetRatio));
     targetTokens = Math.floor(triggerTokens * targetOfTrigger);
     shouldCompact = totalTokens > triggerTokens;
+    triggerFired = triggerTokens;
     keepRecent = Math.max(config.compaction.keepRecentMin, config.compaction.keepRecent);
   } else {
     // Legacy absolute-threshold fallback
@@ -619,9 +623,23 @@ export async function maybeCompactHistory(input: MaybeCompactInput): Promise<Com
       {
         source:                  'auto_compact',
         turns:                   cold.length,
+        // The sub-pass count is the only DURABLE evidence that the deepening
+        // loop ran. Target used to sit above trigger, so that loop was
+        // unreachable and every event was one blind whole-range cut; `passes
+        // > 1` is how you tell real convergence from that. It reached the
+        // debug log but not this row, which left the fix unverifiable from
+        // telemetry after the log rotates. 0 in legacy absolute mode.
+        passes,
         tokens_before:           totalTokens,
         tokens_reclaimed:        tokensReclaimed,
         tokens_remaining:        tokensRemaining,
+        // Durable proof of the ordering invariant: trigger must stay strictly
+        // below the byte cap, or tier 2 deletes before tier 1 summarizes.
+        // Recording the threshold that actually fired means a future
+        // regression is visible in the row itself, not only by re-deriving it
+        // from whatever config happened to be live at the time.
+        trigger_tokens:          triggerFired,
+        target_tokens:           targetTokens,
         memory_id:               summaryRef.memory_id,
         vault_path:              summaryRef.vault_path,
         session_id:              input.sessionId ?? null,

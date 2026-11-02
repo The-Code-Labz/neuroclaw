@@ -270,3 +270,68 @@ test('W3: tool weight counts toward the compaction trigger', async () => {
   const plan = await maybeCompactHistory({ history });
   assert.notEqual(plan, null, 'tool-weighted history must trigger compaction');
 });
+
+/**
+ * C4  The sub-pass count, the trigger that fired and the target reached only
+ *     ever reached a DEBUG log line, never the durable hive_mind row. That
+ *     made the two defects this file exists to pin unverifiable from
+ *     telemetry once the log rotated: `passes` is the only evidence the
+ *     deepening loop ran at all (target used to sit ABOVE trigger, so it was
+ *     unreachable and every event was one blind whole-range cut), and
+ *     `trigger_tokens` is the only evidence the ordering invariant held
+ *     (trigger strictly below the byte cap, so tier 1 summarizes before
+ *     tier 2 deletes).
+ *
+ *     Read back from the sandbox DB rather than asserting on the plan object,
+ *     because the plan is not what a future operator inspects — the row is.
+ *
+ *     NOTE: agentId is deliberately omitted. hive_mind.agent_id is a FK to
+ *     agents(id) and logHive swallows the constraint failure, so passing a
+ *     synthetic id would make the row silently vanish and this test would
+ *     fail for a reason that has nothing to do with its subject.
+ */
+test('C4: passes, trigger and target land in the durable telemetry row', async () => {
+  const { trigger, target } = thresholds();
+  const history: import('../memory/context-compactor').HistoryTurn[] =
+    [{ role: 'system', text: 'You are a test agent.' }];
+  // Wide enough backlog to force more than one sub-pass, so `passes > 1` is a
+  // real observation rather than a value that would appear anyway.
+  const perTurnChars = 20_000;
+  const needed = Math.ceil((trigger * 4 * 2.5) / perTurnChars);
+  for (let i = 0; i < needed; i++) {
+    history.push({ role: i % 2 === 0 ? 'user' : 'assistant', text: 'x'.repeat(perTurnChars) });
+  }
+
+  const { getDb } = await import('../db');
+  const before = (getDb()
+    .prepare(`SELECT COUNT(*) n FROM hive_mind WHERE metadata LIKE '%auto_compact%'`)
+    .get() as { n: number }).n;
+
+  const plan = await maybeCompactHistory({ history, sessionId: 'c4-session' });
+  assert.notEqual(plan, null, 'fixture must trigger compaction');
+
+  const row = getDb()
+    .prepare(`SELECT metadata FROM hive_mind
+              WHERE metadata LIKE '%auto_compact%'
+              ORDER BY rowid DESC LIMIT 1`)
+    .get() as { metadata: string } | undefined;
+  // Guard against the FK-swallow failure mode: if the insert were dropped we
+  // would be reading a stale row and every assertion below would be bogus.
+  const after = (getDb()
+    .prepare(`SELECT COUNT(*) n FROM hive_mind WHERE metadata LIKE '%auto_compact%'`)
+    .get() as { n: number }).n;
+  assert.equal(after, before + 1, 'exactly one new auto_compact row must have landed');
+  assert.ok(row, 'telemetry row must exist');
+
+  const meta = JSON.parse(row!.metadata) as Record<string, unknown>;
+  assert.ok(
+    typeof meta.passes === 'number' && (meta.passes as number) > 1,
+    `passes must record the deepening loop, got ${JSON.stringify(meta.passes)}`,
+  );
+  assert.equal(meta.trigger_tokens, trigger, 'trigger_tokens must be the threshold that fired');
+  assert.equal(meta.target_tokens, target, 'target_tokens must be the target actually used');
+  assert.ok(
+    (meta.target_tokens as number) < (meta.trigger_tokens as number),
+    'target must stay strictly below trigger or the deepening loop is dead again',
+  );
+});
