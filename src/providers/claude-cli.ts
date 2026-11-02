@@ -15,6 +15,7 @@ import { recordGiveUp } from '../system/give-up-telemetry';
 import { resolveContextWindow } from '../memory/context-compactor';
 import { NativeSpanTracker } from './native-trace';
 import { NativeToolEventTracker } from './native-tool-events';
+import { prepareProviderGitEnv } from '../system/nc-git-env';
 
 /**
  * Genuine "the prompt no longer fits the model's window" signatures, as the
@@ -691,7 +692,13 @@ async function* runQuery(opts: ClaudeCliOptions, attempt = 0): AsyncGenerator<st
     // SDK child env, and prepare a scrubber for the streamed deltas.
     const sub = await buildAgentScopedEnv(opts.agentId ?? null, 'claude-cli', buildChildEnv());
     // Gateway mode wins last so its ANTHROPIC_* overrides any broker-injected key.
-    const childEnv = opts.gateway ? applyGatewayEnv(sub.env, opts.gateway, opts.model) : sub.env;
+    const gatewayEnv = opts.gateway ? applyGatewayEnv(sub.env, opts.gateway, opts.model) : sub.env;
+    // When this turn's cwd is the guarded main checkout, route the Agent SDK's
+    // native Bash/git calls through the coordination-lock shim with real
+    // attribution (Phase 2 WS-A — mirrors codex-cli.ts/opencode-cli.ts).
+    const childEnv = await prepareProviderGitEnv(
+      gatewayEnv, opts.agentId ?? undefined, opts.sessionId, opts.cwd ?? process.cwd(),
+    );
     const scrubber = createStreamScrubber(sub.resolved);
     // Redact broker-resolved secrets AND the gateway key from any logged stderr.
     scrubSecrets = { ...sub.resolved, ...(opts.gateway?.apiKey ? { GATEWAY_KEY: opts.gateway.apiKey } : {}) };
