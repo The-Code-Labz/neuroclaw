@@ -2,6 +2,7 @@ import { EventEmitter } from 'events';
 import { randomUUID } from 'crypto';
 import { getDb, getSharedCommsNotesForAgent } from '../db';
 import { redactSecretShapes } from '../utils/secret-shape-redact';
+import { logger } from '../utils/logger';
 
 export const hiveEvents = new EventEmitter();
 hiveEvents.setMaxListeners(50);
@@ -224,6 +225,44 @@ export interface HiveEvent {
 // Agent name cache to avoid repeated DB lookups during logHive
 const agentNameCache = new Map<string, string>();
 
+/**
+ * `hive_mind` carries TWO foreign keys — `agent_id REFERENCES agents(id)` and
+ * `run_id REFERENCES runs(id)` — and FK enforcement is forced ON for the life of
+ * the process (see db.ts, post-migration pragma restore). So an id that names no
+ * registered row rejects the INSERT outright, and because logHive is
+ * fire-and-forget the whole event used to vanish silently: the telemetry we rely
+ * on to tell "this never ran" from "this ran and wasn't recorded" was itself
+ * lossy, in exactly the failure modes where attribution is most likely to be
+ * wrong (synthetic ids, a run row written after its first event, a deleted agent).
+ *
+ * SQLite reports only "FOREIGN KEY constraint failed" — it never names the
+ * offending column — so a surgical retry would need extra lookups on the hot
+ * path. Instead we null BOTH attribution columns, preserve the originals in
+ * metadata, and keep the event. Degrade the attribution, never the event: an
+ * event with unknown provenance is strictly more useful than no event at all.
+ */
+function isForeignKeyViolation(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (typeof code === 'string' && code.includes('FOREIGNKEY')) return true;
+  return /FOREIGN KEY constraint failed/i.test(err instanceof Error ? err.message : String(err));
+}
+
+/**
+ * Re-serialize metadata with the attribution we had to drop. Caller metadata may
+ * be any shape, so non-plain-object payloads (arrays, primitives) are nested
+ * under `original_metadata` rather than spread — spreading an array would turn it
+ * into numeric keys and spreading a primitive would silently discard it.
+ */
+function degradeMetadata(metadata: unknown, agentId?: string, runId?: string): string {
+  const isPlainObject = typeof metadata === 'object' && metadata !== null && !Array.isArray(metadata);
+  const out: Record<string, unknown> = isPlainObject ? { ...(metadata as Record<string, unknown>) } : {};
+  if (metadata !== undefined && !isPlainObject) out.original_metadata = metadata;
+  out.attribution_degraded = true;
+  out.original_agent_id    = agentId ?? null;
+  out.original_run_id      = runId ?? null;
+  return JSON.stringify(out);
+}
+
 export function logHive(
   action: HiveAction,
   summary: string,
@@ -235,45 +274,62 @@ export function logHive(
   try {
     const id  = randomUUID();
     const db  = getDb();
-    db.prepare(`
+    const stmt = db.prepare(`
       INSERT INTO hive_mind (id, agent_id, action, summary, metadata, run_id, session_id)
       VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      id,
-      agentId ?? null,
-      action,
-      summary,
-      metadata !== undefined ? JSON.stringify(metadata) : null,
-      runId ?? null,
-      sessionId ?? null,
-    );
+    `);
+
+    // What actually landed, which is what the SSE event must report — a live
+    // timeline claiming an agent the durable row does not carry is worse than
+    // one honestly showing unknown provenance.
+    let landedAgentId: string | null = agentId ?? null;
+    let landedRunId:   string | null = runId ?? null;
+    let landedMeta:    string | null = metadata !== undefined ? JSON.stringify(metadata) : null;
+
+    try {
+      stmt.run(id, landedAgentId, action, summary, landedMeta, landedRunId, sessionId ?? null);
+    } catch (err) {
+      if (!isForeignKeyViolation(err)) throw err; // unrelated failure — don't mask it
+      landedAgentId = null;
+      landedRunId   = null;
+      landedMeta    = degradeMetadata(metadata, agentId, runId);
+      stmt.run(id, null, action, summary, landedMeta, null, sessionId ?? null);
+      // Stable message text with the variable ids in `data` — the logger throttles
+      // on level+message only, so a systematically-wrong call site collapses into
+      // a counted summary instead of flooding the log.
+      logger.warn('[hive] FK violation on event attribution — event retained with NULL agent_id/run_id', {
+        action, agentId: agentId ?? null, runId: runId ?? null,
+      });
+    }
+
     // Emit for live SSE stream (best-effort — never crashes main flow)
     try {
       let agentName: string | null = null;
-      if (agentId) {
-        agentName = agentNameCache.get(agentId) ?? null;
+      if (landedAgentId) {
+        agentName = agentNameCache.get(landedAgentId) ?? null;
         if (!agentName) {
-          const row = db.prepare('SELECT name FROM agents WHERE id = ?').get(agentId) as { name: string } | undefined;
+          const row = db.prepare('SELECT name FROM agents WHERE id = ?').get(landedAgentId) as { name: string } | undefined;
           agentName = row?.name ?? null;
-          if (agentName) agentNameCache.set(agentId, agentName);
+          if (agentName) agentNameCache.set(landedAgentId, agentName);
         }
       }
       const ev: HiveEvent = {
         id,
-        agent_id:   agentId ?? null,
+        agent_id:   landedAgentId,
         agent_name: agentName,
         action,
         summary,
-        metadata:   metadata !== undefined ? JSON.stringify(metadata) : null,
+        metadata:   landedMeta,
         created_at: new Date().toISOString(),
-        run_id:     runId ?? null,
+        run_id:     landedRunId,
         session_id: sessionId ?? null,
       };
       pushToHiveRing(ev);
       hiveEvents.emit('event', ev);
     } catch { /* ignore */ }
   } catch {
-    // Never let hive logging crash the main flow
+    // Never let hive logging crash the main flow. If the degraded retry above
+    // also failed the event is genuinely unrecordable — nothing better to do.
   }
 }
 
