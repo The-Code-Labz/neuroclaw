@@ -619,6 +619,49 @@ test('bypassDefense still returns before the guarded slot (pinned by memory-defe
   assert.ok(body.indexOf('if (opts.bypassDefense) return base;') < body.indexOf('cachedGuarded'));
 });
 
+test('C2 decorrupt pin: the bypassDefense path enqueues NO cognition job', () => {
+  // THE SINGLE MOST DANGEROUS FUTURE REGRESSION in the cognition worker
+  // (spec §6 test 14, security condition C2).
+  //
+  // broker/memoryDecorrupt.ts is the one sanctioned bypassDefense caller in
+  // the tree: it RESTORES text an earlier scrub mangled, writing back
+  // DE-REDACTED title/summary. If that path ever reached the cognition enqueue
+  // site, the worker would ship the de-redacted prose — the original
+  // credentials, reconstructed — to the judge host. The C1b payload scrub
+  // could not save it, because the whole point of decorrupt is to undo
+  // redaction.
+  //
+  // Two independent properties make that impossible, and BOTH are asserted —
+  // either alone is one refactor away from being the only thing standing
+  // between a credential sweep and an egress path:
+  //
+  //   1. the enqueue lives INSIDE withMemoryIntegrity, and
+  //   2. the bypass returns `base` BEFORE withMemoryIntegrity is applied.
+  const body = STORE_SRC.slice(STORE_SRC.indexOf('export async function getMemoryStore'));
+  const bypassIdx    = body.indexOf('if (opts.bypassDefense) return base;');
+  const integrityIdx = body.indexOf('withMemoryIntegrity(base)');
+  assert.ok(bypassIdx > 0 && integrityIdx > 0);
+  assert.ok(bypassIdx < integrityIdx,
+    'the bypass must return the RAW adapter before the integrity decorator is constructed — '
+    + 'decorrupt writes de-redacted text and must never reach a judge payload');
+
+  // Property 1: the enqueue site is in the decorator module, and ONLY there.
+  const integritySrc = readFileSync(join(__dirname, 'memory-integrity-store.ts'), 'utf8');
+  assert.match(integritySrc, /enqueueExtractionJudge\(/,
+    'the extraction_judge enqueue belongs to the integrity decorator (inside defense, post-redaction)');
+  assert.ok(!/enqueueExtractionJudge\(/.test(STORE_SRC),
+    'getMemoryStore() itself must NOT enqueue — memory-store.ts sits OUTSIDE defense, so an '
+    + 'enqueue there would see pre-redaction text and defeat C1b for every write, not just decorrupt');
+
+  // And decorrupt genuinely still uses the bypass, so this pin guards a live
+  // path rather than a hypothetical one.
+  const decorruptSrc = readFileSync(join(__dirname, '..', 'broker', 'memoryDecorrupt.ts'), 'utf8');
+  assert.match(decorruptSrc, /getMemoryStore\(\s*\{\s*bypassDefense:\s*true\s*\}\s*\)/,
+    'decorrupt must still take the bypass — if it stopped, this pin needs rewriting, not deleting');
+  assert.ok(!/enqueue(ExtractionJudge|CognitionJob|VerdictBackfill)/.test(decorruptSrc),
+    'the decorrupt sweep must never enqueue a cognition job directly either');
+});
+
 test('every new MemoryStore method is classified in the defense exhaustiveness gate', () => {
   // `satisfies Record<keyof MemoryStore, …>` makes this a compile error, so tsc
   // is the real enforcement. This asserts the CLASSIFICATION, which the type

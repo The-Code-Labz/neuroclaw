@@ -1100,6 +1100,27 @@ export function runMigrations(database: Database.Database): void {
     'CREATE INDEX IF NOT EXISTS idx_cognition_results_memory ON memory_cognition_results(memory_id, created_at)',
     // C3 purge index: finds terminal jobs whose payload retention has expired.
     'CREATE INDEX IF NOT EXISTS idx_cognition_purge ON memory_cognition_jobs(status, completed_at) WHERE completed_at IS NOT NULL',
+    // Change 4 (spec §4.6): the injection verdict cache the preinject filter
+    // reads. A SEPARATE TABLE, not a column on the 78k-row memory_index — (a)
+    // no migration on the hot table, (b) cognition output lives in cognition
+    // tables, (c) an ABSENT ROW IS THE FAIL-OPEN STATE for free, which is the
+    // property the whole filter's safety rests on. Typed values only (C4): no
+    // claim prose, so preinject reading it adds zero leak surface beyond what
+    // the row's own injection would already carry. No FK to memory_index — the
+    // referenced row may live entirely in the supabase backend (same treatment
+    // as memory_integrity_log).
+    `CREATE TABLE IF NOT EXISTS memory_cognition_verdicts (
+      memory_id     TEXT PRIMARY KEY,
+      inject_value  TEXT NOT NULL,     -- worth_injecting | context_only | never_inject
+      confidence    REAL NOT NULL,     -- normalized 0-1 for the inject_value answer
+      inject_contexts TEXT,            -- §4.4: STORED ONLY, never acted on in P0
+      judge_backend TEXT NOT NULL,
+      result_id     TEXT,              -- link into memory_cognition_results
+      judged_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    )`,
+    // Backfill scan predicate (§4.6): memory_index LEFT JOIN verdicts WHERE
+    // verdict IS NULL. The PK covers the join; this covers the batch ordering.
+    'CREATE INDEX IF NOT EXISTS idx_cognition_verdicts_judged ON memory_cognition_verdicts(judged_at)',
     // v1.7: graph-lite — entities + relationships extracted alongside each memory.
     // Lifts Graphiti's auto-extraction principle without taking on Neo4j. The
     // extractor folds entity/relationship discovery into its existing JSON

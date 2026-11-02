@@ -82,6 +82,57 @@ export function applyExemptCap<T extends { type: string; score?: number }>(
   };
 }
 
+/* ───────────── cognition injection-verdict filter (Change 4, §4.6) ───────── */
+
+/**
+ * The set of `memory_id`s the cognition judge has condemned for AMBIENT
+ * injection — `context_only` or `never_inject` at/above the confidence floor.
+ *
+ * "Judge once at birth, filter forever": this is a CACHE READ, never a judge
+ * call. No judge call ever sits inside a turn (§3 invariant), which is why the
+ * verdict lives in a table and this function imports a store, not a client.
+ *
+ * FAIL-OPEN, ALWAYS — and the direction is deliberate, so review must not
+ * "fix" it. Missing row, db fault, unknown verdict value, low confidence, flag
+ * off, hit without a `memory_id` → the row PASSES. The degradation target here
+ * is TODAY'S BEHAVIOR, never silence; that is the inverse of the usual
+ * security posture because a filter that empties an agent's memory block on a
+ * db hiccup is a worse outage than one that occasionally injects a noisy row.
+ * Same warn-level log shape as the retrieval-outage path below it.
+ *
+ * `search_memory` is untouched on purpose: a `never_inject` row stays fully
+ * searchable. We are curating what INTERRUPTS an agent's reasoning, not
+ * censoring what it may find.
+ */
+async function loadCondemnedMemoryIds(
+  hits: Array<{ memory_id?: string }>,
+): Promise<Set<string>> {
+  const empty = new Set<string>();
+  const cog = config.memoryCognition;
+  // Kill switch (test 25): not armed → empty set → the caller's filter is a
+  // provable no-op and the emitted block is byte-identical to today's, even
+  // with condemned verdicts sitting in the table.
+  if (!cog.armInject) return empty;
+  const ids = hits.map(h => h.memory_id).filter((id): id is string => !!id);
+  if (ids.length === 0) return empty;
+  try {
+    const { getVerdictsFor } = await import('./cognition/store');
+    const verdicts = getVerdictsFor(ids);
+    const condemned = new Set<string>();
+    for (const [id, v] of verdicts) {
+      if (v.inject_value !== 'context_only' && v.inject_value !== 'never_inject') continue;
+      if (!(v.confidence >= cog.injectMinConfidence)) continue;
+      condemned.add(id);
+    }
+    return condemned;
+  } catch (err) {
+    logger.warn('memory: preinject verdict lookup failed — injecting every survivor', {
+      error: (err as Error)?.message ?? String(err),
+    });
+    return empty;
+  }
+}
+
 function _buildMemoryContextBlockInner(opts: {
   query:    string;
   agentId?: string | null;
@@ -124,7 +175,13 @@ function _buildMemoryContextBlockInner(opts: {
       // decay-exempt but categorize() files them under `Other`, so a cap
       // applied per group would miss them and report a block as compliant
       // while it carried three immortal rows.
-      type Hit = { type: string; title: string; summary: string; score?: number };
+      // `memory_id` is widened in deliberately (cognition Change 4, §4.6). The
+      // underlying objects are structurally `RetrievalHit`s and already carry
+      // it (memory-retriever.ts:19), but this local alias NARROWED IT AWAY, so
+      // the verdict filter below could not read `h.memory_id` through it at
+      // all. Optional, because a hit lacking an id is verdict-unknown and must
+      // pass — see the filter's fail-open contract.
+      type Hit = { type: string; title: string; summary: string; score?: number; memory_id?: string };
       let dropped = 0;
       const groups = groupBy.map((g) => {
         const all = (result[g.key] as Hit[] | undefined) ?? [];
@@ -139,7 +196,31 @@ function _buildMemoryContextBlockInner(opts: {
       // sequence. Changing the group order silently changes which memory the
       // agent is shown.
       const flat = groups.flatMap(g => g.arr);
-      const cap  = applyExemptCap(flat, cfg.preinjectExemptMax, decayClassFor);
+
+      // ── Cognition injection-verdict filter (Change 4, §4.6) ──────────────
+      //
+      // A SECOND ASYNC LINK, not an await folded into this callback. The ids
+      // are only knowable after `retrieve()` resolves, so a chained link is
+      // the honest shape — and it keeps the read provably off the synchronous
+      // path of the turn. The lookup is LOCAL (sqlite/supabase row read); it
+      // must never make a network call, and a fetch spy pins that.
+      //
+      // POSITION IS LOAD-BEARING: this runs BEFORE applyExemptCap so a
+      // condemned exempt row does not burn a scarce cap slot that a legitimate
+      // exempt row needs. Moving it after the cap keeps every unit test green
+      // and silently reintroduces the defect.
+      //
+      // Filtering `flat` alone is sufficient and deliberate: the render loop
+      // below already intersects each group against `survivors`, which derives
+      // from `flat`, so a hit removed here cannot reach the output through any
+      // other path.
+      return loadCondemnedMemoryIds(flat).then((condemned) => {
+      const admitted = condemned.size === 0
+        ? flat                                    // provable no-op: same reference
+        : flat.filter(h => !(h.memory_id && condemned.has(h.memory_id)));
+      const verdictDropped = flat.length - admitted.length;
+
+      const cap  = applyExemptCap(admitted, cfg.preinjectExemptMax, decayClassFor);
       // Identity set, not titles — see applyExemptCap. When the cap is off this
       // set contains every hit, so the filter below is a provable no-op and the
       // emitted block is byte-identical.
@@ -162,6 +243,11 @@ function _buildMemoryContextBlockInner(opts: {
       if (dropped > 0) {
         logger.debug('memory: preinject dropped low-scoring hits', { kept, dropped, minScore });
       }
+      if (verdictDropped > 0) {
+        logger.debug('memory: preinject dropped condemned hits', {
+          kept, verdictDropped, minConfidence: config.memoryCognition.injectMinConfidence,
+        });
+      }
       if (cap.dropped > 0) {
         logger.debug('memory: preinject exempt cap dropped lines', {
           kept, exemptDropped: cap.dropped, cap: cfg.preinjectExemptMax,
@@ -171,6 +257,7 @@ function _buildMemoryContextBlockInner(opts: {
       lines.push('Cite these by title when they apply. Prefer reusing existing procedures over re-deriving them. ' +
         'Call `search_memory` / `write_vault_note` for things this preview missed.');
       return lines.join('\n');
+      });
     })
     .catch((err) => {
       // Was a bare `.catch(() => '')`. A retrieval OUTAGE and "no relevant
