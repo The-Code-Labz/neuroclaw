@@ -97,6 +97,13 @@ beforeEach(() => {
   embeddingsAvailable = true;
   delete process.env.MEMORY_RELEVANCE_FLOOR;
   delete process.env.MEMORY_PREINJECT_EXEMPT_MAX;
+  // Pin the rerank stage OFF: this file tests the relevance floor and preinject
+  // cap planes. With RAG_RERANK_ENABLED left to the environment, the fixtures
+  // below (fake rows with fake text) would be rescored by the real cross-encoder
+  // service and gated by the logit floor — this suite has no reranker mock, and
+  // its assertions would silently test the rerank plane instead of the floor
+  // plane. The rerank stage's own plane is memory-rerank.test.ts.
+  delete process.env.RAG_RERANK_ENABLED;
   process.env.MEMORY_PREINJECT_MAX     = '3';
   process.env.MEMORY_MMR_LAMBDA        = '1';   // disable MMR: it reorders, and
                                                 // this file is testing admission

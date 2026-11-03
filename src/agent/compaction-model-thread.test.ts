@@ -18,10 +18,22 @@
  * This is a silent-underspecification bug: `model` is OPTIONAL on
  * MaybeCompactInput, so TypeScript never complained, and a test that only
  * asserted "compaction works" passed in the broken state. Every assertion
- * below is therefore written against the SPECIFIC broken behaviour — a
- * 300k-token history must NOT compact under a 1M window but MUST compact
- * under the 200k fallback — and against the call sites actually threading
- * `agentRecord?.model` through. It fails on the pre-fix tree and passes after.
+ * below is therefore written against the SPECIFIC broken behaviour — a history
+ * sized between the two windows' triggers must NOT compact under the 1M window
+ * but MUST compact under the 200k fallback — and against the call sites
+ * actually threading `agentRecord?.model` through.
+ *
+ * FIXTURE SIZING MOVED (2026-11-01), AND IS NOW DERIVED.
+ * The original fixture was hard-coded at ~300k estimated tokens, chosen to sit
+ * between `200k * 0.70 = 140k` and `1M * 0.70 = 700k`. Both triggers moved when
+ * the trigger started deriving from historyBudgetChars() — the same budget the
+ * byte cap enforces — because the old 700k trigger sat 5.8x ABOVE that cap and
+ * so could never be reached (the cap runs in getOrCreate*History(), which every
+ * compaction call site reads on the line immediately before compacting). The
+ * property under test is unchanged and still load-bearing: passing the model
+ * must change the decision. Only the window between the two triggers moved, so
+ * the fixture is now COMPUTED from the live triggers rather than hard-coded —
+ * a future budget change resizes it instead of silently breaking it.
  *
  * Run with:
  *   node --experimental-test-module-mocks --import tsx --test \
@@ -76,10 +88,21 @@ mock.module('../memory/memory-tools', {
 // Deferred imports: the package is CJS (no top-level await), and the dynamic
 // imports MUST run after mock.module() above so the stubs are in place.
 let maybeCompactHistory: typeof import('../memory/context-compactor').maybeCompactHistory;
+let estimateHistoryTokens: typeof import('../memory/context-compactor').estimateHistoryTokens;
+let compactionTriggerTokens: typeof import('../utils/token-guard').compactionTriggerTokens;
 let config: typeof import('../config').config;
 before(async () => {
-  ({ maybeCompactHistory } = await import('../memory/context-compactor'));
+  ({ maybeCompactHistory, estimateHistoryTokens } = await import('../memory/context-compactor'));
+  ({ compactionTriggerTokens } = await import('../utils/token-guard'));
   ({ config } = await import('../config'));
+  // Size the fixture midway between the two triggers. Computed in `before`
+  // because the triggers come from the implementation, not from constants here.
+  const lo = compactionTriggerTokens(config.compaction.contextWindow);  // 200k fallback
+  const hi = compactionTriggerTokens(1_000_000);                        // claude-sonnet-5
+  assert.ok(hi > lo, `derivation broken: 1M trigger ${hi} must exceed fallback trigger ${lo}`);
+  const midTokens  = Math.floor((lo + hi) / 2);
+  const charsPerTurn = 20_000;
+  HISTORY = buildHistory(Math.ceil((midTokens * 4) / charsPerTurn), charsPerTurn);
 });
 
 /** Build a history whose estimated size sits strictly between the two triggers. */
@@ -95,24 +118,28 @@ function buildHistory(turnCount: number, charsPerTurn: number): import('../memor
   return history;
 }
 
-// 60 turns × 20k chars ≈ 1.2M chars ÷ 4 ≈ 300k estimated tokens.
-//   fallback trigger (200k × 0.70) = 140k   → must compact
-//   sonnet-5 trigger (1M  × 0.70) = 700k   → must NOT compact
-const HISTORY = buildHistory(60, 20_000);
+/** Sized in `before()` to sit strictly between the fallback and 1M triggers. */
+let HISTORY: import('../memory/context-compactor').HistoryTurn[];
 
 test('history size sits between the two trigger points (sanity)', () => {
   assert.ok(config.compaction.contextWindow === 200_000, 'test assumes the 200k fallback');
-  assert.ok(config.compaction.triggerRatio > 0 && config.compaction.triggerRatio < 1);
+  const lo = compactionTriggerTokens(config.compaction.contextWindow);
+  const hi = compactionTriggerTokens(1_000_000);
+  const size = estimateHistoryTokens(HISTORY);
+  // Without this the two behavioural tests below could both pass for the wrong
+  // reason — e.g. a fixture under BOTH triggers never compacts either way.
+  assert.ok(size > lo, `fixture ${size} must exceed the fallback trigger ${lo}`);
+  assert.ok(size < hi, `fixture ${size} must sit below the 1M trigger ${hi}`);
 });
 
-test('model-derived window: claude-sonnet-5 (1M) does NOT compact a 300k history', async () => {
+test('model-derived window: claude-sonnet-5 (1M) does NOT compact a mid-sized history', async () => {
   const plan = await maybeCompactHistory({ history: HISTORY, model: 'claude-sonnet-5' });
   assert.equal(plan, null, '300k tokens is far below the 1M window\'s 700k trigger — compacting here is the bug');
 });
 
-test('fallback window: no model DOES compact the same 300k history', async () => {
+test('fallback window: no model DOES compact the same history', async () => {
   const plan = await maybeCompactHistory({ history: HISTORY });
-  assert.notEqual(plan, null, 'without a model the 200k fallback must trigger at 140k — if this is null the window table is not being consulted at all');
+  assert.notEqual(plan, null, 'without a model the narrower fallback budget must trigger — if this is null the window table is not being consulted at all');
   assert.equal(plan!.from, 1, 'system prompt at index 0 is never compacted');
   assert.ok(plan!.tokensReclaimed > 0);
 });

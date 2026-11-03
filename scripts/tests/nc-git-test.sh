@@ -904,6 +904,66 @@ test_s_redirect_refusal() {
   fi
 }
 
+# (t) AC5 — the actual hole this closes: `git clean -fd` has no pre-clean hook,
+# so the reference-transaction hook CANNOT catch it (ref-triggered, tree
+# untouched by clean). The PATH shim routing the command through nc-git.sh is
+# the ONLY mechanism that can snapshot an untracked file before clean deletes
+# it. Prove both halves: routed-through-the-shim captures a real commit SHA;
+# bypassing it (raw git, exactly what the unshimmed claude-cli/hermes-cli env
+# used to hand the native Bash tool) leaves no snapshot and no audit trace.
+test_t_clean_fd_snapshot() {
+  say "test (t) AC5: clean -fd snapshot via wrapper vs. unguarded bypass"
+  git -C "$MAIN" checkout -q main
+  git -C "$MAIN" reset --hard origin/main -q || true
+
+  # Mirror production topology before exercising clean -fd. In the real
+  # /home/neuroclaw-v1, scripts/nc-git.sh + scripts/git-shim/git are tracked
+  # and logs/ is .gitignore'd, so `git clean -fd` (no -x) never touches them.
+  # This harness copied them onto disk with `cp`, not `git add` — track +
+  # ignore them now so clean -fd exercises the real-world case instead of
+  # deleting its own wrapper's infra as a pure test-fixture artifact.
+  grep -q '^logs/$' "$MAIN/.gitignore" 2>/dev/null || echo "logs/" >> "$MAIN/.gitignore"
+  git -C "$MAIN" add -f scripts/nc-git.sh scripts/git-shim/git .gitignore
+  git -C "$MAIN" commit -q -m "test fixture: track wrapper + ignore logs (mirrors production)"
+
+  # -- guarded path: route through the shim, exactly as the fixed providers do --
+  echo "precious-untracked-work" > "$MAIN/at-risk.txt"
+  if PATH="$SHIM_DIR:$PATH" bash -lc "git -C '$MAIN' clean -fd" >/dev/null 2>&1; then
+    ok "(t) shim-routed clean -fd succeeded"
+  else
+    bad "(t) shim-routed clean -fd failed"
+  fi
+  if [ -e "$MAIN/at-risk.txt" ]; then
+    bad "(t) at-risk.txt should have been removed by clean -fd"
+  else
+    ok "(t) at-risk.txt was removed (clean actually ran)"
+  fi
+  local snap
+  snap="$(last_wrapper_field snapshot)"
+  if [ -n "$snap" ] && git -C "$MAIN" cat-file -e "$snap" 2>/dev/null; then
+    ok "(t) guarded clean -fd recorded a real snapshot commit ($snap)"
+  else
+    bad "(t) guarded clean -fd produced no usable snapshot SHA (got '${snap:-<empty>}')"
+  fi
+
+  # -- bypass path: raw git, no shim, no wrapper — the pre-fix behaviour --
+  echo "precious-untracked-work-2" > "$MAIN/at-risk-2.txt"
+  local before_lines after_lines
+  before_lines="$(wc -l < "$MAIN/logs/git-audit.log" 2>/dev/null || echo 0)"
+  git -C "$MAIN" clean -fd -q
+  after_lines="$(wc -l < "$MAIN/logs/git-audit.log" 2>/dev/null || echo 0)"
+  if [ -e "$MAIN/at-risk-2.txt" ]; then
+    bad "(t) at-risk-2.txt should have been removed by the bypass clean -fd"
+  else
+    ok "(t) bypass clean -fd deleted the file with zero recovery path (the proven hole)"
+  fi
+  if [ "$after_lines" -eq "$before_lines" ]; then
+    ok "(t) bypass clean -fd left NO audit trace (log line count unchanged: $before_lines) — proves clean has no hook to fall back on"
+  else
+    bad "(t) bypass clean -fd unexpectedly appended $((after_lines - before_lines)) audit line(s) — re-check the hook-independence assumption"
+  fi
+}
+
 # Run all tests.
 test_tracked_exec_bits
 test_a_worktree_unaffected
@@ -925,6 +985,7 @@ test_p_tmux_env_no_recursion
 test_q_audit_redaction
 test_r_global_flag_resolution
 test_s_redirect_refusal
+test_t_clean_fd_snapshot
 
 printf '\n'
 if [ "$FAILED" -eq 0 ]; then

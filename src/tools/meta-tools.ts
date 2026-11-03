@@ -130,6 +130,20 @@ export async function handleSearchTools(
   { query, limit = 10 }: z.infer<typeof searchToolsSchema>,
   ctx: ToolContext,
 ): Promise<unknown> {
+  // Trace: a search_tools call is the observable signature of a RETRIEVAL MISS —
+  // the agent wanted a capability that was not in its upfront offer. Without this
+  // the miss is invisible: the follow-up call_tool is logged under the INNER tool
+  // name (see handleCallTool), which is indistinguishable from the tool having
+  // been offered directly. That blind spot is what made per-agent allowlists
+  // unjudgeable — 17,809 traced tool calls over 14 days carried zero meta-tool
+  // rows, which reads as "nobody searches" when it actually means "nothing counts".
+  //
+  // Placed INSIDE the handler, not in dispatchMetaTool, because claude-sdk.ts
+  // calls handleSearchTools directly and never goes through that dispatcher — the
+  // same reason the existing call_tool trace lives in handleCallTool. A trace in
+  // the dispatcher would silently miss every claude-cli agent.
+  logToolCall('search_tools', { query, limit }, ctx);
+
   const q = query.toLowerCase().trim();
   const qNorm = normalizeSearchText(query);
   const qTokens = qNorm.split(/\s+/).filter(Boolean);
@@ -181,8 +195,16 @@ export async function handleSearchTools(
 
 export async function handleGetToolSchema(
   { name }: z.infer<typeof getToolSchemaSchema>,
-  _ctx: ToolContext,
+  ctx: ToolContext,
 ): Promise<unknown> {
+  // Trace: this is the actionable half of a miss. search_tools says the agent
+  // went looking; get_tool_schema names the specific tool it settled on, which
+  // is exactly the datum needed to decide whether a tier is too narrow. Logged
+  // before resolution so an unknown-tool request is recorded too — a schema
+  // lookup for a tool that does not exist is a different defect (stale guidance
+  // or a hallucinated name) and must not be silently dropped.
+  logToolCall('get_tool_schema', { name }, ctx);
+
   const staticTool = findTool(name);
   if (staticTool) {
     return {

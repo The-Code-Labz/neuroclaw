@@ -156,18 +156,71 @@ _persistent
 # it blocked merges for three days in Sept 2026, and it is what makes
 # `git stash` (which has destroyed colleague work in this shared checkout
 # twice) look like a reasonable way to get unblocked.
-/EOF
-/PYEOF
+#
+# ---------- Root-level scratch: ignore by CLASS, not by filename ----------
+# Everything below was originally added one filename at a time, after the
+# fact — a denylist of past mistakes. That pattern never catches the NEXT
+# scratch file, which is why a `git status` in the deploy tree listed 41
+# untracked artifacts (probe images, wavs, a tarball, full-page HTML/CSS/JS
+# dumps, and two files literally named EOF and PYEOF from mis-typed
+# heredocs). Unreadable `git status` is not cosmetic: it is how agents lose
+# track of their own changes and how `git add -A` sweeps someone else's WIP
+# into a commit. The class-based patterns below now catch the common shapes
+# (binary/media, archives, heredoc leakage, underscore-prefixed throwaways);
+# the specific legacy filenames that follow are the shapes the class
+# patterns do NOT generalize (distinct extensions, nested paths) and remain
+# denylisted individually so nothing already covered silently regresses.
+#
+# These are ROOT-ANCHORED (leading /) on purpose. A bare `*.png` would also
+# ignore legitimate assets inside src/; anchoring means only the repo root is
+# affected, where exactly 17 tracked files live and none of them are media.
+#
+# Deliberately NOT an allowlist (`/*` + `!` exceptions): that would silently
+# hide a genuinely new top-level directory, and invisible work is a worse
+# failure than visible clutter.
+
+# Binary/media artifacts — none of these belong at the repo root
 /*.png
 /*.jpg
 /*.jpeg
+/*.gif
+/*.webp
+/*.bmp
+/*.svg
 /*.wav
+/*.mp3
+/*.mp4
+/*.pdf
+
+# Archives and dumps
+/*.tar
+/*.tar.gz
+/*.tgz
+/*.zip
+
+# Heredoc leakage: `cat <<'EOF' > f` typed wrong creates a file named EOF
+/EOF
+/PYEOF
+/HEREDOC
+
+# Underscore prefix = throwaway, by convention (covers _zoom1.png, _deliverables/, …)
+/_*
+
+# Designated scratch dir. Put probe scripts, dumps and one-off artifacts HERE
+# instead of the repo root — it is ignored wholesale, so nothing you drop in it
+# can ever clutter `git status` or be swept into a commit.
+/.scratch/
+
+# Legacy filename-denylist entries NOT subsumed by the class patterns above
+# (distinct extensions the class block intentionally doesn't blanket-ignore,
+# or nested paths outside the root-anchor). Kept individually so dropping
+# them in this merge cannot silently un-ignore a file that was previously
+# excluded.
 /index.html
 /app_full.js
 /dashboard_full.html
 /styles_full.css
 /payloads.txt
-/pg-stack.tar.gz
 /deno.lock
 /deploy-mhi.sh
 /fetch_forge_file.py
@@ -177,7 +230,6 @@ _persistent
 /flux_nblora.json
 /sdxl_base.json
 /sdxl_nblora.json
-/_deliverables/
 /headpat_review/
 /meas/
 pydantic-agents/grok_web_agent/_diag_*.py
@@ -187,9 +239,3 @@ pydantic-agents/grok_web_agent/diag_*.png
 # deliberately as incident evidence, but it is NOT code and must never be
 # staged. Revisit: this is ~10% of remaining root-disk headroom.
 /recovery/
-
-# TTS scratch output from voice-tuning runs lands at repo root (e.g.
-# rei_isolated.mp3). Audio is not source; zero .mp3 has ever been tracked here.
-# Root-scoped on purpose so genuine audio ASSETS in subdirs are still committable.
-/*.mp3
-/*.wav

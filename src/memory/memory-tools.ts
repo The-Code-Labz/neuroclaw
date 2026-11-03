@@ -181,11 +181,20 @@ function _buildMemoryContextBlockInner(opts: {
       // the verdict filter below could not read `h.memory_id` through it at
       // all. Optional, because a hit lacking an id is verdict-unknown and must
       // pass — see the filter's fail-open contract.
-      type Hit = { type: string; title: string; summary: string; score?: number; memory_id?: string };
+      // `reranked` is widened in for the same reason (reranker wiring): the
+      // composite-floor bypass filter reads it at line ~199.
+      type Hit = { type: string; title: string; summary: string; score?: number; memory_id?: string; reranked?: boolean };
       let dropped = 0;
       const groups = groupBy.map((g) => {
         const all = (result[g.key] as Hit[] | undefined) ?? [];
-        const arr = minScore > 0 ? all.filter(h => (h.score ?? 1) >= minScore) : all;
+        // Reranked hits bypass the composite floor: the rerank stage already
+        // gated them at LOGIT scale (RAG_RERANK_MEMORY_MINSCORE, default -8)
+        // and their score is a min-max normalised logit, not a composite.
+        // Re-applying 0.58 here would double-gate and reintroduce the
+        // domain-offset starvation the logit floor exists to prevent
+        // (/shared/rerank-ab/RESULTS.md Finding 1: a 0-equivalent floor drops
+        // the narrative and 3D rigging queries, both blind-labelled relevant).
+        const arr = minScore > 0 ? all.filter(h => h.reranked === true || (h.score ?? 0) >= minScore) : all;
         dropped += all.length - arr.length;
         return { label: g.label, arr };
       });

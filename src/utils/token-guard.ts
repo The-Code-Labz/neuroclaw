@@ -29,6 +29,22 @@ export function estimateTokens(text: string): number {
   return Math.ceil(text.length / 4);
 }
 
+/**
+ * Serialized char cost of a message's `content` — what the provider actually
+ * bills, including Anthropic `tool_use`/`tool_result` blocks and OpenAI
+ * `tool_calls` that the compactor's text renderers deliberately skip.
+ *
+ * Reported separately from the rendered text (see HistoryTurn.chars) so token
+ * accounting can be honest without pouring raw tool JSON into a summarizer
+ * prompt. Measured before this existed: a tool_result turn carrying 4 000
+ * chars of command output rendered as `text: ''` and was therefore counted as
+ * ZERO tokens by the compactor — a tool-heavy session could sit far above the
+ * compaction trigger while the compactor believed it was nearly empty.
+ */
+export function contentCharCost(content: unknown): number {
+  return toText(content).length;
+}
+
 /** Stringify any value to a token-countable string. */
 function toText(content: unknown): string {
   if (content === null || content === undefined) return '';
@@ -198,6 +214,98 @@ function envInt(name: string, fallback: number): number {
   if (!v) return fallback;
   const n = parseInt(v, 10);
   return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function envFloat(name: string, fallback: number): number {
+  const v = process.env[name];
+  if (!v) return fallback;
+  const n = parseFloat(v);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+/*
+ * ONE BUDGET, TWO TIERS — AND WHY THE ORDERING IS COMPUTED, NOT CONFIGURED
+ * ────────────────────────────────────────────────────────────────────────
+ * Two independent mechanisms bound conversation history, and until now they
+ * shared no number:
+ *
+ *   tier 1  maybeCompactHistory()  — summarizes the cold range via an LLM.
+ *                                    Lossy but MEANING-PRESERVING.
+ *   tier 2  capHistoryByBytes()    — clips and drops. Cheap, and AMNESIC.
+ *
+ * Tier 1 must fire first; tier 2 is the backstop for what tier 1 cannot fix
+ * (a single oversized message, a summarizer outage, a tail that alone exceeds
+ * budget). That ordering INVERTED in production and nobody noticed for days:
+ *
+ *   cap trigger   480 000 chars            = 120k tokens (chars/4)
+ *   compact trigger  cw × 0.70 = 700k tokens for a 1M-window model
+ *                                          → 5.8× ABOVE the cap
+ *
+ * capHistoryByBytes runs inside getOrCreate*History(), and every compaction
+ * call site reads that accessor on the line immediately before compacting —
+ * so the array handed to the compactor is ALREADY capped. Not a race: the
+ * compactor's input was structurally incapable of reaching its own trigger.
+ * Measured: last compaction 2026-10-28 08:11, first cap event 10:47, then
+ * zero compactions in four days while the cap fired 21 times in three.
+ *
+ * The user-visible result is the reason this matters. Live cap log, one
+ * session: 683 478 → 477 248 chars, dropped=153 — then dropped=1 again at
+ * 10:50, and again at 11:09. A treadmill: pinned at the ceiling, shedding the
+ * oldest message every turn, with no summary of what fell off. That is what
+ * "the agent forgets things and repeats itself" actually looks like.
+ *
+ * So the trigger is now DERIVED from the cap rather than configured beside it.
+ * TRIGGER_FRACTION is clamped below 1, which makes `trigger < cap` an
+ * invariant of the arithmetic — no combination of env vars can re-invert it.
+ * A comment saying "keep these in order" would not have survived; this does.
+ */
+
+/** Share of a model's context window that conversation history may occupy. */
+const DEFAULT_HISTORY_WINDOW_SHARE = 0.35;
+
+/**
+ * Fraction of the history budget at which compaction fires. Hard-clamped
+ * below 1 — see the ordering invariant above.
+ */
+const DEFAULT_COMPACTION_TRIGGER_FRACTION = 0.70;
+
+/** Never squeeze history below this, however small the model's window. */
+const MIN_HISTORY_CHARS = 40_000;
+
+/**
+ * Characters of conversation history permitted for a model with `contextWindow`
+ * tokens. This is the TIER-2 ceiling — the hard backstop.
+ *
+ * Why a share rather than the whole window: the window also has to hold the
+ * system prompt, tool schemas (measured at 232 KB before the MCP gate landed)
+ * and the model's own response. And `estimateTokens` is chars/4, which
+ * undercounts structured content roughly 2×, so a 0.35 share of estimated
+ * tokens lands nearer 70% of the window in reality.
+ *
+ * Why it is also capped by MAX_HISTORY_CHARS: the share alone would hand a
+ * 1M-window model 1.4M chars of history, which is far more than any useful
+ * conversation and re-billed in full every turn (history is concatenated after
+ * the cached stable tier, so it gets no cache discount).
+ */
+export function historyBudgetChars(contextWindow?: number): number {
+  const ceiling = envInt('MAX_HISTORY_CHARS', DEFAULT_MAX_HISTORY_CHARS);
+  if (!contextWindow || contextWindow <= 0) return ceiling;
+  const share = envFloat('HISTORY_WINDOW_SHARE', DEFAULT_HISTORY_WINDOW_SHARE);
+  const fromWindow = Math.floor(contextWindow * share * 4);
+  return Math.max(MIN_HISTORY_CHARS, Math.min(ceiling, fromWindow));
+}
+
+/**
+ * Estimated-token count at which compaction should fire for this model.
+ * Always strictly below `historyBudgetChars(cw) / 4`, so tier 1 gets a chance
+ * before tier 2 starts deleting.
+ */
+export function compactionTriggerTokens(contextWindow?: number): number {
+  const raw = envFloat('COMPACTION_TRIGGER_FRACTION', DEFAULT_COMPACTION_TRIGGER_FRACTION);
+  // Clamp is the invariant, not a courtesy: 0.95 leaves the cap strictly above
+  // the trigger even if someone sets the env var to 5.
+  const frac = Math.min(0.95, Math.max(0.1, raw));
+  return Math.max(1, Math.floor((historyBudgetChars(contextWindow) / 4) * frac));
 }
 
 export interface CapHistoryResult {

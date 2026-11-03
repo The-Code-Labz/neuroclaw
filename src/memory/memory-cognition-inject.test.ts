@@ -133,6 +133,15 @@ beforeEach(() => {
                                                 // this file tests ADMISSION
   process.env.MEMORY_SUPERSEDE_EXCLUDE = 'false';
   delete process.env.MEMORY_PREINJECT_EXEMPT_MAX;
+  // Pin the rerank stage OFF (same pin main added to
+  // memory-retrieval-dilution.test.ts): this file tests the verdict-filter
+  // admission plane over fake rows with fake text. With RAG_RERANK_ENABLED
+  // inherited from the environment, the fixtures would be rescored by the
+  // real cross-encoder and gated at the logit floor — every assertion would
+  // silently test the rerank plane instead. The rerank plane is
+  // memory-rerank.test.ts. Post-merge regression: pre-merge this env var was
+  // inert on this branch, so the suite passed without the pin.
+  delete process.env.RAG_RERANK_ENABLED;
 });
 
 /* ═════════════════════════ test 22 — the filter itself ════════════════════ */
