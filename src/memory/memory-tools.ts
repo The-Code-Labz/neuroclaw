@@ -124,11 +124,18 @@ function _buildMemoryContextBlockInner(opts: {
       // decay-exempt but categorize() files them under `Other`, so a cap
       // applied per group would miss them and report a block as compliant
       // while it carried three immortal rows.
-      type Hit = { type: string; title: string; summary: string; score?: number };
+      type Hit = { type: string; title: string; summary: string; score?: number; reranked?: boolean };
       let dropped = 0;
       const groups = groupBy.map((g) => {
         const all = (result[g.key] as Hit[] | undefined) ?? [];
-        const arr = minScore > 0 ? all.filter(h => (h.score ?? 1) >= minScore) : all;
+        // Reranked hits bypass the composite floor: the rerank stage already
+        // gated them at LOGIT scale (RAG_RERANK_MEMORY_MINSCORE, default -8)
+        // and their score is a min-max normalised logit, not a composite.
+        // Re-applying 0.58 here would double-gate and reintroduce the
+        // domain-offset starvation the logit floor exists to prevent
+        // (/shared/rerank-ab/RESULTS.md Finding 1: a 0-equivalent floor drops
+        // the narrative and 3D rigging queries, both blind-labelled relevant).
+        const arr = minScore > 0 ? all.filter(h => h.reranked === true || (h.score ?? 0) >= minScore) : all;
         dropped += all.length - arr.length;
         return { label: g.label, arr };
       });

@@ -3,6 +3,7 @@ import { mmrSelect } from './memory-diversity';
 import { getMemoryStore } from './memory-store';
 import { embedText } from './embeddings';
 import { rankScore, clamp01, lexTokens, lexicalRelevanceFor } from './memory-scorer';
+import { rerank, rerankEnabled } from '../system/reranker';
 import { logger } from '../utils/logger';
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -24,6 +25,15 @@ export interface RetrievalHit {
    * rather than a widened row (see the note below).
    */
   status?: 'superseded';
+  /**
+   * True when this hit's score is a cross-encoder logit (min-max normalised to
+   * [0,1]) rather than the composite. Sole consumer: the preinject floor in
+   * memory-tools.ts, which must NOT re-apply the composite floor to a pool the
+   * reranker already gated at logit scale — double-gating reintroduces the
+   * domain-offset starvation RAG_RERANK_MEMORY_MINSCORE exists to prevent
+   * (/shared/rerank-ab/RESULTS.md, Finding 1).
+   */
+  reranked?: boolean;
   // NOTE: there is deliberately NO per-hit `raw` DB row here. It used to carry
   // a full memory_index row per hit and had ZERO consumers anywhere in src/
   // (grep-verified 2026-09-26) while `search_memory` is COMPRESSION_EXEMPT —
@@ -263,6 +273,76 @@ export function applySupersedeFilter(
   return touched;
 }
 
+/* ─────────────── cross-encoder rerank stage (A/B-measured 2026-11-02) ─────── */
+
+/**
+ * Rerank stage insertion point, per the ordering pin in
+ * memory-integrity.test.ts: supersede filter → composite rank → THIS → MMR → cap.
+ */
+// Upper bound on how many candidates are sent to the cross-encoder. The
+// service serialises under concurrency (0.7s single → 7.3s at 6 workers,
+// measured 2026-11-02), so the pool is deliberately bounded; the tail beyond
+// this cap is discarded rather than rescored.
+export const RERANK_POOL_MAX = 150;
+// Floor on the fetched pool while the reranker is enabled. The harness that
+// calibrated RAG_RERANK_MEMORY_MINSCORE used 50-row pools; with the preinject
+// limit of 3, limit*mmrPoolFactor would fetch only 9, and a 9-row pool cannot
+// reproduce the measured +2-queries-covered recall gain.
+const RERANK_POOL_MIN = 50;
+
+/**
+ * Rescore `ranked` with the cross-encoder and rewrite it IN PLACE.
+ *
+ * Evidence: /shared/rerank-ab/RESULTS.md (Oracle, live 81.5k-row corpus, 92
+ * blind-labelled pairs). Reranking beat the production composite on precision
+ * AND recall simultaneously (85.0%/13-of-15 vs 80.6%/11-of-15) — something a
+ * relevance floor fundamentally cannot do, because it scores query-document
+ * relevance rather than topic similarity.
+ *
+ * On success, `ranked` becomes the floor survivors in reranked order, each hit
+ * carrying a min-max NORMALISED logit in [0,1] and `reranked: true`.
+ * Normalisation is mandatory, not cosmetic: mmrSelect's diversity term spans
+ * at most (1-lambda)=0.1 (memory-diversity.ts:160), which only bites when
+ * relevance scores live on the same [0,1] scale — raw logits span ~[-11,+11]
+ * and would silently degrade MMR to a plain slice with every test still green.
+ *
+ * On ANY failure (disabled / down / timeout / malformed — rerank() fails soft
+ * and returns reranked:false) `ranked` is left completely untouched, so the
+ * composite path and its floors are byte-identical to pre-rerank behaviour.
+ * NEVER throws.
+ *
+ * The document text is title + summary: memory_index rows carry no full-text
+ * content field, so this is the same text the harness rescore consumed.
+ */
+export async function rerankMemoryPool(
+  query: string,
+  ranked: RetrievalHit[],
+  minScore: number,
+): Promise<void> {
+  const pool = ranked.slice(0, RERANK_POOL_MAX);
+  if (pool.length === 0) return;
+  const { items, reranked } = await rerank(
+    query,
+    pool.map((h, i) => ({ id: String(i), text: `${h.title}\n${h.summary}` })),
+    pool.length,
+  );
+  if (!reranked) return;
+
+  const kept = items.filter(it => Number.isFinite(it.score) && it.score >= minScore);
+  const lo = kept.length ? Math.min(...kept.map(it => it.score)) : 0;
+  const span = kept.length ? Math.max(...kept.map(it => it.score)) - lo : 0;
+  const survivors = kept.map(it => {
+    const h = pool[Number(it.id)];
+    // Single survivor (span 0) is the top hit of a one-item pool: 1, not 0.
+    h.score = span > 0 ? (it.score - lo) / span : 1;
+    h.reranked = true;
+    return h;
+  });
+  // Replace the whole pool: floor survivors in rerank order, beyond-cap tail
+  // dropped (it was never rescored).
+  ranked.splice(0, ranked.length, ...survivors);
+}
+
 /* ─────────────── relevance-term admission floor (dilution P0, change 2) ───── */
 
 /**
@@ -326,7 +406,11 @@ async function searchStore(
   // selection step at the bottom and never reach the caller, so the per-hit
   // access-timestamp write in retrieve() stays bounded by `limit` and this does
   // not inflate the write load.
-  const poolSize = Math.max(limit, limit * config.memory.mmrPoolFactor);
+  // Rerank stage: while the cross-encoder is enabled the pool also gets a
+  // hard floor (RERANK_POOL_MIN) — the harness that calibrated the logit floor
+  // used 50-row pools, and limit*mmrPoolFactor with a preinject limit of 3
+  // would fetch only 9.
+  const poolSize = Math.max(limit, limit * config.memory.mmrPoolFactor, rerankEnabled() ? RERANK_POOL_MIN : 0);
 
   // QUERY_MIN_CHARS, not config.embeddings.minChars. That config value
   // (MEMORY_EMBEDDING_MIN_CHARS, default 30) is a WRITE-side guard: don't spend an
@@ -471,6 +555,12 @@ async function searchStore(
   // identical to what a plain slice would have returned; only the slots behind
   // it change, and only to drop restatements of something already emitted.
   const ranked = Array.from(merged.values()).sort((a, b) => b.score - a.score);
+  // Cross-encoder rerank stage. Inserted strictly BETWEEN composite ranking
+  // and MMR selection (the ordering pin in memory-integrity.test.ts asserts
+  // filter < rank < mmrSelect on this file's source): it replaces the ranked
+  // pool with logit-floor survivors carrying normalised scores, and MMR then
+  // diversifies THAT. Fail-soft: on reranker outage ranked is unchanged.
+  await rerankMemoryPool(query, ranked, config.memory.rerankMinScore);
   return mmrSelect(ranked, limit, config.memory.mmrLambda);
 }
 

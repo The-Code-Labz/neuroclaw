@@ -506,6 +506,21 @@ export const config = {
       // Exclude superseded rows from default recall (change 3). On by default:
       // a fixed bug resurfacing as an open one is the incident this closes.
       supersedeExclude:    (process.env.MEMORY_SUPERSEDE_EXCLUDE ?? 'true').trim().toLowerCase() !== 'false',
+      // Cross-encoder reranker admission floor, LOGIT scale — deliberately its
+      // own key, NOT MEMORY_PREINJECT_MIN_SCORE: that one is composite 0-1 and
+      // comparing a cosine-scale threshold against a logit silently changes
+      // meaning. Calibrated blind on the live corpus 2026-11-02
+      // (/shared/rerank-ab/RESULTS.md): -8 covers 13/15 real queries at 85.0%
+      // precision (production composite: 11/15, 80.6%) and rejects 9/9
+      // gibberish rows (gibberish top-1 -9.46; lowest real top-1 -7.04).
+      // Do NOT raise toward 0 chasing the 93.3% that arm scored: logits carry
+      // a DOMAIN OFFSET (ms-marco is trained on factual web QA and under-scores
+      // creative/3D even when the match is genuine — narrative top-1 -1.92,
+      // 3D rigging -7.04, both blind-labelled relevant), so a 0 floor starves
+      // exactly the narrative and 3D agents while serving infra. Applies ONLY
+      // to pools the reranker actually rescored (reranked=true); on reranker
+      // outage the composite path and its 0.58 floor are untouched.
+      rerankMinScore: parseFloat(process.env.RAG_RERANK_MEMORY_MINSCORE ?? '-8'),
     };
   },
   get memoryIntegrity() {
