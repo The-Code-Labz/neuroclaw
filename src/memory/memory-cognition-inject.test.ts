@@ -399,3 +399,40 @@ test('28. rerank ON × preinject: all-below-floor logits ABSTAIN — composite s
     delete process.env.RAG_RERANK_ENABLED;
   }
 });
+
+test('29. rerank ON × preinject: above-floor logits REORDER the block — the stage is alive, not just abstaining', async () => {
+  // Finding B's residual (Oracle, P3): test 28 asserts abstention, which is
+  // green whether the stage works or is dead. This is the tighten-direction
+  // net: composite order is Alpha-then-Beta, the stub cross-encoder prefers
+  // Beta by six logit points, and the emitted block must follow RERANK order —
+  // proving the stage actually reorders the preinject plane in production
+  // configuration, not merely failing soft around it.
+  vectorRows = [
+    row({ id: 't-alpha', type: 'episodic', title: 'Composite First Alpha',  similarity: 0.96 }),
+    row({ id: 't-beta',  type: 'episodic', title: 'Rerank Preferred Beta',  similarity: 0.90 }),
+  ];
+  process.env.RAG_RERANK_ENABLED = 'true';
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async (url: any, init?: any) => {
+      const u = String(url);
+      if (u.endsWith('/health')) return new Response('ok', { status: 200 });
+      const body = JSON.parse(String(init?.body));
+      // Best-first, as the service sorts: Beta (-2.0) ahead of Alpha (-5.0).
+      // Both clear the -8 floor; the ORDER is what this test pins.
+      const scored = (body.memories as string[])
+        .map((t: string) => ({ text: t, score: t.includes('Beta') ? -2.0 : -5.0 }))
+        .sort((a, b) => b.score - a.score);
+      return new Response(JSON.stringify(scored), { status: 200 });
+    }) as typeof fetch;
+    const out = await block('rerank reorder cross-plane probe');
+    const lines = bullets(out);
+    assert.equal(lines.length, 2, `expected exactly 2 lines, got:\n${out}`);
+    assert.ok(lines[0].includes('Rerank Preferred Beta'),
+      'the block must follow rerank order, not composite order — the stage tightens the plane it serves');
+    assert.ok(lines[1].includes('Composite First Alpha'));
+  } finally {
+    globalThis.fetch = realFetch;
+    delete process.env.RAG_RERANK_ENABLED;
+  }
+});
