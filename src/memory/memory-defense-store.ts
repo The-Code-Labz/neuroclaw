@@ -53,6 +53,8 @@ const METHOD_CLASS = {
   reinforceMemory:            'other',
   linkSupersede:              'other',
   markDegraded:               'other',
+  // Cognition-worker dedup resolution: writes an id JSON array — no prose.
+  linkRelatedClaims:          'other',
   // ── reads ──
   getMemoryIndexById:         'other',
   searchMemoryIndex:          'other',

@@ -81,6 +81,19 @@ export type HiveAction =
   | 'memory_integrity_audit'           // weekly re-confirmation run summary
   | 'memory_integrity_downgraded'      // decay-exempt row downgraded after N failed re-checks
   | 'memory_integrity_mass_degradation'// refactor-shaped failure storm; downgrades suppressed
+  // ── memory cognition worker (2026-11-01) — memory/cognition/*.ts. See
+  // docs/specs/2026-11-01-memory-cognition-worker-p0.md §4.5 and Nightwing's
+  // security sign-off (conditions C1–C8). This worker is the first component
+  // that takes vault prose off-host, so arm flips, refusals, and egress
+  // rejections are all first-class hive events — none of them may be invisible.
+  | 'cognition_judged'                 // one row per completed judgment (shadow or armed)
+  | 'cognition_backend_down'           // circuit breaker tripped: local judges unreachable
+  | 'cognition_armed_decision'         // an armed verdict CHANGED a row (records decisions)
+  | 'cognition_arm_transition'         // old→new arm state + timestamp (records flips — C7i)
+  | 'cognition_refused_start'          // C1a/C8 startup assertion refused to start the worker
+  | 'cognition_host_refused'           // C6a: judge URL outside mesh/loopback allow-list
+  | 'cognition_rate_limited'           // per-agent armed-mutation cap tripped (§4.5)
+  | 'cognition_payload_oversize'       // §7.3 budget exceeded; job skipped, no judgment
   | 'memory_provider_fallback'
   | 'triage_llm_used'
   | 'triage_depth_penalty'

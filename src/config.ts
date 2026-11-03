@@ -555,6 +555,79 @@ export const config = {
       massDegradationMin:   Math.max(1, parseInt(process.env.MEMORY_INTEGRITY_MASS_DEGRADE_MIN ?? '10', 10)),
     };
   },
+  // ── memory cognition worker (2026-11-01) — docs/specs/2026-11-01-memory-cognition-worker-p0.md
+  // Semantic judgment over the vault via local System One decision models.
+  // SECURITY (Nightwing sign-off, conditions C1–C8): this worker is the FIRST
+  // component that takes vault prose off-host, and shadow mode is NOT read-only
+  // from a security standpoint — a shadow judgment still ships the (scrubbed)
+  // claim to the judge host. Everything here ships disabled; the egress
+  // controls (C1 scrub, C6 allow-list) are structural, not flag-shaped.
+  get memoryCognition() {
+    return {
+      // Master kill switch. False = worker never polls; enqueue sites no-op.
+      enabled:         (process.env.MEMORY_COGNITION_ENABLED ?? 'false').trim().toLowerCase() === 'true',
+      pollMs:          Math.max(1000, parseInt(process.env.MEMORY_COGNITION_POLL_MS ?? '30000', 10)),
+      maxAttempts:     Math.max(1, parseInt(process.env.MEMORY_COGNITION_MAX_ATTEMPTS ?? '3', 10)),
+      // Judge endpoints. Plaintext HTTP is acceptable ONLY because Netbird
+      // encrypts mesh transport peer-to-peer; the code enforces (C6) that every
+      // configured URL resolves to the mesh CGNAT range (100.64/10) or
+      // loopback — non-mesh hosts are refused before any probe or payload.
+      judgeUrl:        process.env.MEMORY_COGNITION_JUDGE_URL?.trim() || 'http://100.89.56.47:8099/v1/systemone',
+      fallbackUrls:    (process.env.MEMORY_COGNITION_FALLBACK_URLS ?? 'http://100.89.56.47:8091/v1/systemone')
+                         .split(',').map((u) => u.trim()).filter(Boolean),
+      requestTimeoutMs: Math.max(1000, parseInt(process.env.MEMORY_COGNITION_REQUEST_TIMEOUT_MS ?? '15000', 10)),
+      probeNegTtlMs:   Math.max(1000, parseInt(process.env.MEMORY_COGNITION_PROBE_NEG_TTL_MS ?? '300000', 10)),
+      reprobeAfterChatFallbacks: Math.max(1, parseInt(process.env.MEMORY_COGNITION_REPROBE_FALLBACKS ?? '3', 10)),
+      // Chat-fallback (C6d): OFF by default. A local-judge outage must degrade
+      // to NO judgment, never to silently shipping the vault to a hosted
+      // provider. If ever enabled it is a FIXED NAMED LANE (explicit
+      // provider+model), never the provider router's cheap tier.
+      chatFallbackEnabled: (process.env.MEMORY_COGNITION_CHAT_FALLBACK_ENABLED ?? 'false').trim().toLowerCase() === 'true',
+      chatFallbackModel:   process.env.MEMORY_COGNITION_CHAT_FALLBACK_MODEL?.trim() || '',
+      // Storage discipline (C3/C4/C5): the jobs table holds scrubbed vault
+      // prose; it is purged after this many days once terminal. Verdicts in
+      // memory_cognition_results are the calibration corpus and never pruned.
+      payloadRetentionDays: Math.max(1, parseInt(process.env.MEMORY_COGNITION_PAYLOAD_RETENTION_DAYS ?? '30', 10)),
+      // ~2k-token payload budget (§7.3). A CONTEXT-WINDOW control, not a
+      // security control — the security controls are C1/C6.
+      payloadBudgetTokens: Math.max(256, parseInt(process.env.MEMORY_COGNITION_PAYLOAD_BUDGET_TOKENS ?? '2000', 10)),
+      // Verdict probability floor for armed actions (e.g. session_noise@≥0.8).
+      confidenceThreshold: Math.max(0.5, Math.min(1, parseFloat(process.env.MEMORY_COGNITION_CONFIDENCE_THRESHOLD ?? '0.8'))),
+      // Circuit breaker: consecutive transport/5xx/timeout failures (after a
+      // positive dialect cache) before the worker pauses and alerts.
+      circuitBreakerFailures: Math.max(1, parseInt(process.env.MEMORY_COGNITION_CIRCUIT_BREAKER_FAILURES ?? '5', 10)),
+      circuitBreakerCooldownMs: Math.max(10000, parseInt(process.env.MEMORY_COGNITION_CIRCUIT_BREAKER_COOLDOWN_MS ?? '300000', 10)),
+      // Per-job-type arm flags (C7: every flip emits cognition_arm_transition
+      // and MEMORY_COGNITION_* is denylisted from PATCH /api/env). Partial arm
+      // is safe by design (three job types, three target columns, no shared
+      // mutable state — Nightwing §N8).
+      armExtraction:   (process.env.MEMORY_COGNITION_ARM_EXTRACTION ?? 'false').trim().toLowerCase() === 'true',
+      armDedup:        (process.env.MEMORY_COGNITION_ARM_DEDUP ?? 'false').trim().toLowerCase() === 'true',
+      armAudit:        (process.env.MEMORY_COGNITION_ARM_AUDIT ?? 'false').trim().toLowerCase() === 'true',
+      // Change 4 (§4.6) — the CONSUMPTION-side arm. Independent of
+      // armExtraction on purpose: producer and consumer arm separately, so
+      // "shadow-judge while the filter stays off" is the default calibration
+      // posture. False = the preinject verdict filter is a provable no-op and
+      // the emitted block is byte-identical to today's (test 25).
+      armInject:       (process.env.MEMORY_COGNITION_ARM_INJECT ?? 'false').trim().toLowerCase() === 'true',
+      // Confidence floor for DROPPING a hit from ambient injection. Clamped to
+      // [0.5, 1]: a floor below 0.5 would let a coin-flip verdict silence a
+      // memory, and the degradation target here is TODAY'S BEHAVIOR, never
+      // silence — this filter fails open by design (§4.6).
+      injectMinConfidence: Math.max(0.5, Math.min(1, parseFloat(process.env.MEMORY_COGNITION_INJECT_MIN_CONFIDENCE ?? '0.8'))),
+      // Backfill (§4.6): legacy rows have no verdicts and pass by default, so
+      // the filter only governs new rows until backfilled. Pure idle-capacity
+      // work, strictly optional, off by default.
+      backfillEnabled: (process.env.MEMORY_COGNITION_BACKFILL_ENABLED ?? 'false').trim().toLowerCase() === 'true',
+      backfillBudget:  Math.max(1, parseInt(process.env.MEMORY_COGNITION_BACKFILL_BUDGET ?? '500', 10)),
+      // Per-agent influence cap (§7.2, made concrete by Nightwing §N3): armed
+      // cognition-driven mutations per agent per 24h. On trip: hive event +
+      // fall back to today's behavior (no queueing of the excess). In-memory
+      // counter — a restart resets the window (documented caveat; armed volume
+      // is low by design).
+      perAgentMutationCap: Math.max(1, parseInt(process.env.MEMORY_COGNITION_PER_AGENT_MUTATION_CAP ?? '50', 10)),
+    };
+  },
   get curator() {
     return {
       enabled:           (process.env.CURATOR_ENABLED ?? 'true').toLowerCase() !== 'false',

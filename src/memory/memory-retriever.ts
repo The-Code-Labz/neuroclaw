@@ -309,7 +309,9 @@ const RERANK_POOL_MIN = 50;
  * On ANY failure (disabled / down / timeout / malformed — rerank() fails soft
  * and returns reranked:false) `ranked` is left completely untouched, so the
  * composite path and its floors are byte-identical to pre-rerank behaviour.
- * NEVER throws.
+ * The same abstention applies to TOTAL DISAGREEMENT: if every logit falls
+ * below the floor the stage abstains rather than annihilate the pool (see the
+ * guard below). NEVER throws.
  *
  * The document text is title + summary: memory_index rows carry no full-text
  * content field, so this is the same text the harness rescore consumed.
@@ -338,6 +340,24 @@ export async function rerankMemoryPool(
     h.reranked = true;
     return h;
   });
+  // Fail-open on total disagreement (reverses the 2026-11-02 "gate may say
+  // nothing" pin; see memory-rerank.test.ts): when EVERY logit falls below
+  // the floor, abstain — do NOT splice the pool to zero. The composite path
+  // admitted these rows one stage earlier; annihilating them here means one
+  // off-distribution query, terse claim, or domain-offset corpus (RESULTS.md
+  // Finding 1) silently wipes an agent's ENTIRE recall downstream of this
+  // call — and the splice also discards the never-rescored beyond-cap tail,
+  // making the empty case strictly worse. A floor is a safety net, and a
+  // safety net that deletes recall when its input disagrees is a second
+  // defect, not a stricter version of the first (passesRelevanceFloor, same
+  // file). Survivors keep their gate semantics: partial disagreement still
+  // tightens, only total disagreement abstains.
+  if (survivors.length === 0) {
+    logger.warn('memory: rerank floor emptied the pool — abstaining, keeping composite order', {
+      pool: pool.length, minScore,
+    });
+    return;
+  }
   // Replace the whole pool: floor survivors in rerank order, beyond-cap tail
   // dropped (it was never rescored).
   ranked.splice(0, ranked.length, ...survivors);
