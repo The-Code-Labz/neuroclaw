@@ -95,11 +95,23 @@ test('reranked pool: logit floor applied, survivors min-max normalised, order fr
   assert.ok(ranked.every(h => h.reranked === true), 'survivors marked reranked so the composite preinject floor does not double-gate them');
 });
 
-test('floor empties the pool → ranked becomes empty (the gate is allowed to say nothing)', async () => {
+test('floor empties the pool → stage ABSTAINS: ranked stays composite (fail-open recall)', async () => {
+  // REVERSAL (2026-11-03, Oracle Finding A): this test originally pinned
+  // `ranked` → [] with the comment "the gate is allowed to say nothing."
+  // That pin contradicted the fail-open contract stated three lines above it
+  // ("on ANY failure ranked is left completely untouched") and the
+  // passesRelevanceFloor philosophy ("a safety net that deletes recall when
+  // its input is malformed is a second defect") — and the mechanism fired
+  // live: with RAG_RERANK_ENABLED=true in the ambient env, every emitted
+  // memory block in memory-cognition-inject.test.ts emptied (6/9 failures)
+  // because all fixture logits fell below the floor. Total disagreement now
+  // abstains to the composite path; partial disagreement still tightens
+  // (the survivor-order test above is unchanged).
   stubReranker(() => -11);
   const ranked = [hit('a', 0.9), hit('b', 0.8)];
+  const before = ranked.map(h => ({ ...h }));
   await rerankMemoryPool('anything', ranked, -8);
-  assert.deepEqual(ranked, []);
+  assert.deepEqual(ranked, before, 'total disagreement must annihilate nothing — the composite path is the production fallback');
 });
 
 test('single survivor normalises to 1, not 0 (span-zero guard)', async () => {

@@ -361,3 +361,41 @@ test('wiring: the Hit alias carries memory_id, and the filter precedes the cap i
     'the verdict filter must appear BEFORE applyExemptCap — see test 24 for why the order is '
     + 'load-bearing rather than stylistic');
 });
+
+/* ═══ cross-plane: rerank ON × preinject — the production configuration ═══ */
+
+test('28. rerank ON × preinject: all-below-floor logits ABSTAIN — composite survivors still reach the block', async () => {
+  // Finding B coverage (Oracle, 2026-11-03): production runs
+  // RAG_RERANK_ENABLED=true (.env), yet every admission-plane suite pinned the
+  // stage OFF, so rerank ON × preinject had zero coverage. This is the missing
+  // cross-plane pin: rerank ON with a DETERMINISTIC STUB reranker (not
+  // deleted, not real) whose every logit falls below the -8 floor. The stage
+  // must abstain to the composite path — the block still carries the rows the
+  // composite admitted. Pre-guard this test emptied the block entirely, which
+  // is the live-fire proof that Finding A was a production risk, not a test
+  // artifact.
+  vectorRows = [
+    row({ id: 'x-alpha', type: 'episodic', title: 'Rerank Abstain Alpha', similarity: 0.95 }),
+    row({ id: 'x-beta',  type: 'episodic', title: 'Rerank Abstain Beta',  similarity: 0.93 }),
+  ];
+  process.env.RAG_RERANK_ENABLED = 'true';
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async (url: any, init?: any) => {
+      const u = String(url);
+      if (u.endsWith('/health')) return new Response('ok', { status: 200 });
+      const body = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify(
+        (body.memories as string[]).map((t: string) => ({ text: t, score: -11 })),
+      ), { status: 200 });
+    }) as typeof fetch;
+    const out = await block('rerank abstain cross-plane probe');
+    assert.ok(out.includes('Rerank Abstain Alpha'),
+      'total disagreement must not silence a composite-admitted row');
+    assert.ok(out.includes('Rerank Abstain Beta'));
+    assert.equal(bullets(out).length, 2, `expected exactly 2 lines, got:\n${out}`);
+  } finally {
+    globalThis.fetch = realFetch;
+    delete process.env.RAG_RERANK_ENABLED;
+  }
+});
