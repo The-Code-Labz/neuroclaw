@@ -1,15 +1,27 @@
-/* Overview page — "Calm Instrument"
- * Fewer bordered cards, clearer hierarchy: Atrium (core status) → Metrics →
- * Activity/Health → Providers/Hive → Roster → Team Intel. Motion is restrained
- * (breathing dot, live pulses) — nothing competes for attention.
+/* Overview page — "Headquarters"
+ * Real, clickable numbers; what needs attention leads the page; core status
+ * is a one-line strip instead of a hero nobody needed. Layout: Status strip
+ * → Needs attention → Metrics → Activity/Health → Providers/Hive → Roster.
  */
 
 const Overview = () => {
   const { AGENTS, HIVE_EVENTS, ANALYTICS, DREAM, CORE } = window.NC_DATA;
   const [waking, setWaking] = React.useState(false);
   const [wakeMsg, setWakeMsg] = React.useState('');
+
+  // "checked Xs ago" goes stale the instant the clock ticks past it — without
+  // a local re-render timer it would silently lie between data refreshes,
+  // which is the exact "system health is inaccurate" complaint this page
+  // existed to fix. 5s is plenty — core status itself only refreshes every 15s.
+  const [, tick] = React.useReducer(x => x + 1, 0);
+  React.useEffect(() => {
+    const t = setInterval(tick, 5000);
+    return () => clearInterval(t);
+  }, []);
+
   const sparkline = ANALYTICS.msgs;
-  const max = Math.max(...sparkline);
+  const sparkBuckets = ANALYTICS.msgsBuckets || [];
+  const max = Math.max(1, ...sparkline);
   const core = CORE || {};
   const coreChecks = core.checks || {};
   const coreState = core.state || 'booting';
@@ -21,19 +33,29 @@ const Overview = () => {
     booting: 'var(--accent)',
     offline: 'var(--danger)',
   }[state] || 'var(--text-soft)');
-  const breathClass = (state) => ({
-    awake: 'ok', online: 'ok', degraded: 'warn', offline: 'off',
-  }[state] || 'boot');
   const checkDotClass = (state) => ({ ok: 'green', warn: 'amber', fail: 'red', off: 'muted' }[state] || 'muted');
   const checkLevel = (state) => ({ ok: 0.92, warn: 0.6, off: 0.32, fail: 0.04 }[state] ?? 0.04);
 
+  const goto = (hash) => { window.location.hash = hash; };
+  const gotoKey = (hash) => (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); goto(hash); } };
+
+  const ago = (iso) => {
+    if (!iso) return '—';
+    const sec = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+    if (sec < 5) return 'just now';
+    if (sec < 60) return `${sec}s ago`;
+    const min = Math.round(sec / 60);
+    if (min < 60) return `${min}m ago`;
+    return `${Math.round(min / 60)}h ago`;
+  };
+
   const wakeCore = async () => {
     setWaking(true);
-    setWakeMsg('waking core services...');
+    setWakeMsg('running diagnostics...');
     try {
       const result = await window.NC_API.post('/api/core/wake', undefined, 60000);
       if (result?.core) window.NC_DATA.CORE = result.core;
-      setWakeMsg(result?.ok ? 'wake complete' : 'wake completed with warnings');
+      setWakeMsg(result?.ok ? 'diagnostics complete' : 'diagnostics completed with warnings');
       await window.NC_LIVE.refresh();
     } catch (err) {
       setWakeMsg(err.message || String(err));
@@ -49,84 +71,145 @@ const Overview = () => {
   const memStats = window.NC_DATA.MEM_STATS || {};
   const an  = window.NC_DATA.ANALYTICS || {};
   const mcp = window.NC_DATA.MCP_SERVERS || [];
+  const status = window.NC_DATA.STATUS || {};
   const idle = a.filter(x => x.status === 'idle').length;
   const busy = a.filter(x => x.status === 'busy').length;
   const temp = a.filter(x => x.temp).length;
-  const todo = ts.filter(t => t.status === 'todo' || t.status === 'doing').length;
+
+  // mapTask() folds every raw status outside todo/doing/review/done into
+  // 'todo' (see live-data.jsx) — so blocked/failed tasks were invisibly
+  // inflating "pending", with no way to tell backlog from something actually
+  // stuck. Read the raw status back off _raw for anything attention-worthy.
+  const rawStatus = (t) => t._raw?.status || t.status;
+  const openTasks = ts.filter(t => ['todo', 'doing', 'review'].includes(rawStatus(t)));
+  const urgentTasks = ts.filter(t => ['blocked', 'failed'].includes(rawStatus(t)));
+  const todo = openTasks.length;
   const memWritesToday = memStats.lastDay ?? 0;
   const totalMemories = memStats.total ?? ms.length;
   const onlineMcp = mcp.filter(m => m.status === 'online' || m.status === 'ready').length;
   const c429 = an.c429 ?? 0;
 
+  // STATUS.sessions is a real SELECT COUNT(*); SESSIONS is just the first-100
+  // preview list kept in memory for the Chat rail. The stat used to render
+  // ss.length, which is why it was permanently stuck at 100.
+  const sessionCount = status.sessions ?? core.actions?.activeSessions ?? ss.length;
+
   const analystAlerts = (window.NC_DATA.ANALYST_ALERTS || []).filter(x => !x.dismissed_at);
   const sevTone = (s) => s === 'critical' ? 'red' : s === 'warn' ? 'amber' : 'cyan';
-  const worstTone = analystAlerts.some(x => x.severity === 'critical') ? 'red'
-    : analystAlerts.some(x => x.severity === 'warn') ? 'amber' : 'green';
+  const attentionCount = analystAlerts.length + urgentTasks.length;
+  const worstTone = analystAlerts.some(x => x.severity === 'critical') || urgentTasks.some(t => rawStatus(t) === 'failed')
+    ? 'red'
+    : attentionCount > 0 ? 'amber' : 'green';
+
+  // Core subsystem chips — only wired to a destination page when one actually
+  // exists for that check. Router has no dedicated screen, so it stays a
+  // plain (non-clickable) readout rather than faking a link.
+  const subsystems = [
+    ['router',    coreChecks.router,     null],
+    ['providers', coreChecks.providers,  'connect'],
+    ['agents',    coreChecks.agents,     'agents'],
+    ['memory',    coreChecks.memory,     'memory'],
+    ['tools',     coreChecks.mcp,        'mcp'],
+    ['daemons',   coreChecks.background, 'sentinel'],
+  ];
 
   return (
     <div>
       <PageHeader
         title="Overview"
-        subtitle="// system status · entry points · health"
+        subtitle="// headquarters · what needs attention · real numbers"
         right={<button className="nc-btn" onClick={() => window.NC_LIVE.refresh()}><Icon name="refresh" size={12}/> Refresh</button>}
       />
 
-      {/* ── Atrium — the single hero. State, health, subsystems, wake-all. ── */}
-      <div className="ov-atrium">
-        <div className="ov-atrium-top">
-          <div className={`ov-breath ov-breath--${breathClass(coreState)}`}>
-            <span className="ov-breath__ring" />
-            <span className="ov-breath__halo" />
-            <span className="ov-breath__core" />
-          </div>
-          <div className="ov-atrium-meta">
-            <div className="ov-eyebrow">NeuroClaw · Core</div>
-            <div className="ov-state-word" style={{ color: stateTone(coreState) }}>{coreState}</div>
-          </div>
-          <div className="ov-atrium-readouts">
-            <div className="ov-readout">
-              <div className="ov-readout__label">Health</div>
-              <div className="ov-readout__value mono">{Number(core.score || 0).toFixed(3)}</div>
-            </div>
-            <div className="ov-readout">
-              <div className="ov-readout__label">Last check</div>
-              <div className="ov-readout__value mono">{core.checkedAt ? new Date(core.checkedAt).toLocaleTimeString([], { hour12: true }) : '—'}</div>
-            </div>
-          </div>
-          <button className="nc-btn primary" onClick={wakeCore} disabled={waking}>
-            <Icon name="bolt" size={12}/> {waking ? 'Waking…' : 'Wake all'}
-          </button>
+      {/* ── Core status strip — one line, not a hero. ── */}
+      <div className="ov-strip">
+        <div className="ov-strip__state">
+          <span className={`dot ${checkDotClass(coreState === 'awake' || coreState === 'online' ? 'ok' : coreState === 'degraded' ? 'warn' : coreState === 'offline' ? 'fail' : 'off')} pulse`} />
+          <span style={{ color: stateTone(coreState) }}>{coreState}</span>
         </div>
-        <div className="ov-subsystems">
-          {[
-            ['router', coreChecks.router],
-            ['providers', coreChecks.providers],
-            ['agents', coreChecks.agents],
-            ['memory', coreChecks.memory],
-            ['tools', coreChecks.mcp],
-            ['daemons', coreChecks.background],
-          ].map(([k, check], i) => (
-            <div key={i} className="ov-subsystem" title={check?.detail || ''}>
-              <span className={`dot ${checkDotClass(check?.state)} ${check?.state === 'ok' ? 'pulse' : ''}`} />
-              <span className="mono">{k}</span>
-            </div>
-          ))}
+        <div className="ov-strip__meta">
+          <span className="mono">health {Number(core.score || 0).toFixed(2)}</span>
+          <span className="mono">checked {ago(core.checkedAt)}</span>
         </div>
-        {(wakeMsg || coreChecks.providers?.detail) && (
-          <div className={`ov-whisper ${wakeMsg && wakeMsg.includes('failed') ? 'is-error' : ''}`}>
-            {wakeMsg || coreChecks.providers?.detail}
+        <div className="ov-strip__subsystems">
+          {subsystems.map(([k, check, page]) => {
+            const dot = <span className={`dot ${checkDotClass(check?.state)} ${check?.state === 'ok' ? 'pulse' : ''}`} />;
+            return page ? (
+              <button key={k} className="ov-subsystem" title={check?.detail || ''} onClick={() => goto(page)}>
+                {dot}<span className="mono">{k}</span>
+              </button>
+            ) : (
+              <div key={k} className="ov-subsystem" title={check?.detail || ''}>
+                {dot}<span className="mono">{k}</span>
+              </div>
+            );
+          })}
+        </div>
+        <button className="nc-btn ghost" style={{ fontSize: 10, padding: '4px 10px' }} onClick={wakeCore} disabled={waking}>
+          <Icon name="bolt" size={11}/> {waking ? 'Running…' : 'Run diagnostics'}
+        </button>
+        {wakeMsg && (
+          <div className={`ov-whisper ${wakeMsg.includes('failed') ? 'is-error' : ''}`}>{wakeMsg}</div>
+        )}
+      </div>
+
+      {/* ── Needs attention — leads the page. Alerts + tasks actually stuck,
+             not the normal backlog. Collapses to one line when clean. ── */}
+      <div className="ov-attention">
+        {attentionCount === 0 ? (
+          <div className="ov-attention--clear">
+            <span className="dot green pulse" />
+            <span className="mono muted" style={{ fontSize: 11 }}>// all clear — no alerts, nothing blocked or failed</span>
+          </div>
+        ) : (
+          <div className="ov-block ov-block--flush">
+            <div className="ov-block__head" style={{ padding: '12px 18px', borderBottom: '1px solid var(--line-soft)', marginBottom: 0 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span className={`dot ${worstTone} pulse`} />
+                <div className="ov-block__title">Needs attention · {attentionCount}</div>
+              </div>
+            </div>
+            {analystAlerts.slice(0, 3).map((al) => (
+              <div key={al.id} className="ov-attention-row" role="button" tabIndex={0}
+                   onClick={() => goto('sentinel')} onKeyDown={gotoKey('sentinel')}>
+                <span className={`dot ${sevTone(al.severity)} pulse`} style={{ marginTop: 4, flexShrink: 0 }} />
+                <div>
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 3 }}>
+                    <span className={`tag ${sevTone(al.severity)}`} style={{ fontSize: 9 }}>{al.type}</span>
+                    <span className="mono muted" style={{ fontSize: 10 }}>{al.created_at ? new Date(al.created_at).toLocaleTimeString() : '—'}</span>
+                  </div>
+                  <div className="mono" style={{ fontSize: 11, color: 'var(--text-soft)', lineHeight: 1.4 }}>{al.message}</div>
+                </div>
+              </div>
+            ))}
+            {urgentTasks.slice(0, 3).map((t) => {
+              const failed = rawStatus(t) === 'failed';
+              return (
+                <div key={t.id} className="ov-attention-row" role="button" tabIndex={0}
+                     onClick={() => goto('tasks')} onKeyDown={gotoKey('tasks')}>
+                  <span className={`dot ${failed ? 'red' : 'amber'} pulse`} style={{ marginTop: 4, flexShrink: 0 }} />
+                  <div>
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 3 }}>
+                      <span className={`tag ${failed ? 'red' : 'amber'}`} style={{ fontSize: 9 }}>{rawStatus(t).toUpperCase()}</span>
+                      <span className="mono muted" style={{ fontSize: 10 }}>{t.agent}</span>
+                    </div>
+                    <div className="mono" style={{ fontSize: 11, color: 'var(--text-soft)', lineHeight: 1.4 }}>{t.title}</div>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
       </div>
 
-      {/* ── Metrics strip — borderless, hairline dividers, no per-card chrome ── */}
+      {/* ── Metrics strip — borderless, hairline dividers, real counts, clickable ── */}
       <div className="stat-grid" style={{ marginBottom: 24 }}>
-        <StatCard label="ACTIVE AGENTS"   value={a.length} sub={`${idle} idle · ${busy} busy${temp ? ` · ${temp} temp` : ''}`} tone="cyan" icon="agents"/>
-        <StatCard label="SESSIONS"        value={ss.length} sub="all sessions" tone="cyan" icon="sessions"/>
-        <StatCard label="PENDING TASKS"   value={todo} sub={`${ts.length} total`} tone="amber" icon="tasks"/>
-        <StatCard label="MEMORIES"        value={totalMemories.toLocaleString()} sub={`+${memWritesToday} today · supabase`} tone="cyan" icon="memory"/>
-        <StatCard label="MCP STATUS"      value={`${onlineMcp} / ${mcp.length}`} sub={mcp.length ? '' : 'none configured'} tone="cyan" icon="mcp"/>
-        <StatCard label="SPEND (1H)"      value={an.estCostUsd != null ? '$' + an.estCostUsd.toFixed(4) : '—'} sub={`${an.tokens || '0'} tokens · ${c429} 429s`} tone={c429 > 0 ? 'amber' : 'cyan'} icon="vault"/>
+        <StatCard label="ACTIVE AGENTS"   value={a.length} sub={`${idle} idle · ${busy} busy${temp ? ` · ${temp} temp` : ''}`} tone="cyan" icon="agents" onClick={() => goto('agents')}/>
+        <StatCard label="SESSIONS"        value={sessionCount.toLocaleString()} sub={`${ss.length} loaded`} tone="cyan" icon="sessions" onClick={() => goto('sessions')}/>
+        <StatCard label="PENDING TASKS"   value={todo} sub={urgentTasks.length ? `${urgentTasks.length} blocked/failed` : `${ts.length} total`} tone={urgentTasks.length ? 'amber' : 'cyan'} icon="tasks" onClick={() => goto('tasks')}/>
+        <StatCard label="MEMORIES"        value={totalMemories.toLocaleString()} sub={`+${memWritesToday} today`} tone="cyan" icon="memory" onClick={() => goto('memory')}/>
+        <StatCard label="MCP STATUS"      value={`${onlineMcp} / ${mcp.length}`} sub={mcp.length ? '' : 'none configured'} tone="cyan" icon="mcp" onClick={() => goto('mcp')}/>
+        <StatCard label="SPEND (1H)"      value={an.estCostUsd != null ? '$' + an.estCostUsd.toFixed(4) : '—'} sub={`${an.tokens || '0'} tokens · ${c429} 429s`} tone={c429 > 0 ? 'amber' : 'cyan'} icon="vault" onClick={() => goto('usage')}/>
       </div>
 
       {/* ── Activity + Health ── */}
@@ -134,42 +217,63 @@ const Overview = () => {
         <div className="ov-block">
           <div className="ov-block__head">
             <div className="ov-block__title">Agent activity · 24h</div>
-            <div className="mono muted" style={{ fontSize: 10 }}>peak {max} msg</div>
+            <div className="mono muted" style={{ fontSize: 10 }}>peak {max} msg · click a bar for detail</div>
           </div>
           <div className="grid-bg" style={{ height: 160, position: 'relative', padding: '10px 4px 4px', display: 'flex', alignItems: 'flex-end', gap: 3, borderRadius: 'var(--radius-inline)', border: '1px solid var(--line-soft)' }}>
-            {sparkline.map((v, i) => (
-              <div key={i} className="chart-bar" style={{ height: `${(v / max) * 92}%`, opacity: 0.55 + (i / sparkline.length) * 0.45 }} />
-            ))}
+            {sparkline.map((v, i) => {
+              const bucket = sparkBuckets[i];
+              const label = bucket
+                ? `${bucket.date.toLocaleString([], { hour: '2-digit', minute: '2-digit' })} · ${v} msg`
+                : `${v} msg`;
+              return (
+                <div key={i} className="chart-bar chart-bar--clickable" title={label} role="button" tabIndex={0}
+                     style={{ height: `${(v / max) * 92}%`, opacity: 0.55 + (i / sparkline.length) * 0.45 }}
+                     onClick={() => goto('hivemind')} onKeyDown={gotoKey('hivemind')} />
+              );
+            })}
             <div style={{ position: 'absolute', left: 0, right: 0, top: '50%', borderTop: '1px dashed color-mix(in srgb, var(--accent) 18%, transparent)', pointerEvents: 'none' }} />
           </div>
           <div className="mono muted" style={{ display: 'flex', justifyContent: 'space-between', marginTop: 8, fontSize: 10 }}>
-            <span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>now</span>
+            {[0, 8, 16, 23].map((i) => (
+              <span key={i}>{sparkBuckets[i] ? sparkBuckets[i].date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—'}</span>
+            ))}
           </div>
         </div>
 
         <div className="ov-block">
-          <div className="ov-block__title" style={{ marginBottom: 16 }}>System health</div>
+          <div className="ov-block__head" style={{ marginBottom: 16 }}>
+            <div className="ov-block__title">System health</div>
+            <div className="mono muted" style={{ fontSize: 10 }}>checked {ago(core.checkedAt)}</div>
+          </div>
           {(() => {
             const bars = [
-              ['ROUTER',     coreChecks.router,     core.actions?.activeAgents != null ? `${core.actions.activeAgents} agents` : 'pending'],
-              ['PROVIDERS',  coreChecks.providers,  core.actions?.recent429s != null ? `${core.actions.recent429s} 429s · q${core.actions?.queuePressure || 0}` : 'pending'],
-              ['AGENTS',     coreChecks.agents,     core.actions?.heartbeatFailures != null ? `${core.actions.heartbeatFailures} fail · ${core.actions.heartbeatOk || 0} ok` : 'pending'],
-              ['MEMORY',     coreChecks.memory,     core.actions?.memories != null ? `${core.actions.memories} entries` : 'pending'],
-              ['MCP TOOLS',  coreChecks.mcp,        core.actions?.mcpTotal != null ? `${core.actions.mcpReady || 0}/${core.actions.mcpTotal} up` : 'pending'],
-              ['DAEMONS',    coreChecks.background, core.actions?.backgroundTotal != null ? `${core.actions.backgroundReady || 0}/${core.actions.backgroundTotal} ready` : 'pending'],
+              ['ROUTER',     coreChecks.router,     core.actions?.activeAgents != null ? `${core.actions.activeAgents} agents` : 'pending', null],
+              ['PROVIDERS',  coreChecks.providers,  core.actions?.recent429s != null ? `${core.actions.recent429s} 429s · q${core.actions?.queuePressure || 0}` : 'pending', 'connect'],
+              ['AGENTS',     coreChecks.agents,     core.actions?.heartbeatFailures != null ? `${core.actions.heartbeatFailures} fail · ${core.actions.heartbeatOk || 0} ok` : 'pending', 'agents'],
+              ['MEMORY',     coreChecks.memory,     core.actions?.memories != null ? `${core.actions.memories} entries` : 'pending', 'memory'],
+              ['MCP TOOLS',  coreChecks.mcp,        core.actions?.mcpTotal != null ? `${core.actions.mcpReady || 0}/${core.actions.mcpTotal} up` : 'pending', 'mcp'],
+              ['DAEMONS',    coreChecks.background, core.actions?.backgroundTotal != null ? `${core.actions.backgroundReady || 0}/${core.actions.backgroundTotal} ready` : 'pending', 'sentinel'],
             ];
-            return bars.map(([k, check, sub], i) => {
+            return bars.map(([k, check, sub, page], i) => {
               const v = checkLevel(check?.state);
               const c = ({ ok: 'var(--green)', warn: 'var(--amber)', fail: 'var(--danger)', off: 'var(--muted)' })[check?.state] || 'var(--muted)';
-              return (
-                <div key={i} style={{ marginBottom: 12 }}>
+              const content = (
+                <>
                   <div className="mono" style={{ fontSize: 10, display: 'flex', justifyContent: 'space-between', color: 'var(--text-soft)', marginBottom: 5 }}>
                     <span>{k}</span><span style={{ color: 'var(--muted)', fontSize: 9 }}>{sub}</span>
                   </div>
                   <div className="bar-track ov-vital">
                     <div className="bar-fill ov-vital__fill" title={check?.detail || ''} style={{ width: `${v * 100}%`, background: `linear-gradient(90deg, ${c}, var(--accent-2))` }} />
                   </div>
+                </>
+              );
+              return page ? (
+                <div key={i} className="ov-vital-row--clickable" style={{ marginBottom: 12 }} role="button" tabIndex={0}
+                     onClick={() => goto(page)} onKeyDown={gotoKey(page)}>
+                  {content}
                 </div>
+              ) : (
+                <div key={i} style={{ marginBottom: 12 }}>{content}</div>
               );
             });
           })()}
@@ -225,7 +329,7 @@ const Overview = () => {
       <div className="ov-block" style={{ marginBottom: 24 }}>
         <div className="ov-block__head">
           <div className="ov-block__title">Agent roster</div>
-          <button className="nc-btn ghost" style={{ fontSize: 9, padding: '2px 8px' }} onClick={() => { window.location.hash = 'agents'; }}>View all →</button>
+          <button className="nc-btn ghost" style={{ fontSize: 9, padding: '2px 8px' }} onClick={() => goto('agents')}>View all →</button>
         </div>
         <div className="ov-roster">
           {a.slice(0, 8).map(ag => (
@@ -244,33 +348,6 @@ const Overview = () => {
             </div>
           ))}
         </div>
-      </div>
-
-      {/* ── Team Intel · Sentinel — footer strip ── */}
-      <div className="ov-block ov-block--aux ov-block--flush">
-        <div className="ov-block__head" style={{ padding: '12px 18px', borderBottom: '1px solid var(--line-soft)', marginBottom: 0 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span className={`dot ${analystAlerts.length > 0 ? worstTone : 'green'} pulse`} />
-            <div className="ov-block__title">Team intel · Stephanie</div>
-          </div>
-          <button className="nc-btn ghost" style={{ fontSize: 9, padding: '2px 8px' }} onClick={() => { window.location.hash = 'sentinel'; }}>Sentinel →</button>
-        </div>
-        {analystAlerts.length === 0 ? (
-          <div className="mono muted" style={{ padding: '14px 18px', fontSize: 11 }}>// all clear</div>
-        ) : (
-          analystAlerts.slice(0, 3).map((al, i, arr) => (
-            <div key={al.id} style={{ padding: '12px 18px', borderBottom: i < arr.length - 1 ? '1px solid var(--line-soft)' : 'none', display: 'flex', gap: 10, alignItems: 'flex-start' }}>
-              <span className={`dot ${sevTone(al.severity)} pulse`} style={{ marginTop: 4, flexShrink: 0 }} />
-              <div>
-                <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 3 }}>
-                  <span className={`tag ${sevTone(al.severity)}`} style={{ fontSize: 9 }}>{al.type}</span>
-                  <span className="mono muted" style={{ fontSize: 10 }}>{al.created_at ? new Date(al.created_at).toLocaleTimeString() : '—'}</span>
-                </div>
-                <div className="mono" style={{ fontSize: 11, color: 'var(--text-soft)', lineHeight: 1.4 }}>{al.message}</div>
-              </div>
-            </div>
-          ))
-        )}
       </div>
     </div>
   );

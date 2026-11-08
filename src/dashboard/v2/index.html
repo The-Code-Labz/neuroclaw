@@ -1034,60 +1034,51 @@
   }
 
   /* ============================================================
-     OVERVIEW — "Calm Instrument"
-     Hairline-bordered blocks instead of stacked glow panels; one
-     breathing hero (Atrium) instead of a busy orb; restrained motion.
+     OVERVIEW — "Headquarters"
+     Core status is a one-line strip, not a hero — the eye lands on
+     what needs attention first, then real, clickable numbers.
      ============================================================ */
 
-  .ov-atrium {
+  /* Slim core-status strip — replaces the old 220px orb / big Atrium card */
+  .ov-strip {
+    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
     border: 1px solid var(--line-soft);
     border-radius: var(--radius-panel, 6px);
-    padding: 20px 24px;
-    margin-bottom: 24px;
+    padding: 10px 16px;
+    margin-bottom: 20px;
   }
-  .ov-atrium-top { display: flex; align-items: center; gap: 20px; flex-wrap: wrap; }
-  .ov-atrium-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
   .ov-eyebrow {
     font-family: var(--mono); font-size: 10px; font-weight: 500;
     text-transform: uppercase; letter-spacing: 0.14em; color: var(--muted);
   }
-  .ov-state-word {
-    font-family: var(--display); font-size: 24px; font-weight: 600;
-    letter-spacing: -0.01em; text-transform: capitalize; line-height: 1.15;
-  }
-  .ov-atrium-readouts { display: flex; align-items: center; gap: 22px; margin-left: auto; flex-wrap: wrap; }
-  .ov-readout { display: flex; flex-direction: column; gap: 2px; }
-  .ov-readout__label { font-family: var(--mono); font-size: 9px; text-transform: uppercase; letter-spacing: 0.12em; color: var(--muted); }
-  .ov-readout__value { font-size: 13px; color: var(--text-soft); }
-  .ov-whisper { margin-top: 12px; font-size: 11px; color: var(--text-soft); opacity: 0.85; }
+  .ov-strip__state { display: flex; align-items: center; gap: 8px; font-family: var(--display); font-size: 14px; font-weight: 600; text-transform: capitalize; }
+  .ov-strip__meta { display: flex; align-items: center; gap: 14px; margin-left: 4px; flex-wrap: wrap; }
+  .ov-strip__meta .mono { font-size: 10px; color: var(--muted); }
+  .ov-strip__subsystems { display: flex; align-items: center; gap: 12px; margin-left: auto; flex-wrap: wrap; }
+  .ov-strip__subsystems button.ov-subsystem { background: none; border: none; padding: 0; cursor: pointer; }
+  .ov-whisper { margin-top: 8px; font-size: 11px; color: var(--text-soft); opacity: 0.85; flex: 1 1 100%; }
   .ov-whisper.is-error { color: var(--danger); }
 
-  /* Breathing hero dot — replaces the old 220px orb */
-  .ov-breath { position: relative; width: 56px; height: 56px; flex: none; }
-  .ov-breath__ring, .ov-breath__halo, .ov-breath__core { position: absolute; border-radius: 50%; }
-  .ov-breath__ring { inset: 0; border: 1px solid color-mix(in srgb, var(--accent-2) 30%, transparent); }
-  .ov-breath__halo { inset: 8px; background: radial-gradient(circle, var(--accent-2), transparent 70%); opacity: 0.35; animation: ov-breathe 4.2s ease-in-out infinite; }
-  .ov-breath__core { inset: 20px; background: var(--accent-2); box-shadow: 0 0 16px color-mix(in srgb, var(--accent-2) 60%, transparent); }
-  .ov-breath--warn .ov-breath__ring { border-color: color-mix(in srgb, var(--amber) 30%, transparent); }
-  .ov-breath--warn .ov-breath__halo { background: radial-gradient(circle, var(--amber), transparent 70%); animation: ov-flicker 1.2s ease-in-out infinite; }
-  .ov-breath--warn .ov-breath__core { background: var(--amber); box-shadow: 0 0 16px color-mix(in srgb, var(--amber) 60%, transparent); }
-  .ov-breath--off .ov-breath__ring { border-color: color-mix(in srgb, var(--danger) 30%, transparent); animation: ov-spin 24s linear infinite; }
-  .ov-breath--off .ov-breath__halo { opacity: 0.16; animation: none; }
-  .ov-breath--off .ov-breath__core { background: var(--danger); animation: ov-pulse-red 0.7s ease-in-out infinite; }
-  .ov-breath--boot .ov-breath__halo { background: radial-gradient(circle, var(--accent), transparent 70%); animation: ov-breathe 2.2s ease-in-out infinite; }
-  .ov-breath--boot .ov-breath__core { background: var(--accent); box-shadow: 0 0 16px color-mix(in srgb, var(--accent) 60%, transparent); }
-  @keyframes ov-breathe   { 0%, 100% { transform: scale(0.92); opacity: 0.3; } 50% { transform: scale(1.08); opacity: 0.5; } }
-  @keyframes ov-flicker   { 0%, 100% { opacity: 0.28; } 50% { opacity: 0.5; } }
-  @keyframes ov-spin      { to { transform: rotate(360deg); } }
-  @keyframes ov-pulse-red { 0%, 100% { opacity: 0.7; transform: scale(1); } 50% { opacity: 1; transform: scale(1.1); } }
-  @media (prefers-reduced-motion: reduce) {
-    .ov-breath__halo, .ov-breath__ring, .ov-breath__core { animation: none !important; }
+  .ov-subsystem { display: flex; align-items: center; gap: 6px; }
+  .ov-subsystem .mono { font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-soft); }
+
+  /* Needs-attention panel — alerts + urgent tasks lead the page, above the
+     metrics. Collapses to a single "all clear" line when there's nothing. */
+  .ov-attention { margin-bottom: 20px; }
+  .ov-attention--clear {
+    border: 1px solid var(--line-soft); border-radius: var(--radius-panel, 6px);
+    padding: 10px 16px; display: flex; align-items: center; gap: 8px;
   }
+  .ov-attention-row {
+    display: flex; gap: 10px; align-items: flex-start; padding: 11px 16px;
+    border-bottom: 1px solid var(--line-soft); cursor: pointer; transition: background 140ms ease-out;
+  }
+  .ov-attention-row:last-child { border-bottom: none; }
+  .ov-attention-row:hover, .ov-attention-row:focus-visible { background: color-mix(in srgb, var(--accent) 4%, transparent); }
+  .ov-attention-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
   /* Subsystem chips — six quiet dot+label pairs, no fill/chrome */
   .ov-subsystems { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
-  .ov-subsystem { display: flex; align-items: center; gap: 6px; }
-  .ov-subsystem .mono { font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-soft); }
 
   /* Section blocks — hairline border, no shadow/glow; replaces nc-panel.glow
      for Overview's secondary/tertiary rows */
@@ -1103,7 +1094,14 @@
   .ov-block__title { font-family: var(--mono); font-size: 10px; text-transform: uppercase; letter-spacing: 0.14em; color: var(--muted); }
   .ov-vital { height: 4px; }
   .ov-vital__fill { transition: width 420ms cubic-bezier(0.4, 0, 0.2, 1); }
+  .ov-vital-row { display: flex; align-items: center; gap: 8px; }
+  .ov-vital-row--clickable { cursor: pointer; border-radius: 3px; margin: 0 -6px; padding: 2px 6px; transition: background 140ms ease-out; }
+  .ov-vital-row--clickable:hover, .ov-vital-row--clickable:focus-visible { background: color-mix(in srgb, var(--accent) 5%, transparent); }
   .ov-list-row { display: flex; align-items: center; gap: 10px; padding: 9px 2px; }
+
+  /* Activity bars — clickable, each jumps to the Hive Mind timeline */
+  .chart-bar--clickable { cursor: pointer; transition: opacity 120ms ease-out; }
+  .chart-bar--clickable:hover, .chart-bar--clickable:focus-visible { opacity: 1 !important; }
 
   /* Roster — full-width roll-call, more breathing room than the old 3-col squeeze */
   .ov-roster { display: flex; flex-direction: column; }
@@ -1123,12 +1121,10 @@
 
   @media (max-width: 1024px) {
     .ov-row { grid-template-columns: 1fr; }
-    .ov-atrium-readouts { margin-left: 0; }
   }
   @media (max-width: 640px) {
-    .ov-atrium-top { gap: 14px; }
-    .ov-breath { width: 44px; height: 44px; }
-    .ov-state-word { font-size: 20px; }
+    .ov-strip { padding: 10px 12px; }
+    .ov-strip__subsystems { margin-left: 0; gap: 10px; }
     .ov-roster-row { grid-template-columns: 28px 1fr auto; }
     .ov-roster-row > .mono.muted { display: none; }
   }
@@ -1902,6 +1898,19 @@
   /* Stat card mobile scaling */
   .stat-card {
     padding: 14px;
+  }
+  .stat-card--clickable {
+    cursor: pointer;
+    transition: border-color 140ms ease-out, background 140ms ease-out;
+  }
+  .stat-card--clickable:hover,
+  .stat-card--clickable:focus-visible {
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--line-soft));
+    background: color-mix(in srgb, var(--accent) 4%, transparent);
+  }
+  .stat-card--clickable:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
   .stat-value {
     font-size: 28px;

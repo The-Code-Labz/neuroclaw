@@ -26,6 +26,23 @@ function toLA(raw) {
   return d ? d.toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true }) : '—';
 }
 
+// Zero-fill getMessageSparkline()'s sparse `[{hour, count}]` rows into a fixed
+// 24-element array of UTC hour buckets (oldest → newest, ending at the current
+// hour) so chart consumers can trust bucket i to always be "i hours ago" —
+// see the sparklineBuckets call site below for why that matters.
+function normalizeSparkline(rows) {
+  const byHour = {};
+  rows.forEach(r => { byHour[r.hour] = r.count; });
+  const now = new Date();
+  const buckets = [];
+  for (let i = 23; i >= 0; i--) {
+    const d = new Date(now.getTime() - i * 3600000);
+    const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')} ${String(d.getUTCHours()).padStart(2, '0')}:00`;
+    buckets.push({ hour: key, date: d, count: byHour[key] || 0 });
+  }
+  return buckets;
+}
+
 // ── Fetch helpers ──────────────────────────────────────────────────────────
 
 // Per-fetch hard timeout. One hung connection (e.g. dropped TCP, dead vault
@@ -738,9 +755,17 @@ function applyResults(r) {
           color: t.tier === 'high' ? 'var(--violet)' : t.tier === 'mid' ? 'var(--accent-2)' : 'var(--accent)',
         }));
 
-    // Build message sparkline from real data
-    const sparklineData = Array.isArray(r.sparkline)
-      ? r.sparkline.map(d => d.count)
+    // Build message sparkline from real data. getMessageSparkline() only emits
+    // a row for hours that actually had messages — GROUP BY drops empty hours
+    // entirely. Mapping that straight to bar heights silently misaligns the
+    // bars against the "00:00 / 06:00 / 12:00 / 18:00 / now" axis labels the
+    // moment any hour in the window is quiet. Zero-fill to a fixed 24-bucket
+    // window (oldest→newest, UTC-keyed to match the server's `datetime('now')`)
+    // so bar N always IS hour N, and keep the bucket start times around for
+    // tooltips / axis labels (msgsBuckets).
+    const sparklineBuckets = Array.isArray(r.sparkline) ? normalizeSparkline(r.sparkline) : null;
+    const sparklineData = sparklineBuckets
+      ? sparklineBuckets.map(b => b.count)
       : window.NC_DATA.ANALYTICS?.msgs || [];
 
     // Build top tools from real data
@@ -756,6 +781,7 @@ function applyResults(r) {
     window.NC_DATA.ANALYTICS = {
       ...window.NC_DATA.ANALYTICS,
       msgs: sparklineData,
+      msgsBuckets: sparklineBuckets || window.NC_DATA.ANALYTICS?.msgsBuckets || [],
       topTools: topToolsData,
       heatmap: heatmapData,
       tokens: lh.total_tokens.toLocaleString(),

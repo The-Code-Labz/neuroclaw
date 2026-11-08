@@ -549,8 +549,18 @@ const Section = ({ title, right, children, padded = true, style }) => (
   </div>
 );
 
-const StatCard = ({ label, value, sub, tone = 'cyan', icon }) => (
-  <div className="sec-card stat-card" style={{ padding: 14 }}>
+// onClick makes the card an actual control (button semantics + keyboard
+// activation), not just a hover cursor — several call sites (Overview) wire
+// stats to jump into the page that owns the underlying data.
+const StatCard = ({ label, value, sub, tone = 'cyan', icon, onClick }) => (
+  <div
+    className={`sec-card stat-card${onClick ? ' stat-card--clickable' : ''}`}
+    style={{ padding: 14 }}
+    role={onClick ? 'button' : undefined}
+    tabIndex={onClick ? 0 : undefined}
+    onClick={onClick}
+    onKeyDown={onClick ? (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onClick(e); } } : undefined}
+  >
     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
       <div className="label-tiny">{label}</div>
       {icon && <Icon name={icon} size={14} className={tone === 'cyan' ? 'neonc' : tone === 'violet' ? 'violetc' : 'amberc'} />}
