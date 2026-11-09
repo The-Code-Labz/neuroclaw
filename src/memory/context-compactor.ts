@@ -133,6 +133,39 @@ const MODEL_CTX_WINDOWS: Record<string, number> = {
   // for 2.5/2.7.
   'minimax':      204_800,
   'minimax-m3':   512_000,
+  // ── Self-hosted / LiteLLM-proxied local models ───────────────────────────
+  // bonsai-2:9b (ternary pack, hybrid SSM/attention, served by Ollama behind
+  // LiteLLM). Registered 2026-11-08 to close a FAIL-OPEN, not to tune
+  // compaction: LiteLLM declares max_input_tokens=null for this alias, so there
+  // was no 'catalog' row either, classifyContextWindow returned 'fallback', and
+  // resolveToolResultCapBytes leaves contextCap UNCAPPED on a fallback
+  // (TOOL_RESULT_CAP_FALLBACK_BYTES defaults to 0). Net effect: a 9B model with
+  // the SMALLEST window in the fleet was the one model with NO per-result
+  // ceiling at all — one fat tool result could eat the whole window and lose
+  // the turn with no error. That is the exact class of bug the mid-loop size
+  // guard in openai-agents-tools exists to prevent.
+  //
+  // WHY 65_536 AND NOT THE MEASURED ~90K: the 90K figure is the measured
+  // THROUGHPUT ceiling, not a safe operating point. Live sweep on an RTX 3070
+  // put 65-90K at 5.70-5.76 GB fully GPU-resident on a 6-8 GB card, with CPU
+  // offload and a sharp slowdown past 100K. 90K is already VRAM-tight, and the
+  // box is shared, so declaring the edge as the window would push the derived
+  // cap to the one place we know spills. 65_536 sits at the bottom of the
+  // verified-resident band with real headroom, and yields a sane
+  // 65_536 * 4 * 0.25 = 65_536-byte (~16k-token) per-result ceiling.
+  //
+  // SAFETY: provider 'litellm' is NOT in GATEWAY_PROVIDERS, so applyGatewayEnv
+  // never asserts this as CLAUDE_CODE_MAX_CONTEXT_TOKENS — same reasoning as
+  // the Anthropic rows above. The number only moves OUR trigger point and the
+  // tool-result cap; it cannot become a hard upstream 400. And if num_ctx is
+  // raised upstream so LiteLLM starts declaring a real max_input_tokens, the
+  // 'catalog' tier outranks this row automatically — no code edit needed.
+  //
+  // SIZE-SPECIFIC ON PURPOSE. Keyed 'bonsai-2:9b', NOT 'bonsai-2': the 27B is a
+  // DENSE Qwen3.8-27B derivative with none of the 9B's ~4:1 attention-layer KV
+  // discount, so it must NOT inherit this window by prefix. A future
+  // 'bonsai-2:27b' correctly falls through to the fallback until measured.
+  'bonsai-2:9b':   65_536,
 };
 
 /**

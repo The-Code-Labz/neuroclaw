@@ -122,6 +122,38 @@ test('FAIL-OPEN: an absent model yields no context cap, but hermes keeps transpo
   assert.equal(resolveToolResultCapBytes(undefined, 'hermes').capBytes, 120_000);
 });
 
+/**
+ * REGRESSION (2026-11-08): bonsai-2:9b was live on the litellm lane with NO
+ * per-result ceiling. LiteLLM declares max_input_tokens=null for the alias, so
+ * there was no 'catalog' row; it was also absent from MODEL_CTX_WINDOWS, so
+ * classifyContextWindow returned 'fallback' and the context cap failed open —
+ * on the model with the SMALLEST window in the fleet. One fat tool result could
+ * consume the whole window and lose the turn silently.
+ *
+ * Deliberately asserted WITHOUT a catalog injection: that is what pins the
+ * STATIC table row and keeps this honest if the live catalog ever goes empty.
+ */
+test('REGRESSION: bonsai-2:9b resolves a real window and does not fail open', () => {
+  const r = resolveToolResultCapBytes('bonsai-2:9b', 'litellm');
+  assert.notEqual(r.capBytes, UNCAPPED,
+    'bonsai-2:9b must carry a per-result ceiling — a 9B window with no cap is the original bug');
+  assert.equal(r.source, 'context');
+  assert.equal(r.windowKind, 'specific', 'must match its OWN row, not a catch-all or the fallback');
+  assert.equal(r.windowTokens, 65_536,
+    'registered below the measured ~90K throughput ceiling on purpose — 90K is VRAM-tight');
+  assert.equal(r.capBytes, Math.floor(65_536 * BYTES_PER_TOKEN_EST * 0.25));
+});
+
+test('REGRESSION: the bonsai window is keyed to the 9B, not inherited by the 27B', () => {
+  // The provider-prefixed form must resolve identically (prefix is stripped).
+  assert.equal(resolveToolResultCapBytes('litellm/bonsai-2:9b', 'litellm').windowTokens, 65_536);
+  // The 27B is a DENSE Qwen3.8-27B derivative with none of the 9B's ~4:1
+  // attention-layer KV discount. It must NOT silently inherit the 9B's window.
+  const dense = resolveToolResultCapBytes('bonsai-2:27b', 'litellm');
+  assert.notEqual(dense.windowTokens, 65_536, 'the 27B must not inherit the 9B window by prefix');
+  assert.equal(dense.windowKind, 'fallback', 'unmeasured sizes must stay unresolved, not guess');
+});
+
 test('an operator can declare a floor for models absent from every table', () => {
   withEnv({ TOOL_RESULT_CAP_FALLBACK_BYTES: '8000' }, () => {
     const r = resolveToolResultCapBytes('totally-unknown-model-abc', 'ollama');
