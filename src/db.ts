@@ -1008,6 +1008,13 @@ export function runMigrations(database: Database.Database): void {
     // Float32 BLOB; embedding_model lets us re-embed when the model changes.
     'ALTER TABLE memory_index ADD COLUMN embedding BLOB',
     'ALTER TABLE memory_index ADD COLUMN embedding_model TEXT',
+    // 2026-11-12: which PROVIDER/SPACE produced the vector, not just which
+    // model name was reported. Two providers can both serve 1536-dim vectors
+    // whose geometries are unrelated (measured: cos(preceptor(x), openai(x))
+    // ≈ -0.0007 for identical text), so the model name alone is not enough to
+    // tell whether two vectors are comparable. Needed to re-embed selectively
+    // instead of nuking the whole index when a lane changes.
+    'ALTER TABLE memory_index ADD COLUMN embedding_source TEXT',
     // ── vault integrity P0 (2026-10-25) — docs/specs/2026-10-25-memory-vault-integrity-p0.md
     // The sqlite half of the consolidated migration. The supabase half is
     // sql/2026-10-25-memory-integrity-p0.sql (manual paste — this project

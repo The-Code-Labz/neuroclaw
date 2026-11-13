@@ -14,6 +14,67 @@ import { getBgClient, markVoidaiDown, isVoidaiError } from '../agent/openai-clie
 
 let openaiClient:   OpenAI | null = null;
 let orEmbedClient:  OpenAI | null = null;
+let localClient:    OpenAI | null = null;
+
+/**
+ * Embedding SPACE identity — the provenance tag stored on every vector.
+ *
+ * This is NOT cosmetic metadata. 1536 == 1536 is a coincidence of WIDTH, not of
+ * geometry. Measured live 2026-11-12 over 60 real memory rows:
+ *
+ *   openai q    -> openai docs      recall@1 90.0%  MRR 0.940
+ *   preceptor q -> preceptor docs   recall@1 88.3%  MRR 0.933
+ *   preceptor q -> OPENAI docs      recall@1  0.0%  MRR 0.067   <-- chance
+ *
+ * and cos(preceptor(x), openai(x)) for the SAME string averages -0.0007. The
+ * two spaces are orthogonal: ranking across them is not "degraded", it is
+ * random. Both models are individually good; only the MIXTURE is poison.
+ *
+ * Therefore every reader that ranks by cosine MUST restrict to one source, and
+ * every writer MUST record which source produced the vector.
+ */
+export const EMBED_SOURCE = {
+  /** OpenAI text-embedding-3-small — direct OR proxied via OpenRouter (same upstream model ⇒ same space). */
+  openai:    'openai-3-small',
+  /** Preceptor gte-Qwen2-1.5B-instruct Q4_K_M, over Tailscale. */
+  preceptor: 'preceptor-gte-qwen2',
+} as const;
+export type EmbedSource = typeof EMBED_SOURCE[keyof typeof EMBED_SOURCE];
+
+/** Every lane in use must emit this width. A mismatch is never stored. */
+export const EMBED_DIM = 1536;
+
+/** Source tag the CURRENT primary lane produces — what readers should filter on. */
+export function activeEmbedSource(): EmbedSource {
+  return config.embeddings.primary === 'local' ? EMBED_SOURCE.preceptor : EMBED_SOURCE.openai;
+}
+
+/** Dedicated client for the local (Preceptor) lane. */
+function getLocalEmbedClient(): any {
+  if (!localClient) {
+    localClient = new OpenAI({
+      apiKey:  'local',                             // llama.cpp ignores auth; SDK demands non-empty
+      baseURL: config.embeddings.local.baseURL,
+      // NEVER retry the local lane. It is single-slot (`-np 1`), so a retry
+      // queues behind the very request that is already stuck and multiplies
+      // the stall we are trying to escape.
+      maxRetries: 0,
+    });
+  }
+  return localClient;
+}
+
+/**
+ * Per-request timeout for a local BATCH.
+ *
+ * A single embed is ~340ms, but llama.cpp processes a batch in one forward
+ * sweep: measured 64 inputs = 6.5s. A flat 6s ceiling would therefore abort
+ * legitimate batch work and dump the whole corpus on OpenAI. Scale with n,
+ * keep an absolute cap so a pathological request still cannot hang a worker.
+ */
+function localBatchTimeoutMs(n: number): number {
+  return Math.min(60_000, Math.max(config.embeddings.local.timeoutMs, 1_500 + 200 * n));
+}
 
 /** Returns an OpenAI-compatible client for embeddings. */
 function getEmbedClient(): any {
@@ -79,6 +140,42 @@ function notePrimaryFailure(err: unknown): void {
   }
 }
 
+/**
+ * Local-lane circuit breaker — SEPARATE from the primary/OpenAI one because the
+ * failure mode is different in kind.
+ *
+ * OpenAI fails with an HTTP status. Preceptor fails by being ABSENT: the laptop
+ * is asleep, Tailscale dropped, the lid is shut. Those surface as
+ * ECONNREFUSED/EHOSTUNREACH (instant) or as an abort after the full timeout
+ * (6s). Without a breaker, every single memory write pays that 6s while the
+ * laptop is away — for a 30-memory batch that is 3 minutes of pure dead wait
+ * before a single byte reaches OpenAI.
+ *
+ * Any failure trips it: for a single-slot local box there is no "transient vs
+ * terminal" distinction worth drawing, and the cooldown is short enough that a
+ * laptop coming back is picked up within the minute.
+ */
+const LOCAL_COOLDOWN_MS = 60_000;
+let localDownUntil = 0;
+
+function localIsDown(): boolean {
+  return Date.now() < localDownUntil;
+}
+
+function noteLocalFailure(err: unknown): void {
+  localDownUntil = Date.now() + LOCAL_COOLDOWN_MS;
+  logger.warn('embeddings: local lane (preceptor) marked down, falling back to OpenAI', {
+    cooldownMs: LOCAL_COOLDOWN_MS,
+    err: (err as Error)?.message,
+  });
+}
+
+/** Test seam: clear both breakers so a failover test starts from a known state. */
+export function _resetEmbedBreakers(): void {
+  primaryDownUntil = 0;
+  localDownUntil   = 0;
+}
+
 /** OpenRouter requires provider-prefixed model ids (openai/text-embedding-3-small). */
 function orModelName(model: string): string {
   return model.includes('/') ? model : `openai/${model}`;
@@ -117,7 +214,7 @@ export function canonicalEmbedModel(model: string): string {
  * Callers should treat null as "no embedding available; fall back to the
  * lexical path." Memory writes still succeed.
  */
-export async function embedText(text: string, minChars?: number): Promise<{ vector: Float32Array; model: string } | null> {
+export async function embedText(text: string, minChars?: number): Promise<{ vector: Float32Array; model: string; source: EmbedSource } | null> {
   if (!config.embeddings.enabled) return null;
   const trimmed = (text ?? '').trim();
   if (trimmed.length < (minChars ?? config.embeddings.minChars)) return null;
@@ -132,8 +229,45 @@ export async function embedText(text: string, minChars?: number): Promise<{ vect
       logger.warn('embedText: empty embedding response', { model, client: clientLabel });
       return null;
     }
-    return { vector: new Float32Array(data as number[]), model };
+    return { vector: new Float32Array(data as number[]), model, source: EMBED_SOURCE.openai };
   };
+
+  // ── Local lane (Preceptor), only when explicitly made primary.
+  //
+  // Note the asymmetry, and that it is deliberate: when OpenAI is primary the
+  // local lane is NEVER used as a fallback. Falling back the other way would
+  // inject preceptor-space vectors into an openai-space corpus, which is the
+  // one thing that is unrecoverable-by-retry — the write "succeeds" and the row
+  // is simply never again rankable against its neighbours. Availability is
+  // worth a degraded write; it is not worth a corrupted index.
+  if (config.embeddings.primary === 'local' && !localIsDown()) {
+    try {
+      const lm  = config.embeddings.local.model;
+      const res = await getLocalEmbedClient().embeddings.create(
+        { model: lm, input: trimmed },
+        { timeout: config.embeddings.local.timeoutMs, maxRetries: 0 },
+      );
+      const data = res?.data?.[0]?.embedding;
+      if (!Array.isArray(data) || data.length === 0) throw new Error('empty local embedding response');
+      // Width guard. A short/long vector must never reach storage: pgvector
+      // would reject it loudly at best, and at worst it lands in a JS cosine
+      // that returns 0 for every comparison.
+      if (data.length !== EMBED_DIM) throw new Error(`local lane returned dim ${data.length}, expected ${EMBED_DIM}`);
+      // Provenance from CONFIG, never from res.model. llama.cpp echoes back
+      // whatever model string the CALLER sent (verified live 2026-11-12:
+      // posting model="gte-Qwen2-1.5B-instruct" to a server holding
+      // gte-qwen2-1.5b-instruct-q4_k_m.gguf returns that same string), so the
+      // response field cannot attest to what actually produced the vector.
+      return {
+        vector: new Float32Array(data as number[]),
+        model:  canonicalEmbedModel(lm),
+        source: EMBED_SOURCE.preceptor,
+      };
+    } catch (err) {
+      noteLocalFailure(err);
+      logger.warn('embedText: local lane failed, falling back to OpenAI', { err: (err as Error).message });
+    }
+  }
 
   // Skip the primary entirely while it is in cooldown. Done as an explicit
   // branch rather than by throwing a synthetic error: a synthetic 429 would be
@@ -163,7 +297,13 @@ export async function embedText(text: string, minChars?: number): Promise<{ vect
         return null;
       }
       // Canonical label, NOT the wire name — see canonicalEmbedModel().
-      return { vector: new Float32Array(data as number[]), model: canonicalEmbedModel(orModel) };
+      // Source is `openai`: OpenRouter is a PROXY to the same upstream model, so
+      // the vectors are the same geometry and must share one source tag.
+      return {
+        vector: new Float32Array(data as number[]),
+        model:  canonicalEmbedModel(orModel),
+        source: EMBED_SOURCE.openai,
+      };
     } catch (orErr) {
       logger.warn('embedText: OpenRouter also failed', { model, err: (orErr as Error).message });
       return null;
@@ -193,10 +333,10 @@ export async function embedText(text: string, minChars?: number): Promise<{ vect
 export async function embedTextBatch(
   texts: string[],
   minChars?: number,
-): Promise<{ vectors: (Float32Array | null)[]; model: string | null; tokens: number }> {
+): Promise<{ vectors: (Float32Array | null)[]; model: string | null; source: EmbedSource | null; tokens: number }> {
   const floor = minChars ?? config.embeddings.minChars;
   const out: (Float32Array | null)[] = texts.map(() => null);
-  if (!config.embeddings.enabled) return { vectors: out, model: null, tokens: 0 };
+  if (!config.embeddings.enabled) return { vectors: out, model: null, source: null, tokens: 0 };
 
   // Only send slots that clear the short-text floor; remember where they came from.
   const sendIdx: number[] = [];
@@ -208,34 +348,74 @@ export async function embedTextBatch(
       sendTxt.push(trimmed);
     }
   });
-  if (sendTxt.length === 0) return { vectors: out, model: null, tokens: 0 };
+  if (sendTxt.length === 0) return { vectors: out, model: null, source: null, tokens: 0 };
 
   const model = config.embeddings.model;
 
-  const run = async (client: any, useModel: string) => {
-    const res = await client.embeddings.create({ model: useModel, input: sendTxt });
+  /**
+   * Run one lane. Writes into a PRIVATE buffer and only hands it back on full
+   * success.
+   *
+   * It used to fill the shared `out` array directly, which was a latent
+   * space-mixing bug: the per-item loop can throw partway (bad `index`), the
+   * already-written slots survive, and the next lane then fills only the
+   * REMAINING slots — yielding one batch whose vectors came from two different
+   * providers while being labelled with just the second one's model. Harmless
+   * while both lanes were the same OpenAI model; actively corrupting the moment
+   * one lane is Preceptor.
+   */
+  const run = async (
+    client: any,
+    useModel: string,
+    source: EmbedSource,
+    reqOpts?: Record<string, unknown>,
+  ) => {
+    const res = reqOpts
+      ? await client.embeddings.create({ model: useModel, input: sendTxt }, reqOpts)
+      : await client.embeddings.create({ model: useModel, input: sendTxt });
     const data = res?.data;
     if (!Array.isArray(data) || data.length !== sendTxt.length) {
       throw new Error(`batch size mismatch: sent ${sendTxt.length}, got ${data?.length ?? 0}`);
     }
+    const buf: (Float32Array | null)[] = texts.map(() => null);
     for (const item of data) {
       const at = typeof item?.index === 'number' ? item.index : -1;
       if (at < 0 || at >= sendIdx.length) throw new Error(`batch response index out of range: ${item?.index}`);
       const emb = item?.embedding;
       if (!Array.isArray(emb) || emb.length === 0) continue;
-      out[sendIdx[at]] = new Float32Array(emb as number[]);
+      if (emb.length !== EMBED_DIM) throw new Error(`lane returned dim ${emb.length}, expected ${EMBED_DIM}`);
+      buf[sendIdx[at]] = new Float32Array(emb as number[]);
     }
     return {
-      vectors: out,
+      vectors: buf,
       // Canonical label, NOT the wire name — see canonicalEmbedModel().
       model: canonicalEmbedModel(useModel),
+      source,
       tokens: res?.usage?.prompt_tokens ?? res?.usage?.total_tokens ?? 0,
     };
   };
 
+  // Local lane first when it is primary. Same asymmetry as embedText: local is
+  // never a fallback FOR OpenAI, only the reverse.
+  if (config.embeddings.primary === 'local' && !localIsDown()) {
+    try {
+      return await run(
+        getLocalEmbedClient(),
+        config.embeddings.local.model,
+        EMBED_SOURCE.preceptor,
+        // Scaled timeout: llama.cpp does a batch in one sweep (64 inputs ≈ 6.5s
+        // measured), so the 6s single-embed ceiling would abort valid work.
+        { timeout: localBatchTimeoutMs(sendTxt.length), maxRetries: 0 },
+      );
+    } catch (err) {
+      noteLocalFailure(err);
+      logger.warn('embedTextBatch: local lane failed, falling back to OpenAI', { n: sendTxt.length, err: (err as Error).message });
+    }
+  }
+
   if (!primaryIsDown()) {
     try {
-      return await run(getEmbedClient(), model);
+      return await run(getEmbedClient(), model, EMBED_SOURCE.openai);
     } catch (err) {
       if (isVoidaiError(err)) markVoidaiDown();
       notePrimaryFailure(err);
@@ -243,12 +423,12 @@ export async function embedTextBatch(
     }
   }
 
-  if (!config.openrouter.apiKey) return { vectors: out, model: null, tokens: 0 };
+  if (!config.openrouter.apiKey) return { vectors: out, model: null, source: null, tokens: 0 };
   try {
-    return await run(getOrEmbedClient(), orModelName(model));
+    return await run(getOrEmbedClient(), orModelName(model), EMBED_SOURCE.openai);
   } catch (orErr) {
     logger.warn('embedTextBatch: OpenRouter also failed', { model, n: sendTxt.length, err: (orErr as Error).message });
-    return { vectors: out, model: null, tokens: 0 };
+    return { vectors: out, model: null, source: null, tokens: 0 };
   }
 }
 

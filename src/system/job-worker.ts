@@ -649,19 +649,28 @@ async function _runEmbeddingJob(payload: EmbeddingGeneratePayload): Promise<stri
     return JSON.stringify({ ok: true, target: payload.target, rowId: payload.rowId });
   }
 
-  // Memory on Supabase (MEMORY_BACKEND=supabase): same pinned embedder so new
-  // vectors stay comparable to the imported BLOBs (1536 / text-embedding-3-small).
+  // Memory on Supabase (MEMORY_BACKEND=supabase). Uses the memory-specific
+  // embedder so new vectors stay in the SAME SPACE as the stored ones.
   if (payload.target === 'memory') {
-    const { embedKbText } = await import('../kb/kb-embeddings');
-    const vector = await embedKbText(payload.text);
-    if (!vector) return JSON.stringify({ ok: false, reason: 'embedder_unavailable_or_model_mismatch' });
+    // Memory has its own embedder, not the KB's. Sharing embedKbText meant the
+    // KB's pinned-model guard silently governed memory writes too — with a
+    // local primary it would have rejected every Preceptor vector as a "model
+    // mismatch" and memory would have quietly stopped being embedded at all.
+    const { embedMemoryText } = await import('../kb/kb-embeddings');
+    const res = await embedMemoryText(payload.text);
+    if (!res) return JSON.stringify({ ok: false, reason: 'embedder_unavailable_or_source_mismatch' });
     const { getSupabase } = await import('../db/supabase');
     const { error } = await getSupabase()
       .from('memory_index')
-      .update({ embedding: vector, embedding_model: 'text-embedding-3-small' })
+      // Provenance is RECORDED, not assumed. This used to hardcode
+      // 'text-embedding-3-small' no matter which lane produced the vector —
+      // harmless while every lane WAS that model, but it would have mislabelled
+      // every Preceptor vector the instant a second space existed, destroying
+      // the only evidence needed to re-embed selectively later.
+      .update({ embedding: res.vector, embedding_model: res.model, embedding_source: res.source })
       .eq('id', payload.rowId!);
     if (error) throw new Error(`mem embed: ${error.message}`);
-    return JSON.stringify({ ok: true, target: 'memory', rowId: payload.rowId });
+    return JSON.stringify({ ok: true, target: 'memory', rowId: payload.rowId, source: res.source });
   }
 
   // Legacy SQLite memory path (no target, uses memoryIndexId).
@@ -670,9 +679,9 @@ async function _runEmbeddingJob(payload: EmbeddingGeneratePayload): Promise<stri
   if (!result) return JSON.stringify({ ok: false, reason: 'embedder_disabled' });
 
   const { getDb } = await import('../db');
-  getDb().prepare('UPDATE memory_index SET embedding = ?, embedding_model = ? WHERE id = ?')
-    .run(packVector(result.vector), result.model, payload.memoryIndexId);
-  return JSON.stringify({ ok: true, model: result.model });
+  getDb().prepare('UPDATE memory_index SET embedding = ?, embedding_model = ?, embedding_source = ? WHERE id = ?')
+    .run(packVector(result.vector), result.model, result.source, payload.memoryIndexId);
+  return JSON.stringify({ ok: true, model: result.model, source: result.source });
 }
 
 async function _runWorkflowJob(payload: WorkflowRunPayload): Promise<string> {

@@ -1909,6 +1909,40 @@ export const config = {
       provider:   openAiKey ? ('openai' as const) : ('voidai' as const),
       apiKey:     openAiKey || this.voidai.bgApiKey,
       baseURL:    openAiKey ? 'https://api.openai.com/v1' : this.voidai.baseURL,
+
+      // ── Local lane (Preceptor): gte-Qwen2-1.5B-instruct Q4_K_M, 1536-dim,
+      // reached over Tailscale. llama.cpp served with `-np 1` — ONE slot, so
+      // concurrent requests serialise rather than parallelise, and the host is
+      // a laptop (reboot / lid-close / network-drop are expected, not rare).
+      primary: (() => {
+        const url  = process.env.MEMORY_EMBEDDING_LOCAL_BASE_URL?.trim() || '';
+        const want = process.env.MEMORY_EMBEDDING_PRIMARY?.trim().toLowerCase() === 'local';
+        // Refuse to honour 'local' without a base URL: a primary lane with no
+        // address fails every call and silently dumps all traffic on the fallback.
+        return (want && url ? 'local' : 'openai') as 'local' | 'openai';
+      })(),
+      // Which embedding SPACE the already-stored vectors live in. This is the
+      // cutover interlock: boot refuses to start if the live primary lane would
+      // produce a space that does not match the corpus, because that failure is
+      // otherwise completely silent (match_memories has no model filter — it
+      // just cosine-ranks whatever is in the table and returns nonsense).
+      // Flip this ONLY after the corpus has actually been re-embedded.
+      corpusSource: process.env.MEMORY_EMBEDDING_CORPUS_SOURCE?.trim() || 'openai-3-small',
+
+      local: (() => {
+        const baseURL = process.env.MEMORY_EMBEDDING_LOCAL_BASE_URL?.trim() || '';
+        // Short BY DESIGN. Single-slot means a request QUEUED behind another is
+        // indistinguishable from one that is HUNG, and the memory-write pipeline
+        // must not block on either. Measured on Preceptor: ~340ms for one embed,
+        // so 6s is ~17x headroom before we bail out to OpenAI.
+        const t = parseInt(process.env.MEMORY_EMBEDDING_LOCAL_TIMEOUT_MS ?? '6000', 10);
+        return {
+          baseURL,
+          model:     process.env.MEMORY_EMBEDDING_LOCAL_MODEL?.trim() || 'gte-Qwen2-1.5B-instruct',
+          timeoutMs: Number.isFinite(t) && t > 0 ? t : 6000,
+          available: !!baseURL,
+        };
+      })(),
     };
   },
   get kb() {

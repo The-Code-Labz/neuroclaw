@@ -1,6 +1,6 @@
 // KB embeddings. Reuses memory/embeddings.embedText but enforces the locked
 // model + dimension so new KB vectors stay comparable to the existing ones.
-import { embedText , canonicalEmbedModel } from '../memory/embeddings';
+import { embedText , canonicalEmbedModel, activeEmbedSource } from '../memory/embeddings';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 
@@ -39,9 +39,64 @@ export function assertMemoryEmbeddingHealthy(): void {
   if (!config.embeddings.enabled) {
     throw new Error('mem: MEMORY_BACKEND=supabase but MEMORY_EMBEDDINGS_ENABLED is false — new memories would never get embeddings.');
   }
-  if (normalizeModel(config.embeddings.model) !== 'text-embedding-3-small') {
-    throw new Error(`mem: live embedding model "${config.embeddings.model}" != text-embedding-3-small. New memory vectors would not match the imported BLOBs.`);
+
+  // ── Space interlock (the important one).
+  //
+  // The old check compared the live MODEL NAME to a hardcoded string. That is
+  // no longer sufficient now that a second provider can serve 1536-dim vectors:
+  // the real invariant is that the live primary lane must produce the same
+  // GEOMETRY as the vectors already in the table.
+  //
+  // Why this must throw rather than warn: neuroclaw_kb.match_memories filters
+  // only `where embedding is not null` — there is no model/source predicate. A
+  // mismatched primary therefore does not error, return empty, or degrade
+  // gracefully; it cosine-ranks the query against 84k vectors from a foreign
+  // space and returns the top 20 by a meaningless score. Measured 2026-11-12:
+  // recall@1 drops 90.0% -> 0.0% (MRR 0.940 -> 0.067, i.e. chance). Refusing to
+  // boot is the only honest response to that.
+  const live = activeEmbedSource();
+  if (live !== config.embeddings.corpusSource) {
+    throw new Error(
+      `mem: live embedding source "${live}" != corpus source "${config.embeddings.corpusSource}". ` +
+      `The stored vectors are in a different metric space, and match_memories has no source filter, ` +
+      `so recall would silently collapse to chance. Re-embed the corpus with the new lane first ` +
+      `(scripts/reembed-memory-corpus.ts), THEN set MEMORY_EMBEDDING_CORPUS_SOURCE=${live}.`,
+    );
   }
+}
+
+/**
+ * Embed text for the MEMORY corpus. Deliberately separate from embedKbText.
+ *
+ * These two corpora are independent and may legitimately sit in different
+ * spaces (memory on Preceptor, KB still on OpenAI). They were sharing one
+ * embedder, which meant the KB's pinned-model guard silently governed memory
+ * writes too: with a local primary, embedKbText would reject every Preceptor
+ * vector as a "model mismatch" and memory would just quietly stop getting
+ * embeddings at all.
+ *
+ * Returns the provenance `source` so the caller can record it on the row.
+ */
+export async function embedMemoryText(
+  text: string,
+  minChars?: number,
+): Promise<{ vector: number[]; model: string; source: string } | null> {
+  const res = await embedText(text, minChars);
+  if (!res) return null;
+  if (res.vector.length !== EXPECTED_DIM) {
+    logger.warn('mem: unexpected embedding dim', { got: res.vector.length, expected: EXPECTED_DIM });
+    return null;
+  }
+  // Refuse to write a vector from a space the corpus is not in. Same reasoning
+  // as the boot interlock, enforced per-write because the lane can change
+  // mid-process (a fallback event) long after boot passed.
+  if (res.source !== config.embeddings.corpusSource) {
+    logger.warn('mem: embedding source does not match corpus — refusing to store', {
+      got: res.source, corpus: config.embeddings.corpusSource,
+    });
+    return null;
+  }
+  return { vector: Array.from(res.vector), model: res.model, source: res.source };
 }
 
 /**
