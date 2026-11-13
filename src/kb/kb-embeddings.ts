@@ -1,15 +1,17 @@
 // KB embeddings. Reuses memory/embeddings.embedText but enforces the locked
 // model + dimension so new KB vectors stay comparable to the existing ones.
-import { embedText } from '../memory/embeddings';
+import { embedText , canonicalEmbedModel } from '../memory/embeddings';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 
 const EXPECTED_DIM = 1536;
 
 /** Normalize "openai/text-embedding-3-small" → "text-embedding-3-small". */
-function normalizeModel(m: string): string {
-  return m.includes('/') ? m.split('/').pop()! : m;
-}
+// Was a local copy of this logic. Pointed at the shared helper so the two
+// cannot drift: a provider prefix is a transport detail, and treating the
+// prefixed and bare names as different models blinded the whole skill index
+// once (2026-11-11) with no error of any kind.
+const normalizeModel = canonicalEmbedModel;
 
 /**
  * Fail-loud config check. Call once at boot when KB is enabled.
