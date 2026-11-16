@@ -165,6 +165,13 @@ export const config = {
       runTime:       process.env.DREAM_RUN_TIME?.trim() || '03:00',
       lookbackHours: parseInt(process.env.DREAM_LOOKBACK_HOURS ?? '24', 10),
       model:         process.env.DREAM_MODEL?.trim() || undefined,
+      // Step 3 self-gate, same shape as dedup.enabled/prune.enabled below.
+      // DEFAULTS TRUE — transform() already runs today, so this flag must not
+      // change current behaviour on its own; it exists so Phase 2 (Rossweisse's
+      // exact-title taxonomy merge, procedure→procedural) can flip it off for
+      // the DML window without a code change, closing the collision where
+      // transform()'s type-rewrite on promotion races the merge.
+      transformEnabled: process.env.DREAM_TRANSFORM_ENABLED !== 'false',
 
       // ── Consolidation scope (see dream-cycle.ts steps 4/5) ────────────────
       // Both dedupe and prune DELETE rows, so every knob here is a bound on

@@ -444,7 +444,13 @@ function jaccard(a: Set<string>, b: Set<string>): number {
 
 interface TransformStats { promoted: number; bumped: number }
 
-async function transform(memories: MemoryIndexRow[]): Promise<TransformStats> {
+export async function transform(memories: MemoryIndexRow[]): Promise<TransformStats> {
+  // Self-gate, same pattern as dedupe()/prune() below. Checked BEFORE
+  // getMemoryStore() so disabling this step touches no store at all — not
+  // just "promotes nothing" but genuinely inert, which is what Phase 2 needs
+  // to hold true during its taxonomy-merge DML window.
+  if (!config.dream.transformEnabled) return { promoted: 0, bumped: 0 };
+
   const store = await getMemoryStore();
   let promoted = 0;
   let bumped   = 0;
