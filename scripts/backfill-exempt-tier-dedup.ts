@@ -52,8 +52,14 @@
  *
  * DUPLICATE KEY — exact match only
  * -------------------------------------------------------------------------
- * Grouped on (type, lower(trim(title))). This is the SAME key the nightly
- * sweep's exact-title pass uses. Fuzzy/Jaccard near-dupes are NOT in scope
+ * Grouped on (type, lower(trim(regexp_replace(title, '\s+', ' ', 'g')))).
+ * This mirrors dream-cycle.ts's `dedupBlockKey()` exactly: trim, lowercase,
+ * collapse internal whitespace runs to a single space. A plain
+ * lower(trim(title)) (no whitespace collapse) would under-match — e.g. two
+ * rows whose titles differ only by a double space or embedded tab would
+ * block separately under the naive key but together under dedupBlockKey,
+ * so the backfill must use the full normalization to track the nightly
+ * sweep's own notion of "same title." Fuzzy/Jaccard near-dupes are NOT in scope
  * here — those still go through the nightly sweep's windowed pass, which can
  * afford the pairwise comparison. Full-table pairwise Jaccard is not a SQL
  * aggregate and is out of scope for a selection-only backfill.
@@ -128,7 +134,7 @@ async function selectDuplicateGroups(connStr: string): Promise<DupGroup[]> {
     }>(`
       select
         type,
-        lower(trim(title))                         as title_key,
+        lower(trim(regexp_replace(title, '\\s+', ' ', 'g'))) as title_key,
         array_agg(id order by created_at)           as ids,
         array_agg(created_at::text order by created_at) as created_ats,
         array_agg(coalesce(salience, 0) order by created_at)   as saliences,
@@ -136,7 +142,7 @@ async function selectDuplicateGroups(connStr: string): Promise<DupGroup[]> {
       from memory_index
       where title is not null and trim(title) <> ''
         and type in ('procedural', 'procedure', 'preference', 'user_model', 'agent')
-      group by type, lower(trim(title))
+      group by type, lower(trim(regexp_replace(title, '\\s+', ' ', 'g')))
       having count(*) > 1
     `);
 
