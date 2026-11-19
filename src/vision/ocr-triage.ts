@@ -280,6 +280,60 @@ export function applyRoute(
  */
 let localClient: { key: string; client: import('openai').default } | null = null;
 
+/**
+ * Measured SIGKILL floor for the classify process, in ms.
+ *
+ * Slowest of 8 real avatar-sized uploads (~1448x1086) at 2 threads on an IDLE
+ * box (load 0.22) on 2026-11-19: 4759 5068 6413 7353 7544 7573 7775 8549.
+ * maxConcurrent=2 means two of these run against each other in production, so
+ * the live distribution is WORSE than this one. A ceiling at or below this
+ * value kills roughly 1-in-8 best case.
+ */
+export const TRIAGE_MEASURED_IDLE_MAX_MS = 8549;
+
+/**
+ * Warn (never throw) when the vision config is set in a way that silently
+ * degrades the feature rather than breaking it.
+ *
+ * WHY THIS EXISTS — a real incident, 2026-11-19. The triage kill ceiling's code
+ * default was raised 8000 -> 15000 on measured evidence, the service was
+ * restarted, and the fix was INERT: a stale `VISION_TRIAGE_TIMEOUT_MS=8000`
+ * line in .env pinned it straight back. Nothing logged, because from the
+ * config's point of view an explicit override is not an error.
+ *
+ * That is the same class as `.env` exporting DB_PATH so a `?? '/tmp/...'`
+ * default was never a redirect, and as LITELLM_TOOLS_ENABLED=false reading like
+ * a switch while consuming nothing: raising a measured default does not help if
+ * a config line is quietly holding the old value. Both checks below turn a
+ * silent degradation into one actionable line at boot.
+ */
+export function warnVisionConfigInert(): void {
+  const t = config.vision.triage;
+  // 'off' means the operator deliberately disabled triage — nothing to warn about.
+  if (t.mode !== 'off' && t.timeoutMs <= TRIAGE_MEASURED_IDLE_MAX_MS) {
+    logger.warn(
+      `vision: triage kill ceiling ${t.timeoutMs}ms is at or below the measured idle max ` +
+      `${TRIAGE_MEASURED_IDLE_MAX_MS}ms — roughly 1-in-8 avatar-sized images will be SIGKILLed. ` +
+      'Triage fails OPEN, so each kill costs the full ceiling in latency AND loses the routing ' +
+      'decision. Remove the VISION_TRIAGE_TIMEOUT_MS override from .env so the measured default governs.',
+      { mode: t.mode, timeoutMs: t.timeoutMs, measuredIdleMaxMs: TRIAGE_MEASURED_IDLE_MAX_MS },
+    );
+  }
+
+  // The gate fails CLOSED: a sensitive verdict means "must not leave the
+  // building". In enforce mode with no local describer there is nowhere for
+  // those images to go, so every one of them is withheld outright.
+  const g = config.vision.privacyGate;
+  if (g.mode === 'enforce' && !(g.localBaseUrl && g.localModel)) {
+    logger.warn(
+      'vision: gate is ENFORCE with no local describer configured — every image judged sensitive ' +
+      'will be withheld with nowhere to route. Set VISION_GATE_LOCAL_BASE_URL and ' +
+      'VISION_GATE_LOCAL_MODEL, or drop VISION_GATE_MODE to advisory.',
+      { mode: g.mode, hasBaseUrl: !!g.localBaseUrl, hasModel: !!g.localModel },
+    );
+  }
+}
+
 export function getLocalVisionClient(): import('openai').default | null {
   const t = config.vision.triage;
   if (!t.localBaseUrl) return null;

@@ -48,6 +48,7 @@ import { startJobWorker } from '../system/job-worker';
 import { startNotebookIngestWorker } from '../system/notebook-ingest-worker';
 import { startCognitionWorker } from '../memory/cognition/worker';
 import { assertKbEmbeddingHealthy, assertMemoryEmbeddingHealthy, warnMemoryConfigInert } from '../kb/kb-embeddings';
+import { warnVisionConfigInert } from '../vision/ocr-triage';
 import { startStephanieScheduler } from '../system/stephanie';
 import { startTaskArchivist } from '../system/task-archivist';
 import { startTaskSupervisor } from '../system/task-supervisor';
@@ -801,6 +802,7 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   assertKbEmbeddingHealthy(); // fail loud if KB_ENABLED && embeddings off/mismatched (no-op when KB off)
   assertMemoryEmbeddingHealthy(); // fail loud if MEMORY_BACKEND=supabase && embeddings off/mismatched (no-op on sqlite)
   warnMemoryConfigInert(); // warn (never throw) when memory can't write / can't embed — the sqlite silent-no-op case
+  warnVisionConfigInert(); // warn when a stale .env override pins a measured vision default back to a degraded value
   validateRegistryShapes(); // warn on schema/shape drift (tools validating differently per plane)
   startProviderHealthPolling(); // WS2: usage-window → soft cooldown bridge
   startGrokUsageWarmer(); // keep Grok CLI usage cache hot (cold PTY drive > panel's 10s fetch timeout)
