@@ -432,3 +432,55 @@ export function scanAndRedact(text: string, field = 'content'): ScanResult {
 
   return finalize(text, [...credMatches, ...piiMatches], field);
 }
+
+/**
+ * EGRESS scrub — C1(b) of the cognition-worker security review (Nightwing,
+ * 2026-11-01). Runs the full pattern set over text that is about to LEAVE the
+ * process (judge payloads, error strings that echo judge responses) and
+ * redacts EVERY matched span, ignoring both the dry-run flag and the
+ * LOG_ONLY/REDACT action tiers.
+ *
+ * Why a separate entry point instead of reusing scanAndRedact: dry-run exists
+ * so the fleet can measure pattern confidences before anything starts
+ * rewriting stored rows. An egress payload is a different risk class — it is
+ * headed off-host, so "detect and log, mutate nothing" is precisely wrong
+ * there. And LOG_ONLY is a per-row mutation policy, not an egress policy: PII
+ * the vault may legitimately keep (an agent's own email in its preference row)
+ * is still content that must never ride a plaintext HTTP POST to a judge host.
+ *
+ * Fail posture mirrors F3 by arm: a credential-scan fault THROWS (the caller
+ * must not enqueue/send an unscanned payload), a PII-scan fault warns and
+ * continues with the credential findings. When defense is disabled outright
+ * this THROWS rather than passing text through — there is no defensible
+ * default in which an egress path ships content the only scanner never saw.
+ */
+export function scrubForEgress(text: string, field = 'egress'): string {
+  if (!text) return text;
+  if (!cfg.enabled) {
+    throw new Error(`memory-defense: egress scrub refused (${field}) — defense is disabled`);
+  }
+  assertSalt();
+
+  let credMatches: RawMatch[];
+  try {
+    credMatches = collect(CRED_PATTERNS, text);
+  } catch (err) {
+    throw new Error(`memory-defense: egress scrub credential scan failed (${field}): ${String(err)}`);
+  }
+
+  let piiMatches: RawMatch[] = [];
+  try {
+    piiMatches = collect(PII_PATTERNS, text);
+  } catch (err) {
+    console.warn(`memory-defense: egress scrub PII scan failed (${field}); continuing with credential findings only: ${String(err)}`);
+    piiMatches = [];
+  }
+
+  const resolved = resolveOverlaps([...credMatches, ...piiMatches]);
+  let out = text;
+  for (let i = resolved.length - 1; i >= 0; i--) { // tail-first keeps offsets valid
+    const r = resolved[i];
+    out = out.slice(0, r.start) + redactionToken(r.pattern.id) + out.slice(r.end);
+  }
+  return out;
+}

@@ -146,7 +146,8 @@
     "undici": "^6",
     "ws": "^8.20.0",
     "yaml": "^2.8.4",
-    "zod": "^4"
+    "zod": "^4",
+    "pg": "^8.13.1"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.11",
@@ -162,6 +163,7 @@
     "typedoc": "^0.28.19",
     "typedoc-plugin-markdown": "^4.11.0",
     "typescript": "^5.5.0",
-    "vite": "^8.0.14"
+    "vite": "^8.0.14",
+    "@types/pg": "^8.15.6"
   }
 }

@@ -278,6 +278,13 @@ export const supabaseStore: MemoryStore = {
     if (error) logger.warn('mem: markDegraded failed', { id, err: error.message });
   },
 
+  async linkRelatedClaims(id, relatedIds): Promise<void> {
+    // text[] on the pg side; ids only, no prose.
+    const { error } = await getSupabase().from('memory_index')
+      .update({ related_claim_ids: relatedIds }).eq('id', id);
+    if (error) logger.warn('mem: linkRelatedClaims failed', { id, err: error.message });
+  },
+
   async listSupersededIds(limit): Promise<string[]> {
     const { data, error } = await getSupabase().from('memory_index')
       .select('id').not('superseded_by_id', 'is', null).limit(limit);

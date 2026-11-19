@@ -30,6 +30,7 @@ import { config } from '../config';
 import { logger } from '../utils/logger';
 import { logHive } from '../system/hive-mind';
 import { getMemoryStore } from './memory-store';
+import { enqueueAuditConfirm } from './cognition/enqueue';
 import type { MemoryStore } from './memory-store';
 import type { MemoryIndexRow } from './memory-service';
 import {
@@ -245,6 +246,18 @@ export async function runIntegrityAudit(
   // ── Pass 2: record failures, and downgrade only if allowed ────────────────
   for (const f of failures) {
     logIntegrityCheck(f.row.id, 'fail', f.detail);
+    // Cognition worker (spec §4.4): a semantic reader for rows the audit
+    // flags. Fail-soft and self-gating — enqueueAuditConfirm no-ops unless
+    // MEMORY_COGNITION_ENABLED and never throws, so judgment telemetry can
+    // never break the audit pass or the mass-degradation gate below it.
+    try {
+      enqueueAuditConfirm({
+        memory_id:      f.row.id,
+        claim_summary:  f.row.summary ?? f.row.title ?? '',
+        cited_source:   f.row.verified_source ?? null,
+        agent_id:       f.row.agent_id ?? null,
+      });
+    } catch { /* best-effort — §6.11 */ }
   }
 
   if (res.massDegradation) {

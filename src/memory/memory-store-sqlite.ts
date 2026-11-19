@@ -143,6 +143,13 @@ export const sqliteStore: MemoryStore = {
     logAudit('memory_degraded', 'memory_index', id, { newType, reason });
   },
 
+  async linkRelatedClaims(id, relatedIds): Promise<void> {
+    // JSON array in a TEXT column (no array type) — same treatment as
+    // indexMemory's related_claim_ids input. Ids only, no prose.
+    getDb().prepare('UPDATE memory_index SET related_claim_ids = ? WHERE id = ?')
+      .run(JSON.stringify(relatedIds), id);
+  },
+
   async detachSession(sessionId): Promise<void> {
     getDb().prepare('UPDATE memory_index SET session_id = NULL WHERE session_id = ?').run(sessionId);
   },

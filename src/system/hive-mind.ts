@@ -81,6 +81,20 @@ export type HiveAction =
   | 'memory_integrity_audit'           // weekly re-confirmation run summary
   | 'memory_integrity_downgraded'      // decay-exempt row downgraded after N failed re-checks
   | 'memory_integrity_mass_degradation'// refactor-shaped failure storm; downgrades suppressed
+  // ── memory cognition worker (2026-11-01) — memory/cognition/*.ts. See
+  // docs/specs/2026-11-01-memory-cognition-worker-p0.md §4.5 and Nightwing's
+  // security sign-off (conditions C1–C8). This worker is the first component
+  // that takes vault prose off-host, so arm flips, refusals, and egress
+  // rejections are all first-class hive events — none of them may be invisible.
+  | 'cognition_judged'                 // one row per completed judgment (shadow or armed)
+  | 'cognition_backend_down'           // circuit breaker tripped: local judges unreachable
+  | 'cognition_armed_decision'         // an armed verdict CHANGED a row (records decisions)
+  | 'cognition_arm_transition'         // old→new arm state + timestamp (records flips — C7i)
+  | 'cognition_refused_start'          // C1a/C8 startup assertion refused to start the worker
+  | 'cognition_host_refused'           // C6a: judge URL outside mesh/loopback allow-list
+  | 'cognition_rate_limited'           // per-agent armed-mutation cap tripped (§4.5)
+  | 'cognition_payload_oversize'       // §7.3 budget exceeded; job skipped, no judgment
+  | 'memory_provider_fallback'
   | 'memory_provider_fallback'
   | 'triage_llm_used'
   | 'triage_depth_penalty'
@@ -102,6 +116,19 @@ export type HiveAction =
   | 'skill_authored'
   | 'skill_forge_failed'
   | 'skill_forge_fallback'
+  // Forge reuse ladder: a patch is a WRITE and is recorded separately from
+  // skill_authored so the create:patch ratio is observable. A corpus that only
+  // ever grows is the failure this ladder exists to stop, and that is only
+  // visible if the two actions are distinguishable.
+  | 'skill_patched'
+  | 'skill_patch_rejected'
+  // The admission gate's DECLINES. Writes were already observable and declines
+  // were not, so the one ratio that says whether the gate is tuned or simply
+  // off — declined:authored:patched — was only recoverable by grepping a 40 MB
+  // log. That asymmetry is what let `below_tool_floor, observed:0` run for
+  // hours on the main lane looking like a gate doing its job.
+  // Volume: one row per declined turn, against a ~5.8k/day hive baseline.
+  | 'skill_forge_declined'
   | 'skill_promoted_from_memory'
   | 'skill_updated'
   | 'skill_deleted'
@@ -190,6 +217,7 @@ export type HiveAction =
   | 'agent_file_sent'
   | 'vision_describe'
   | 'vision_triage'
+  | 'vision_privacy_gate'
   | 'tool_loop_break'
   | 'agy_respond'
   // Autonomous Mission Control loop (see src/system/autonomous-loop.ts)
