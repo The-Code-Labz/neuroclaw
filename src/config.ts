@@ -1940,6 +1940,21 @@ export const config = {
         // roughly a 36x margin. Deliberately far below 0.658 because that
         // number is wording-dependent: adding a clause about photographs to the
         // frozen criteria moved it to 0.534 on its own. See GATE_CALIBRATION.
+        //
+        // CORRECTION measured 2026-11-19: the "empty band" claim above came
+        // from a 7-image synthetic set whose highest SAFE score was 0.018. On
+        // real drawn avatars released through the face de-escalation path the
+        // safe distribution runs min 0.034 / p50 0.076 / p90 0.234 / max 0.270
+        // (n=28) -- so the band is not empty, it is crowded against the
+        // threshold, and roughly 4% of genuinely-safe art is vetoed as
+        // 'semantic_prob'. The 36x margin holds only against the synthetic set.
+        //
+        // Deliberately NOT retuned. Raising it to clear 0.270 moves the
+        // threshold INTO the range where photographs sit (the lowest measured
+        // photograph was 0.392, choice='safe' -- it is caught by this
+        // probability check and by nothing else), and lowering it vetoes more
+        // art for no gain. A 4% false veto on artwork is the right side of that
+        // trade; track it in telemetry rather than dialing it out.
         probMax: parseFloat(process.env.VISION_GATE_PROB_MAX ?? '0.25'),
         // ── Drawn-vs-photographic de-escalation of the FACE veto ───────────
         // YuNet reports a face; it cannot say whether that face is a PERSON or
