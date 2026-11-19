@@ -65,15 +65,70 @@ function getLocalEmbedClient(): any {
 }
 
 /**
- * Per-request timeout for a local BATCH.
+ * Per-request timeout for a local embed, scaled by BOTH the number of inputs
+ * and the total text size.
  *
- * A single embed is ~340ms, but llama.cpp processes a batch in one forward
- * sweep: measured 64 inputs = 6.5s. A flat 6s ceiling would therefore abort
- * legitimate batch work and dump the whole corpus on OpenAI. Scale with n,
- * keep an absolute cap so a pathological request still cannot hang a worker.
+ * WHY SIZE AND NOT JUST COUNT (measured live 2026-11-19, Preceptor):
+ *
+ *     1 input,    100 chars ->    313ms
+ *     1 input,  2,000 chars ->    760ms
+ *     1 input,  8,000 chars ->  2,670ms
+ *     1 input, 16,521 chars ->  5,484ms
+ *     1 input, 32,000 chars -> 12,576ms
+ *    64 inputs, 5,760 chars ->  3,121ms
+ *
+ * Cost is dominated by TOKENS, not by request count — a single 32k-char row
+ * costs 4x a 64-input batch of short ones. The previous rule scaled with `n`
+ * only and left a single embed on a flat 6s ceiling, so one long row blew the
+ * budget while a 64-input batch sailed through.
+ *
+ * WHAT THAT ACTUALLY BROKE. 0.14% of memory rows exceed 4,000 chars (7 of
+ * 5,000 sampled; all 7 exceed 10,000 — compacted-context summaries). Observed
+ * end to end: rows 0-15 of a sample embedded on Preceptor in 174-484ms, row 16
+ * was 16,521 chars, took 7,046ms against the flat 6s budget, timed out, and
+ * tripped the 60s lane breaker — after which rows 17-23 all silently answered
+ * from OpenAI in ~200ms. One oversized row strands ~60s of work.
+ *
+ * In the corpus migration that is not a slowdown, it is a DEADLOCK: the
+ * re-embed's source guard (correctly) skips any batch that fell back, so each
+ * oversized row costs ~1,280 skipped rows, and the oversized row itself can
+ * never succeed. Coverage therefore never reaches 100%, and the promote step
+ * refuses a partial migration. The migration could not finish.
+ *
+ * Coefficients are ~2x the measured marginal cost (0.39ms/char), so a row 2x
+ * slower than the fit still fits. The absolute cap stays, so a pathological
+ * request still cannot pin a worker indefinitely; the config floor stays, so
+ * ordinary small requests are unchanged.
  */
-function localBatchTimeoutMs(n: number): number {
-  return Math.min(60_000, Math.max(config.embeddings.local.timeoutMs, 1_500 + 200 * n));
+const LOCAL_MS_PER_INPUT = 200;
+const LOCAL_MS_PER_CHAR  = 0.8;
+
+export function localTimeoutMs(inputs: number, chars: number): number {
+  const scaled = 1_500 + LOCAL_MS_PER_INPUT * inputs + LOCAL_MS_PER_CHAR * chars;
+  return Math.min(60_000, Math.max(config.embeddings.local.timeoutMs, Math.round(scaled)));
+}
+
+/**
+ * Does a failure mean "the host is away", or merely "that request was too big"?
+ *
+ * The breaker exists to stop paying a full timeout per call while the box is
+ * unreachable — measured 6.4s -> 0.2s on the second call. That is the right
+ * behaviour for a connection-level failure, which is a property of the HOST.
+ *
+ * A timeout on a request we ourselves sized generously is a different thing:
+ * it is a property of that ROW, it is deterministic, and every other row is
+ * still perfectly servable. Tripping a 60s global cooldown for it converts one
+ * bad row into ~1,280 abandoned ones (see localTimeoutMs above). So a timeout
+ * only counts as "host is away" when the request was ORDINARY — i.e. it ran on
+ * the base budget rather than an enlarged one. A small request timing out does
+ * genuinely mean the box is struggling.
+ */
+export function localFailureIsHostLevel(err: unknown, budgetMs: number): boolean {
+  const base = config.embeddings.local.timeoutMs;
+  const msg  = String((err as Error)?.message ?? '');
+  const timedOut = /timed out|timeout|aborted/i.test(msg) || (err as Error)?.name === 'APIConnectionTimeoutError';
+  if (!timedOut) return true;         // refused / DNS / reset / bad response => host
+  return budgetMs <= base;            // enlarged budget blown => oversized row, not the host
 }
 
 /** Returns an OpenAI-compatible client for embeddings. */
@@ -151,9 +206,12 @@ function notePrimaryFailure(err: unknown): void {
  * laptop is away — for a 30-memory batch that is 3 minutes of pure dead wait
  * before a single byte reaches OpenAI.
  *
- * Any failure trips it: for a single-slot local box there is no "transient vs
- * terminal" distinction worth drawing, and the cooldown is short enough that a
- * laptop coming back is picked up within the minute.
+ * Originally ANY failure tripped it, on the reasoning that a single-slot local
+ * box has no useful "transient vs terminal" distinction. That held while every
+ * request carried the same budget. It stopped holding once the budget became
+ * size-scaled: a timeout on an ENLARGED budget is attributable to the row, not
+ * to the host, and must not take the lane down for everything behind it. See
+ * localFailureIsHostLevel().
  */
 const LOCAL_COOLDOWN_MS = 60_000;
 let localDownUntil = 0;
@@ -162,10 +220,27 @@ function localIsDown(): boolean {
   return Date.now() < localDownUntil;
 }
 
-function noteLocalFailure(err: unknown): void {
+/**
+ * `budgetMs` is the timeout the failed request actually ran under — required to
+ * tell an oversized row from an absent host. Callers must pass the same value
+ * they handed the client, not re-derive it, or the two can disagree.
+ */
+function noteLocalFailure(err: unknown, budgetMs: number): void {
+  if (!localFailureIsHostLevel(err, budgetMs)) {
+    // Deliberately NOT a breaker trip. The row is unservable within budget;
+    // the lane is fine. Logged at warn because a row that cannot be embedded
+    // locally still needs to be visible — it will be served by the fallback
+    // and therefore written in the OTHER metric space.
+    logger.warn('embeddings: local lane timed out on an oversized request — lane kept UP', {
+      budgetMs,
+      err: (err as Error)?.message,
+    });
+    return;
+  }
   localDownUntil = Date.now() + LOCAL_COOLDOWN_MS;
   logger.warn('embeddings: local lane (preceptor) marked down, falling back to OpenAI', {
     cooldownMs: LOCAL_COOLDOWN_MS,
+    budgetMs,
     err: (err as Error)?.message,
   });
 }
@@ -288,11 +363,19 @@ export async function embedText(text: string, minChars?: number): Promise<{ vect
   // is simply never again rankable against its neighbours. Availability is
   // worth a degraded write; it is not worth a corrupted index.
   if (config.embeddings.primary === 'local' && !localIsDown()) {
+    // Declared outside the try so the catch can report the budget the request
+    // actually ran under. Re-deriving it in the catch would be a second source
+    // of truth that could silently disagree.
+    let localBudget = config.embeddings.local.timeoutMs;
     try {
       const lm  = config.embeddings.local.model;
+      // Budget scales with the text, not just the request count. A flat
+      // ceiling here is what let one 16,521-char row time out and take the
+      // whole lane down for 60s — see localTimeoutMs().
+      localBudget = localTimeoutMs(1, trimmed.length);
       const res = await getLocalEmbedClient().embeddings.create(
         { model: lm, input: trimmed },
-        { timeout: config.embeddings.local.timeoutMs, maxRetries: 0 },
+        { timeout: localBudget, maxRetries: 0 },
       );
       const data = res?.data?.[0]?.embedding;
       if (!Array.isArray(data) || data.length === 0) throw new Error('empty local embedding response');
@@ -311,8 +394,8 @@ export async function embedText(text: string, minChars?: number): Promise<{ vect
         source: EMBED_SOURCE.preceptor,
       };
     } catch (err) {
-      noteLocalFailure(err);
-      logger.warn('embedText: local lane failed, falling back to OpenAI', { err: (err as Error).message });
+      noteLocalFailure(err, localBudget);
+      logger.warn('embedText: local lane failed, falling back to OpenAI', { err: (err as Error).message, budgetMs: localBudget });
     }
   }
 
@@ -445,18 +528,21 @@ export async function embedTextBatch(
   // Local lane first when it is primary. Same asymmetry as embedText: local is
   // never a fallback FOR OpenAI, only the reverse.
   if (config.embeddings.primary === 'local' && !localIsDown()) {
+    // Total CHARACTERS, not just input count. 64 short rows and 64 compacted-
+    // context rows are wildly different work (3.1s vs minutes), and scaling on
+    // n alone priced them the same.
+    const localChars  = sendTxt.reduce((acc, t) => acc + t.length, 0);
+    const localBudget = localTimeoutMs(sendTxt.length, localChars);
     try {
       return await run(
         getLocalEmbedClient(),
         config.embeddings.local.model,
         EMBED_SOURCE.preceptor,
-        // Scaled timeout: llama.cpp does a batch in one sweep (64 inputs ≈ 6.5s
-        // measured), so the 6s single-embed ceiling would abort valid work.
-        { timeout: localBatchTimeoutMs(sendTxt.length), maxRetries: 0 },
+        { timeout: localBudget, maxRetries: 0 },
       );
     } catch (err) {
-      noteLocalFailure(err);
-      logger.warn('embedTextBatch: local lane failed, falling back to OpenAI', { n: sendTxt.length, err: (err as Error).message });
+      noteLocalFailure(err, localBudget);
+      logger.warn('embedTextBatch: local lane failed, falling back to OpenAI', { n: sendTxt.length, chars: localChars, budgetMs: localBudget, err: (err as Error).message });
     }
   }
 

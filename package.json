@@ -113,7 +113,8 @@
     "test:memory-graph": "tsx --test src/memory/memory-graph.test.ts",
     "test:mindmap-layout": "tsx --test src/dashboard/v2/src/memory/mindmap-layout.test.ts",
     "test:skill-forge-gate": "tsx --test src/system/skill-forge-gate.test.ts",
-    "test:embed-space-migration": "tsx --test src/memory/embed-space-migration.test.ts"
+    "test:embed-space-migration": "tsx --test src/memory/embed-space-migration.test.ts",
+    "test:embed-size-budget": "tsx --test src/memory/embed-size-budget.test.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.2.123",
