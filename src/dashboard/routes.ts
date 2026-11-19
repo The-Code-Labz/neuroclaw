@@ -5215,6 +5215,17 @@ except Exception as e:
       runTime:   config.dream.runTime,
       lookback:  config.dream.lookbackHours,
       model:     config.dream.model ?? '(extractor / voidai default)',
+      // Per-step gates, read through the SAME config getters dedupe()/prune()/
+      // transform() consult at call time — so this reports what the LIVE
+      // process will actually do, not what .env says on disk. Needed because
+      // dotenv injects at runtime: these vars never appear in
+      // /proc/<pid>/environ, making the filesystem a false negative. All three
+      // default ON (`!== 'false'`), so `true` here is also the unset state.
+      gates: {
+        dedup:     config.dream.dedup.enabled,
+        prune:     config.dream.prune.enabled,
+        transform: config.dream.transformEnabled,
+      },
       events:    last,
     });
   });
