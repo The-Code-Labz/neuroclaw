@@ -270,7 +270,7 @@ export const config = {
       extractMinChars:         parseInt(process.env.MEMORY_EXTRACT_MIN_CHARS ?? '200', 10),
       extractModel:            process.env.MEMORY_EXTRACT_MODEL?.trim() || undefined,
       extractProvider:         process.env.MEMORY_EXTRACT_PROVIDER?.trim()          || 'antigravity',
-      extractAntigravityModel: process.env.MEMORY_EXTRACT_ANTIGRAVITY_MODEL?.trim() || 'antigravity/gemini-3-5-flash-low',
+      extractAntigravityModel: process.env.MEMORY_EXTRACT_ANTIGRAVITY_MODEL?.trim() || 'antigravity/gemini-3-8-flash-low',
       importanceThreshold: parseFloat(process.env.MEMORY_IMPORTANCE_THRESHOLD ?? '0.6'),
       perSessionMax:       parseInt(process.env.MEMORY_PER_SESSION_MAX ?? '50',  10),
       perHourMax:          parseInt(process.env.MEMORY_PER_HOUR_MAX    ?? '200', 10),
@@ -2003,7 +2003,7 @@ export const config = {
     return {
       cliCommand:       process.env.ANTIGRAVITY_CLI_COMMAND?.trim()  || 'agy',
       settingsDir:      process.env.ANTIGRAVITY_SETTINGS_DIR?.trim() || '',
-      model:            process.env.ANTIGRAVITY_MODEL?.trim()        || 'antigravity/gemini-3-5-flash-high',
+      model:            process.env.ANTIGRAVITY_MODEL?.trim()        || 'antigravity/gemini-3-8-flash-high',
       timeoutMs:        parseInt(process.env.ANTIGRAVITY_TIMEOUT_MS         ?? '900000', 10),
       concurrencyLimit: parseInt(process.env.ANTIGRAVITY_CONCURRENCY_LIMIT  ?? '0',      10),
       // DEFAULT ON: agy runs as a persistent tmux REPL (launched via `agy -i`,
