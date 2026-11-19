@@ -1505,6 +1505,30 @@ export function runMigrations(database: Database.Database): void {
   'CREATE INDEX IF NOT EXISTS idx_skill_inv_when ON skill_invocations(injected_at)',
   'CREATE INDEX IF NOT EXISTS idx_skill_inv_agent ON skill_invocations(agent_id, skill_name)',
 
+  // v4: semantic index over the skill corpus. Skill search is substring-only
+  // today (0 hits across 7.4k skills) and the forge's novelty gate compares
+  // 120-char descriptions by keyword overlap — measured dead: body-Jaccard@0.5
+  // matched 0/600k sampled pairs. Cosine over body embeddings separates known
+  // duplicates (mean 0.84, min 0.77) from random pairs (mean 0.33, max 0.54).
+  //
+  // `model` and `dim` are stored PER ROW, not assumed globally. Embedding
+  // failover is same-model-only by contract, but a future model swap must not
+  // silently compare vectors across metric spaces — readers filter on these two
+  // columns rather than trusting every row came from the same model.
+  // `content_hash` makes the backfill idempotent and resumable over 7.4k rows.
+  `CREATE TABLE IF NOT EXISTS skill_embeddings (
+    skill_name   TEXT PRIMARY KEY,
+    content_hash TEXT NOT NULL,
+    model        TEXT NOT NULL,
+    dim          INTEGER NOT NULL,
+    vector       BLOB NOT NULL,
+    chars        INTEGER NOT NULL,
+    truncated    INTEGER NOT NULL DEFAULT 0,
+    embedded_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+  )`,
+  'CREATE INDEX IF NOT EXISTS idx_skill_emb_model ON skill_embeddings(model, dim)',
+  'CREATE INDEX IF NOT EXISTS idx_skill_emb_hash ON skill_embeddings(content_hash)',
+
   // v3.x: session source classification (immutable origin, set at creation)
   // + memory-archive progress tracking for the Curator / cleanup.
   'ALTER TABLE sessions ADD COLUMN source TEXT',

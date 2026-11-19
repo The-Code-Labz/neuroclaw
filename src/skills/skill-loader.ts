@@ -442,6 +442,37 @@ function escapeYamlScalar(s: string): string {
     : s;
 }
 
+/**
+ * Render the exact bytes that would be written to a skill's SKILL.md.
+ *
+ * SINGLE COMPOSITION POINT — createSkill() and updateSkill() both go through
+ * this, and so does the forge when it needs to embed a CANDIDATE skill that
+ * does not exist on disk yet. The semantic index embeds `name + "\n\n" + raw
+ * SKILL.md`, so a candidate scored against that index must be rendered
+ * identically or the comparison is across two different text shapes and the
+ * calibrated thresholds no longer mean anything. Reconstructing the
+ * frontmatter at the call site is exactly how that drifts, silently, with no
+ * failure other than worse decisions.
+ */
+export function renderSkillMarkdown(rec: {
+  name:         string;
+  description?: string;
+  body:         string;
+  triggers?:    string[];
+  tools?:       string[];
+  scripts?:     string[];
+  always_on?:   boolean;
+}): string {
+  return buildFrontmatter({
+    name:        rec.name,
+    description: rec.description ?? '',
+    triggers:    rec.triggers ?? [],
+    tools:       rec.tools    ?? [],
+    scripts:     rec.scripts  ?? [],
+    always_on:   rec.always_on === true,
+  }) + (rec.body ?? '').trim() + '\n';
+}
+
 function ensureProjectRoot(): void {
   fs.mkdirSync(PROJECT_ROOT, { recursive: true });
 }
@@ -477,14 +508,15 @@ export function createSkill(input: CreateSkillInput): SkillSummary {
     }
   }
 
-  const md = buildFrontmatter({
+  const md = renderSkillMarkdown({
     name,
     description: input.description ?? '',
+    body:        input.body ?? '',
     triggers:    input.triggers ?? [],
     tools:       input.tools    ?? [],
     scripts:     scriptNames,
     always_on:   input.always_on === true,
-  }) + (input.body ?? '').trim() + '\n';
+  });
   fs.writeFileSync(path.join(dir, 'SKILL.md'), md, 'utf-8');
 
   clearSkillCache();
@@ -507,16 +539,15 @@ export function updateSkill(name: string, fields: UpdateSkillInput): SkillSummar
   if (!skill) throw new Error(`skill "${name}" not found`);
   if (skill.source !== 'project') throw new Error(`skill "${name}" lives outside the project (.claude/skills/) — only project skills can be edited`);
 
-  const merged = {
+  const md = renderSkillMarkdown({
     name:        skill.name,
     description: fields.description ?? skill.description,
+    body:        fields.body        ?? skill.body,
     triggers:    fields.triggers    ?? skill.triggers,
     tools:       fields.tools       ?? skill.tools,
     scripts:     skill.scripts,
     always_on:   fields.always_on   ?? skill.always_on,
-  };
-  const body = fields.body ?? skill.body;
-  const md = buildFrontmatter(merged) + body.trim() + '\n';
+  });
   fs.writeFileSync(skill.path, md, 'utf-8');
   clearSkillCache();
   logger.info('skill-loader: updated', { name, fields: Object.keys(fields) });

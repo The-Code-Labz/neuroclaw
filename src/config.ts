@@ -262,7 +262,64 @@ export const config = {
   get skillForge() {
     return {
       provider:         process.env.SKILL_FORGE_PROVIDER?.trim()          || 'antigravity',
-      antigravityModel: process.env.SKILL_FORGE_ANTIGRAVITY_MODEL?.trim() || 'antigravity/gemini-3-5-flash-low',
+      antigravityModel: process.env.SKILL_FORGE_ANTIGRAVITY_MODEL?.trim() || 'antigravity/gemini-3-8-flash-low',
+      // ── Admission gate ──────────────────────────────────────────────────
+      // Measured 2026-11-11: 4,392 skills authored all-time, 510 in the last
+      // 7 days (73/day), 7,463 on disk, 25 with an executable script. Every
+      // one came from the per-turn evaluate() path — skill_promoted_from_memory
+      // has fired ZERO times, so the dream-cycle trigger never authored
+      // anything and the per-turn trigger is the whole generator.
+      //
+      // The old gate was `toolCalls >= 3 || chars >= 1600`. The OR plus a
+      // ~400-token char floor admitted essentially every substantive turn:
+      // reply length measures verbosity, not reusable procedure. Both signals
+      // are now required (AND), the tool floor is raised, and write-rate caps
+      // bound the worst case the way memory-pipeline bounds the extractor.
+      minToolCalls:  parseInt(process.env.SKILL_FORGE_MIN_TOOL_CALLS  ?? '5', 10),
+      minChars:      parseInt(process.env.SKILL_FORGE_MIN_CHARS       ?? '1600', 10),
+      perSessionMax: parseInt(process.env.SKILL_FORGE_PER_SESSION_MAX ?? '1', 10),
+      perHourMax:    parseInt(process.env.SKILL_FORGE_PER_HOUR_MAX    ?? '3', 10),
+      // generateFromMemory() is opt-in and OFF by default. Promotion of a
+      // memory to the permanent `procedural` tier is not evidence that anyone
+      // wants a skill document; coupling the two minted two pieces of
+      // permanent debt from one classification.
+      fromMemory:    (process.env.SKILL_FORGE_FROM_MEMORY ?? 'false').trim() === 'true',
+      // ── Semantic reuse ladder (skill-index.ts) ──────────────────────────
+      // The forge used to be CREATE-ONLY: its two exported functions were
+      // evaluate() and generateFromMemory(), with no patch path. So even a
+      // perfect novelty gate could only ever say "don't create" — never
+      // "improve the one we already have". Quality could not accumulate, only
+      // quantity, and 7,472 rows is the arithmetic of that.
+      //
+      // The ladder is now: decline a restatement -> patch the nearest match ->
+      // create only when nothing is close.
+      //
+      // Thresholds are DOCUMENT-to-DOCUMENT cosine, measured on the live index
+      // (see skill-index.ts): verified duplicates 0.775-0.901, random-pair max
+      // 0.543. 0.80 sits in the empty gap. Do NOT reuse these for query-time
+      // retrieval — short-query-vs-document is a different scale.
+      //
+      // FULL 27.9M-PAIR CENSUS of the live index, 2026-11-11 (245s):
+      //   >=0.98 → 0 pairs   >=0.95 → 1   >=0.93 → 15   >=0.90 → 83
+      //   >=0.85 → 517       >=0.80 → 2,349 pairs / 1,813 skills (24.3%)
+      // So duplicateMin=0.95 is a BACKSTOP, not the dedupe mechanism — it
+      // fires on 1 pair in 27.9M. The real "nothing to add" signal is the
+      // merge model returning an empty body, which is a better judge of
+      // redundancy than a cosine threshold because it has read both documents.
+      // Do not lower duplicateMin to make it "do more": that converts genuine
+      // patch opportunities into silent discards.
+      patchEnabled:  (process.env.SKILL_FORGE_PATCH ?? 'true').trim() !== 'false',
+      patchMin:      parseFloat(process.env.SKILL_FORGE_PATCH_MIN     ?? '0.80'),
+      duplicateMin:  parseFloat(process.env.SKILL_FORGE_DUPLICATE_MIN ?? '0.95'),
+      // Fraction of the ORIGINAL body's tokens a merged body must still
+      // contain. The merge is an LLM call against an existing document; the
+      // failure that matters is not a bad addition but a silent rewrite that
+      // drops what was already there. Deterministic recall check, because a
+      // model asked to preserve content cannot be trusted to report whether it
+      // did.
+      patchMinRecall: parseFloat(process.env.SKILL_FORGE_PATCH_MIN_RECALL ?? '0.80'),
+      /** Merged body may not exceed original * this. Catches runaway rewrites. */
+      patchMaxGrowth: parseFloat(process.env.SKILL_FORGE_PATCH_MAX_GROWTH ?? '3.0'),
     };
   },
   get memory() {

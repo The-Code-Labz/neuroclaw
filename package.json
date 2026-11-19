@@ -109,7 +109,8 @@
     "test:upload-unavailable": "tsx --test src/system/upload-unavailable.test.ts",
     "test:bound-error": "tsx --test src/utils/bound-error-text.test.ts",
     "test:memory-graph": "tsx --test src/memory/memory-graph.test.ts",
-    "test:mindmap-layout": "tsx --test src/dashboard/v2/src/memory/mindmap-layout.test.ts"
+    "test:mindmap-layout": "tsx --test src/dashboard/v2/src/memory/mindmap-layout.test.ts",
+    "test:skill-forge-gate": "tsx --test src/system/skill-forge-gate.test.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.2.123",

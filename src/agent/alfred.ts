@@ -1080,6 +1080,27 @@ async function chatStreamClaudeCli(
   let realOutputTokens: number | null = null;
   let realCachedTokens: number | null = null;
 
+  // Tool-call tally for this lane. The claude plane DOES emit one
+  // `mcp_call_start` per call — native-tool-events.ts deliberately does NOT
+  // inherit native-trace.ts's `mcp__neuroclaw__*` skip, so coverage is every
+  // tool including the SDK's own Bash/Read/Edit — and NativeToolEventTracker
+  // .open() dedups on `tool_use_id`, so the event count equals the call count.
+  // Nobody counted them, so the forge's tool floor read 0 on the lane that does
+  // ~all the work and declined 100% of turns as `below_tool_floor` (measured
+  // 2026-11-11: 10/10 declines, `observed:0`, including a 40+-tool turn).
+  //
+  // Counted off the SAME event the live Discord/SSE feed consumes rather than a
+  // second traversal of the stream — two independent counters for one quantity
+  // is how the hive_mind copy of the span data became untrustworthy.
+  let nativeToolCalls = 0;
+  const countMeta = (e: MetaEvent): void | Promise<void> => {
+    // Non-throwing by contract, mirroring claude-cli.ts emitMeta: this runs
+    // inside the SDK message loop, so a throw here would kill the turn's whole
+    // output stream. Telemetry must never cost a turn.
+    try { if (e?.type === 'mcp_call_start') nativeToolCalls++; } catch { /* count only */ }
+    return _onMeta?.(e);
+  };
+
   if (agentRecord?.provider === 'claude-interactive') {
     // Interactive tmux REPL path (normal-pool billing). This is a FULL claude
     // TUI driven by hooks — NOT --print. The REPL persists and resumes via
@@ -1107,7 +1128,7 @@ async function chatStreamClaudeCli(
         model,
         agentId:      agentId ?? '',
         execEnabled:  !!agentRecord?.exec_enabled,
-        onProgress:   (label) => _onMeta?.({ type: 'mcp_call_start', tool: label } as MetaEvent),
+        onProgress:   (label) => countMeta({ type: 'mcp_call_start', tool: label } as MetaEvent),
       })) {
         await onChunk(chunk);
         textAccum += chunk;
@@ -1117,6 +1138,10 @@ async function chatStreamClaudeCli(
   while (true) {
     try {
       textAccum = '';
+      // Reset with textAccum, not just once: a retried attempt replays its tool
+      // calls, and a tally that survived the retry would report the sum of all
+      // attempts for a turn whose text is only the last one's.
+      nativeToolCalls = 0;
       for await (const chunk of streamClaudeCliChat({
         prompt:       userMessage,
         systemPrompt: finalSystemPrompt,
@@ -1124,7 +1149,7 @@ async function chatStreamClaudeCli(
         model,
         agentId,
         runId:        activeRunId,
-        onMeta:       _onMeta,
+        onMeta:       countMeta,
         signal,       // external stop/runaway interrupt (Item C — gateway/anthropic plane)
         gateway:      gwTarget ? { baseURL: gwTarget.baseURL, apiKey: gwTarget.apiKey } : undefined,
         execEnabled:  !!agentRecord?.exec_enabled,
@@ -1285,12 +1310,24 @@ async function chatStreamClaudeCli(
   // Skill telemetry and user profiling — not gated on ownsRun because the
   // data is always useful regardless of who started the run.
   if (textAccum) {
+    // Was hardcoded 0 with a note that this lane "does not track tool calls".
+    // That was true of the forge's view, not of the lane: native-tool-events.ts
+    // has emitted one mcp_call_start per call here since 2026-10-03 and the
+    // count was simply never collected. So the floor read 0 forever and this
+    // lane — ~all of production — could not author at any complexity.
+    //
+    // This IS the deliberate re-enable the old note asked for, taken now rather
+    // than earlier for a specific reason: before the reuse ladder existed the
+    // forge could only create or decline, so restoring authoring would have
+    // resumed growing the corpus. With the ladder in place a near-duplicate
+    // patches instead, and the per-session/per-hour caps bound the write rate.
+    // Re-check the create:patch ratio in hive_mind before widening anything.
     SkillForge.evaluate({
       sessionId,
       agentId,
       userText:      userMessage,
       assistantText: textAccum,
-      toolCallCount: 0,
+      toolCallCount: nativeToolCalls,
     }).catch(() => {});
     updateUserProfile({
       sessionId,
