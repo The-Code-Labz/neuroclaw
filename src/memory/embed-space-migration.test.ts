@@ -26,10 +26,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { memoryEmbedSource, EMBED_SOURCE, EMBED_DIM } from './embeddings';
+import { isMissingRpcOverload } from './memory-store-supabase';
 
 const SCRIPTS = join(__dirname, '..', '..', 'scripts');
 const REEMBED  = readFileSync(join(SCRIPTS, 'reembed-memory-corpus.ts'), 'utf8');
 const BACKFILL = readFileSync(join(SCRIPTS, 'backfill-embedding-source.ts'), 'utf8');
+const STORE    = readFileSync(join(__dirname, 'memory-store-supabase.ts'), 'utf8');
 
 // ── the shared text helper ──────────────────────────────────────────────────
 
@@ -214,4 +216,90 @@ test('backfill labels with the shared constant, never a string literal', () => {
   // Sanity: the constants the script relies on are the ones production uses.
   assert.equal(EMBED_SOURCE.openai, 'openai-3-small');
   assert.equal(EMBED_DIM, 1536);
+});
+
+// ── the reader filter ───────────────────────────────────────────────────────
+//
+// The database gained an optional p_source parameter on 2026-11-12 and the only
+// caller never passed it, so the metric-space guard sat in the schema doing
+// nothing for a week. These pin that it is engaged, and — more importantly —
+// that the one path which deliberately DROPS the filter can only be reached by
+// a missing-overload error and nothing else.
+
+test('matchByVector passes the source filter, from config not a literal', () => {
+  assert.match(STORE, /rpc\('match_memories',\s*\{\s*\.\.\.args,\s*p_source:\s*config\.embeddings\.corpusSource\s*\}\)/);
+  assert.ok(
+    !/p_source:\s*['"]/.test(STORE),
+    'a hardcoded space would let the reader disagree with the boot interlock that cleared the cutover',
+  );
+});
+
+test('the unfiltered retry is reachable ONLY via a missing-overload error', () => {
+  // The whole safety argument rests on this: an unfiltered call ranks across
+  // spaces and returns confident nonsense. Any OTHER error must fall through to
+  // the fail-soft `return []`, not silently re-open that hole.
+  const retry = /if \(error && isMissingRpcOverload\(error\)\) \{[\s\S]*?\}\s*\n\s*if \(error\) \{ logger\.warn\('mem: match_memories failed'/;
+  assert.match(STORE, retry);
+  // ...and the fallback really is the 2-arg shape, i.e. filter dropped.
+  assert.match(STORE, /\(\{ data, error \} = await getSupabase\(\)\.rpc\('match_memories', args\)\)/);
+});
+
+test('the degraded-mode warning fires once per process, not once per recall', () => {
+  assert.match(STORE, /if \(!warnedNoSourceFilter\) \{\s*\n\s*warnedNoSourceFilter = true;/);
+});
+
+test('isMissingRpcOverload matches PostgREST\'s no-such-overload code', () => {
+  assert.equal(isMissingRpcOverload({ code: 'PGRST202', message: 'anything at all' }), true);
+});
+
+test('isMissingRpcOverload matches the message form only when p_source is named', () => {
+  // A client that surfaces text without a code still has to be handled...
+  assert.equal(isMissingRpcOverload({
+    message: 'Could not find the function neuroclaw_kb.match_memories(match_count, p_source, query_embedding) in the schema cache',
+  }), true);
+  // ...but "function missing" WITHOUT the new parameter means match_memories
+  // itself is absent. That is a real fault to surface, not one to retry around
+  // — the retry would fail identically and the warning would blame the wrong
+  // thing.
+  assert.equal(isMissingRpcOverload({
+    message: 'Could not find the function neuroclaw_kb.match_memories(match_count, query_embedding) in the schema cache',
+  }), false);
+});
+
+test('isMissingRpcOverload does NOT swallow real failures', () => {
+  // Each of these previously had to NOT drop the metric-space filter. A
+  // timeout that read as "no such overload" would silently serve cross-space
+  // results for the duration of an outage.
+  for (const err of [
+    { code: '57014', message: 'canceling statement due to statement timeout' },
+    { code: 'PGRST301', message: 'JWT expired' },
+    { code: '42501', message: 'permission denied for table memory_index' },
+    { code: 'XX000', message: 'internal server error' },
+    { message: 'fetch failed' },
+    { message: '' },
+  ]) {
+    assert.equal(isMissingRpcOverload(err), false, `must not match: ${JSON.stringify(err)}`);
+  }
+  assert.equal(isMissingRpcOverload(null), false);
+  assert.equal(isMissingRpcOverload(undefined), false);
+});
+
+// ── the label backfill's URI budget ─────────────────────────────────────────
+
+test('the label page size stays inside the measured URI ceiling', () => {
+  const m = BACKFILL.match(/const LABEL_PAGE = (\d+)/);
+  assert.ok(m, 'page size must be a named constant, not inline in .limit()');
+  const page = parseInt(m![1], 10);
+  // `.in('id', ids)` serialises 36-char uuids into the query STRING. Measured
+  // against the live instance 2026-11-19: 200 ids ok, 250 -> "URI too long".
+  // The original 500 died on page 1 of the first --apply run, AFTER the whole
+  // verification stage had passed — the dry run returns before Stage 2, so it
+  // could never have caught this.
+  assert.ok(page <= 200, `page ${page} exceeds the measured 200-id ceiling`);
+  assert.ok(page > 0);
+});
+
+test('the label update still repeats its predicate after the page shrink', () => {
+  // Shrinking the page must not have cost the never-overwrite guarantee.
+  assert.match(BACKFILL, /\.in\('id', ids\)\.is\('embedding_source', null\)/);
 });

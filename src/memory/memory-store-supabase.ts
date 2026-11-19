@@ -80,6 +80,35 @@ async function hydrateCreatedAt(rows: Record<string, unknown>[]): Promise<Record
 
 const COLS = 'id, type, title, summary, tags, importance, salience, agent_id, session_id, created_at, last_accessed, embedding_model';
 
+/** Warn once per process, not once per retrieval. */
+let warnedNoSourceFilter = false;
+
+/**
+ * Is this PostgREST error "that function signature does not exist" rather than
+ * a genuine failure?
+ *
+ * Matched on the CODE first because the message is human-facing text that has
+ * no stability contract. PGRST202 is PostgREST's "no function matches the
+ * requested name and argument list" — the exact answer for calling the 3-arg
+ * match_memories on an instance that only has the 2-arg one.
+ *
+ * Deliberately NARROW. This predicate decides whether to retry WITHOUT the
+ * metric-space filter, so anything it wrongly matches silently re-opens the
+ * cross-space ranking hole the filter exists to close. A timeout, an auth
+ * failure or a 500 must NOT land here — those are real errors and belong on
+ * the fail-soft path that returns no rows.
+ */
+export function isMissingRpcOverload(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  if (err.code === 'PGRST202') return true;
+  // Fallback for clients that surface the message without the code. Both
+  // halves are required: "could not find the function" alone would also match
+  // a genuinely absent match_memories, which is not something to paper over,
+  // so the parameter name must appear too.
+  const m = (err.message ?? '').toLowerCase();
+  return m.includes('could not find the function') && m.includes('p_source');
+}
+
 /**
  * Normalise + BOUND a lexical query before it becomes a PostgREST URL.
  *
@@ -362,10 +391,49 @@ export const supabaseStore: MemoryStore = {
 
   async matchByVector(queryVector, limit): Promise<Array<MemoryIndexRow & { similarity: number }>> {
     try {
-      const { data, error } = await getSupabase().rpc('match_memories', {
+      const args = {
         query_embedding: Array.from(queryVector),
         match_count: Math.max(limit, 20),
-      });
+      };
+      // ── ENGAGE THE METRIC-SPACE FILTER.
+      //
+      // sql/2026-11-12-embedding-provenance.sql gave match_memories an optional
+      // third parameter, and nothing passed it — so the guard existed in the
+      // database and was never used by the only caller. Unfiltered, the RPC
+      // cosine-ranks the query against EVERY non-null vector regardless of
+      // which embedder produced it. Equal width is not equal geometry: measured
+      // 2026-11-12, a preceptor query against openai docs scores recall@1 0.0%
+      // / MRR 0.067 (= chance), and cos(preceptor(x), openai(x)) for identical
+      // text is -0.0007. Nothing errors and nothing logs; 20 confidently-ranked
+      // rows come back off a meaningless score.
+      //
+      // corpusSource is the same value the boot interlock compares the live
+      // lane against, deliberately: one source of truth for "which space the
+      // stored vectors are in", so the reader cannot disagree with the gate
+      // that decided it was safe to boot.
+      let { data, error } = await getSupabase()
+        .rpc('match_memories', { ...args, p_source: config.embeddings.corpusSource });
+
+      // FAIL OPEN, NOT DARK, on a pre-migration instance.
+      //
+      // If the Nov-12 SQL has not been pasted, PostgREST answers PGRST202
+      // ("could not find the function ... (p_source)") for the 3-arg shape.
+      // Treating that as a normal error would return [] and take vector recall
+      // SILENTLY DARK on every instance whose migration lags the deploy —
+      // exactly the SQL-paste-ordering coupling memory-store.ts refuses to
+      // accept elsewhere. So retry the legacy 2-arg shape instead.
+      //
+      // Dropping the filter is safe in precisely this case and no other: an
+      // instance without the migration also has no embedding_source column, so
+      // it cannot have been through a cutover, so its corpus is single-space
+      // and the filter would have been a no-op anyway.
+      if (error && isMissingRpcOverload(error)) {
+        if (!warnedNoSourceFilter) {
+          warnedNoSourceFilter = true;
+          logger.warn('mem: match_memories has no p_source parameter — falling back to UNFILTERED vector recall. Apply sql/2026-11-12-embedding-provenance.sql.', { err: error.message });
+        }
+        ({ data, error } = await getSupabase().rpc('match_memories', args));
+      }
       if (error) { logger.warn('mem: match_memories failed', { err: error.message }); return []; }
       const rows = await hydrateCreatedAt((data ?? []) as Record<string, unknown>[]);
       return rows

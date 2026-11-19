@@ -195,11 +195,27 @@ async function main(): Promise<void> {
 
   // ── Stage 2: label. Paged, and re-reads the predicate each page so a
   // concurrent writer that labels a row itself is not clobbered.
+  //
+  // PAGE SIZE IS A URI BUDGET, NOT A THROUGHPUT KNOB.
+  // `.in('id', ids)` serialises every id into the PostgREST query STRING, so
+  // the page size is really a request-line length. Ids are 36-char uuids plus
+  // quoting/comma, so ~40 bytes each. The first --apply run died on page 1
+  // with "URI too long" at 500 ids (~20 KB) having already passed the whole
+  // verification stage — a failure mode invisible to the dry run, because the
+  // dry run returns before Stage 2.
+  //
+  // Measured against this instance 2026-11-19 (same .in() URL shape):
+  //   200 ids (~8 KB)  -> ok          250 ids (~10 KB) -> URI too long
+  // i.e. the ceiling sits at the classic 8 KB request-line limit. 100 is half
+  // of the largest size that worked, and the margin is deliberate: the URL
+  // also carries the base path, the select list and the repeated
+  // `embedding_source=is.null` predicate, none of which are counted above.
+  const LABEL_PAGE = 100;
   let labelled = 0;
   for (;;) {
     const { data, error } = await sb.from('memory_index')
       .select('id').not('embedding', 'is', null).is('embedding_source', null)
-      .order('created_at', { ascending: true }).limit(500);
+      .order('created_at', { ascending: true }).limit(LABEL_PAGE);
     if (error) throw new Error(`page: ${error.message}`);
     const ids = (data ?? []).map(r => (r as { id: string }).id);
     if (ids.length === 0) break;
