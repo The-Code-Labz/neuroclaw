@@ -135,6 +135,7 @@ const BOOKKEEPING = new Set([
   'self_heal_storm',
   'vision_describe',
   'vision_triage',
+  'vision_privacy_gate',
   'user_dismissed_notification',
 ]);
 

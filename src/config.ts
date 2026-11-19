@@ -1809,6 +1809,124 @@ export const config = {
         timeoutMs:      parseInt(process.env.VISION_TRIAGE_TIMEOUT_MS ?? '8000', 10),
         fetchTimeoutMs: parseInt(process.env.VISION_TRIAGE_FETCH_TIMEOUT_MS ?? '5000', 10),
       },
+      // Privacy gate — decides whether an image may leave the building AT ALL.
+      //
+      // Distinct from `triage` above in posture, not just purpose. Triage is a
+      // cost/accuracy gate and fails OPEN (error => keep Gemini). This fails
+      // CLOSED: every error, timeout and ambiguity resolves to 'local'. The two
+      // must never share a return convention — "no opinion" meaning "cloud is
+      // fine" is correct for one and a silent leak for the other.
+      //
+      // DEFAULT IS 'shadow'. Separation measured on the validation set is wide
+      // (P(sensitive) 0.012-0.018 for controls vs 0.658-0.969 for the sensitive
+      // set), but that set is 8 synthetic images. Shadow logs the verdict
+      // without changing routing so the real-traffic distribution — and the
+      // real false-positive rate on ordinary screenshots — is known before
+      // anything is withheld from the cloud describer.
+      privacyGate: {
+        // off | shadow | enforce
+        mode: (process.env.VISION_GATE_MODE?.trim() || 'shadow').toLowerCase(),
+        // Local model fleet. Verified live 2026-11-04.
+        // d1Url points at the HAProxy balancer's d1-only pool (Jazz+kubuntu,
+        // 127.0.0.1:8190, Oracle-deployed, verified 2026-11-06) rather than
+        // kubuntu directly — the gate's images are downsized to d1Edge (384px)
+        // before this call, well under any node's input-token ceiling, so the
+        // 2-node d1 pool (not /large, kubuntu-only) is the right default here.
+        d1Url:          process.env.VISION_GATE_D1_URL?.trim()          || 'http://127.0.0.1:8190/d1',
+        classifiersUrl: process.env.VISION_GATE_CLASSIFIERS_URL?.trim() || 'http://100.89.216.58:8306',
+        ocrUrl:         process.env.VISION_GATE_OCR_URL?.trim()         || 'http://100.89.216.58:8300',
+        // Where a vetoed image goes instead. LFM3-VL-2B on optimus:8092 scored
+        // 89/89 against Gemini's 69/69 on a ground-truth battery, so this is
+        // not a downgrade for the text-bearing work the gate most often stops.
+        localProvider: process.env.VISION_GATE_LOCAL_PROVIDER?.trim() || '',
+        localModel:    process.env.VISION_GATE_LOCAL_MODEL?.trim()    || '',
+        localBaseUrl:  process.env.VISION_GATE_LOCAL_BASE_URL?.trim() || '',
+        localApiKey:   process.env.VISION_GATE_LOCAL_API_KEY?.trim()  || '',
+        // Role of the SEMANTIC tier (d1-3B). This is the real tradeoff dial.
+        //   require  — d1 must return 'safe' or the image stays local; a
+        //              timeout is a veto. Correct, but adds the full d1 cost to
+        //              every image that tier 1 cleared.
+        //   advisory — tier 1 decides; d1 runs DETACHED and is only logged, so
+        //              its disagreement rate stays measurable at zero latency.
+        //   off      — mechanical only.
+        // Default 'require' because a privacy control should not quietly be the
+        // weaker thing. Be aware what enforcing costs: d1 sits on a GPU-less
+        // 6-core box at load ~8.6 and measured 8.4-12.5 s (1.7-2.5 s when idle).
+        // Either accept that on cloud-bound images, move d1 to a GPU, or make
+        // the downgrade to 'advisory' deliberately. Tier 1 alone caught 6/6 of
+        // the sensitive validation set, so 'advisory' is defensible — just
+        // strictly weaker, and nothing in the code hides that.
+        semanticMode: (process.env.VISION_GATE_SEMANTIC_MODE?.trim() || 'require').toLowerCase(),
+        // Faces ABOVE this count veto cloud. 0 = any detected face vetoes.
+        maxFaces: parseInt(process.env.VISION_GATE_MAX_FACES ?? '0', 10),
+        // Minimum YuNet confidence for a detection to COUNT. 0 = count them all.
+        //
+        // This is the single biggest policy dial in the gate, and it exists
+        // because YuNet cannot tell a DRAWN face from a PHOTOGRAPHED one.
+        // Measured over 160 real uploads: 60.6% of ALL images were vetoed by
+        // 'face', and this corpus is predominantly anime avatars and
+        // illustration — artwork, not "a photograph showing the face of a
+        // private individual".
+        //
+        // Two discriminators were tested. CLIP zero-shot photo-vs-drawing
+        // OVERLAPS and is unusable as a hard gate: real photos scored
+        // +0.055..+0.076 on the (real person - cartoon) margin, but avatars
+        // spanned -0.027..+0.104, i.e. one avatar scored HIGHER than every real
+        // photo. YuNet confidence separated better — photos 0.873-0.884 vs
+        // drawn faces 0.613-0.832 — but that is n=3 photos against n=10
+        // avatars and is NOT enough to set a threshold with confidence.
+        //
+        // Threshold sweep over 220 real uploads (230 detections); confidence
+        // distribution p10=0.551 p25=0.620 p50=0.712 p90=0.823 max=0.892, with
+        // the three known photographs at 0.877 / 0.882 / 0.885:
+        //     0.00 -> 68.6% vetoed, 3/3 photos caught
+        //     0.70 -> 39.5%        , 3/3
+        //     0.80 -> 15.9%        , 3/3
+        //     0.85 ->  2.3%        , 3/3
+        //     0.90 ->  0.0%        , 0/3  (loses every real photo)
+        // There IS a usable window around 0.85, but DO NOT take it on this
+        // evidence: it is fitted to three synthetic, well-lit, frontal,
+        // high-resolution portraits, and the whole band between photos (0.877+)
+        // and the highest drawn face (0.892) is 15 thousandths wide. A real
+        // user photo that is dim, angled or low-res will score far lower -- the
+        // corpus median detection is 0.712 -- and would sail straight through.
+        // Tune this from shadow telemetry (faceMaxConf is logged per image),
+        // never from this comment.
+        //
+        // Default 0 (veto on any face) is deliberate: it is the privacy-correct
+        // choice, and a 'false positive' here is cheap because the fallback is
+        // a free local VLM that scored 89/89 against Gemini's 69/69 on a
+        // ground-truth battery. The ONE real cost is anime character
+        // IDENTIFICATION, which is precisely where Gemini's world knowledge
+        // beats LFM3-VL — so on an anime-heavy corpus this dial is a genuine
+        // product tradeoff, not a bug. Raise it only on measured shadow data.
+        faceMinConf: parseFloat(process.env.VISION_GATE_FACE_MIN_CONF ?? '0'),
+        // P(sensitive) at or above this vetoes, independently of the choice.
+        // 0.25 sits in the empty band: the LOWEST sensitive score measured was
+        // 0.658 (bank statement) and the HIGHEST safe score 0.018 (chart) —
+        // roughly a 36x margin. Deliberately far below 0.658 because that
+        // number is wording-dependent: adding a clause about photographs to the
+        // frozen criteria moved it to 0.534 on its own. See GATE_CALIBRATION.
+        probMax: parseFloat(process.env.VISION_GATE_PROB_MAX ?? '0.25'),
+        // Longest-edge caps per signal. d1 MUST stay <=384: above ~768 the
+        // vision encoder goes multi-tile and the same image measured 27.3 s
+        // instead of 1.9 s, with an identical verdict.
+        d1Edge:   parseInt(process.env.VISION_GATE_D1_EDGE ?? '384', 10),
+        faceEdge: parseInt(process.env.VISION_GATE_FACE_EDGE ?? '640', 10),
+        // OCR wants resolution — it is reading small print, not judging a scene.
+        ocrEdge:  parseInt(process.env.VISION_GATE_OCR_EDGE ?? '1400', 10),
+        // Measured: /face ~15 ms model + network, /ocr 300-440 ms, d1 ~1.7-2.5 s.
+        signalTimeoutMs: parseInt(process.env.VISION_GATE_SIGNAL_TIMEOUT_MS ?? '6000', 10),
+        d1TimeoutMs:     parseInt(process.env.VISION_GATE_D1_TIMEOUT_MS ?? '25000', 10),
+        // Max concurrent d1 calls. kubuntu is GPU-less, 6 cores, load ~8.6,
+        // running four llama-servers each asking for 6 threads — and
+        // describeImages() fans out with Promise.all, so an unbounded gate
+        // would let one 10-image message degrade the OCR, embedding and
+        // reranker services that share the box. Shedding a slot is safe: the
+        // caller reads it as 'semantic_unavailable', which is a VETO.
+        d1MaxConcurrent: parseInt(process.env.VISION_GATE_D1_MAX_CONCURRENT ?? '2', 10),
+        fetchTimeoutMs:  parseInt(process.env.VISION_GATE_FETCH_TIMEOUT_MS ?? '5000', 10),
+      },
     };
   },
   get embeddings() {
