@@ -462,10 +462,17 @@ export async function privacyGate(url: string): Promise<GateVerdict> {
   }
 
   // ── Tier 1: mechanical, concurrent, ~1 s ──────────────────────────────
-  // Realism joins the concurrent batch rather than running on demand: it is
-  // ~914 ms wall against ocr's ~2.2 s, so inside Promise.allSettled it costs
-  // nothing, whereas firing it only after a face is found would add its full
-  // latency to the 81.4% of images that ARE face-positive.
+  // Realism joins the concurrent batch rather than running on demand, because
+  // firing it only after a face is found would add its full latency to the
+  // 81.4% of images that ARE face-positive.
+  //
+  // What it costs, measured end-to-end rather than estimated: on text-heavy
+  // images ocr dominates (~2.2 s avg) and realism is free. On the small photos
+  // and avatars where ocr has little to read it becomes the critical path
+  // instead — ocr 0.8-1.1 s vs realism 1.3-1.9 s — so tier 1 grows by roughly
+  // 0.7-0.8 s there. An earlier version of this comment claimed it "costs
+  // nothing"; that is only true when ocr dominates, which is not the common
+  // case on this corpus.
   const [face, ocr, real] = await Promise.allSettled([
     faceSignal(bytes), ocrSignal(bytes), realismSignal(bytes),
   ]);
@@ -502,13 +509,19 @@ export async function privacyGate(url: string): Promise<GateVerdict> {
   if (sig.errors.length > 0) return seal('local', 'signal_error');
 
   // ── Tier 2: semantic, only now that we are about to RELEASE ───────────
-  // mayDeescalateFace already refuses unless semanticMode === 'require', so
-  // these two branches are unreachable with a de-escalated face. The guard is
-  // here anyway because it is the single point where this change could become a
-  // leak: any future reordering that lets a de-escalated face reach a mode with
-  // no second evaluator would release a photograph on tier 1 alone. Cheap to
-  // assert, catastrophic to assume.
-  if (sig.faceDeescalated) return seal('local', 'face');
+  // mayDeescalateFace already refuses unless semanticMode === 'require', so a
+  // de-escalated face should never reach the two branches below. The guard is
+  // here anyway because this is the single point where the change could become
+  // a leak: a future reordering that let one through would release a photograph
+  // on tier 1 alone, with nothing downstream to catch it.
+  //
+  // The mode condition is NOT redundant with the one in mayDeescalateFace, and
+  // dropping it is not a safe simplification — it was written without it, and
+  // the guard then fired on EVERY de-escalated face including the 'require'
+  // path, silently restoring the unconditional veto. The unit tests passed
+  // (they asserted the guard's POSITION, not that it was conditional) and only
+  // an end-to-end run against the live gate showed d1 never being called.
+  if (sig.faceDeescalated && g.semanticMode !== 'require') return seal('local', 'face');
 
   if (g.semanticMode === 'off') {
     return seal('cloud', 'clean_mechanical');

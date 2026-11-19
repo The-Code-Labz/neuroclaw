@@ -193,10 +193,22 @@ describe('wiring invariants — these defects are ABSENCES', () => {
       'realismSignal must be in the concurrent batch, not awaited separately');
   });
 
-  it('the defensive mode guard precedes the semanticMode branches', () => {
-    const guard = GATE_CODE.indexOf('sig.faceDeescalated) return seal(\'local\'');
+  it('the defensive mode guard exists, is CONDITIONAL, and precedes the branches', () => {
+    // This test previously asserted only POSITION, and that is exactly how the
+    // feature shipped broken for one commit: the guard was written
+    //     if (sig.faceDeescalated) return seal('local', 'face');
+    // which fires on the 'require' path too, silently restoring the
+    // unconditional veto. It was positioned correctly and still wrong, the unit
+    // suite was fully green, and only an end-to-end run showed d1 never called.
+    const m = GATE_CODE.match(/if \(([^)]*faceDeescalated[^)]*)\) return seal\('local', 'face'\)/);
+    assert.ok(m, 'the de-escalated-face guard must exist');
+    const cond = m![1];
+    assert.ok(/semanticMode\s*!==\s*'require'/.test(cond),
+      `the guard must only fire where there is NO tier 2; unconditional it nullifies ` +
+      `de-escalation entirely. Found condition: ${cond}`);
+
+    const guard = GATE_CODE.indexOf(m![0]);
     const offBranch = GATE_CODE.indexOf("g.semanticMode === 'off'");
-    assert.ok(guard > -1, 'the de-escalated-face guard must exist');
     assert.ok(offBranch > -1, 'the semanticMode off branch must exist');
     assert.ok(guard < offBranch,
       'a de-escalated face reaching a mode with no second evaluator would release a photograph');
