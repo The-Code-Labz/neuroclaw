@@ -2855,7 +2855,7 @@ When delegating to other agents use ask_alfred or spawn_agent. When searching me
       'Gemini',
       'Google Gemini specialist via Antigravity CLI — full NeuroClaw tool access',
       GEMINI_PROMPT,
-      'antigravity/gemini-3-5-flash-medium',
+      'antigravity/gemini-3-8-flash-medium',
       'specialist',
       JSON.stringify(['research', 'analysis', 'tools', 'delegation']),
       'antigravity',
