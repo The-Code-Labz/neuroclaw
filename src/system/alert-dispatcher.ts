@@ -120,7 +120,10 @@ export async function sendAlert(alert: Alert): Promise<void> {
   if (alert.severity === 'error' || alert.severity === 'critical') {
     try {
       createAgentUserMessage({
-        fromAgentId: 'alert-dispatcher',
+        // null, not 'alert-dispatcher' — from_agent_id is a FK to agents(id)
+        // and no such agent row exists, so a synthetic id fails the constraint
+        // and every error/critical notification is silently dropped.
+        fromAgentId: null,
         fromName:    alert.source,
         kind:        'alert',
         body:        `**${alert.title}**\n\n${alert.body}`,

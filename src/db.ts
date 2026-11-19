@@ -5710,7 +5710,10 @@ export interface AgentUserMessageRecord {
 }
 
 export function createAgentUserMessage(input: {
-  fromAgentId: string;
+  // Nullable: background systems (alert-dispatcher etc.) are not agents, and
+  // from_agent_id carries a FK to agents(id). Passing a synthetic string id
+  // fails the constraint and silently drops the notification.
+  fromAgentId: string | null;
   fromName: string;
   kind?: AgentUserMessageKind;
   body: string;
