@@ -85,6 +85,32 @@ async function main(): Promise<void> {
   console.log(`unlabelled rows with a vector: ${gap ?? 0}`);
   if (!gap) { console.log('nothing to do'); return; }
 
+  // ── Stage 0: warm the local lane before sampling.
+  //
+  // The verification needs one vector from EACH space per row. The local box
+  // is single-slot and its first request of a run can pay a model load that
+  // exceeds the 6s lane timeout; that trips the local breaker for 60s, and
+  // every row sampled inside that window comes back un-comparable. Measured
+  // on the first dry run: 10 of 24 samples wasted exactly that way.
+  //
+  // This is a sample-efficiency fix, NOT a safety fix. The guard below already
+  // refuses to count a one-sided comparison, so a cold lane produced a smaller
+  // honest sample rather than a false verification. Warming simply stops us
+  // throwing away 40% of the evidence.
+  const { _resetEmbedBreakers } = await import('../src/memory/embeddings');
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    _resetEmbedBreakers();
+    process.env.MEMORY_EMBEDDING_PRIMARY = 'local';
+    const probe = await embedText('Warmup probe for the embedding source label backfill.', 1);
+    process.env.MEMORY_EMBEDDING_PRIMARY = 'openai';
+    if ((probe as { source?: string } | null)?.source === EMBED_SOURCE.preceptor) {
+      console.log(`local lane warm (attempt ${attempt})`);
+      break;
+    }
+    console.warn(`  warmup attempt ${attempt}: local lane not answering yet`);
+  }
+  _resetEmbedBreakers();
+
   // ── Stage 1: prove the space on a sample, through the real lanes.
   //
   // Ordered by created_at ASC and DESC and merged, so the sample spans the
