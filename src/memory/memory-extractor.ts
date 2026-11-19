@@ -8,6 +8,7 @@ import { incrementMetric } from '../system/metrics';
 import { searchMemoryIndex } from './memory-service';
 import { repairTruncatedJson } from '../utils/json-repair';
 import { isIncompleteTurnText, demoteIncompleteTurnMemory } from './incomplete-turn';
+import { clampLocalExtractType } from './local-extract-clamp';
 
 // LLM-backed memory extractor. Reads a recent (user, assistant) exchange and
 // classifies it into a structured memory candidate. Returns null when the
@@ -524,6 +525,14 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
   const useAntigravity = config.memory.extractProvider === 'antigravity';
   const antigravityModel = config.memory.extractAntigravityModel;
   const fallbackModel    = config.memory.extractModel ?? config.background.model ?? config.voidai.model;
+  // Self-hosted extraction lane. Read from env DIRECTLY and named with a _LOCAL_
+  // infix rather than reusing MEMORY_EXTRACT_MODEL, for two reasons. First,
+  // MEMORY_EXTRACT_MODEL is currently SET in production (to a gemini id) and
+  // reaches nothing — repurposing a live-but-inert var would make an existing
+  // deployment start routing on a value nobody chose for this purpose. Second, a
+  // distinct name keeps the dead knob diagnosable as dead instead of quietly
+  // acquiring a meaning. Unset (the default) = remote, exactly as today.
+  const localExtractModel = process.env.MEMORY_EXTRACT_LOCAL_MODEL?.trim() || undefined;
   let raw: string;
   // Declared out here deliberately: the completion is scoped to the try blocks
   // below, but the parse failure that needs it happens after them.
@@ -557,7 +566,9 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
             { role: 'user',   content: userPrompt },
           ],
         }, { label: 'memory-extractor', preferMinimax: true, fallbackToGemini: true,
-           suppressReasoning: true });
+           suppressReasoning: true,
+           preferLocal: !!localExtractModel, localModel: localExtractModel,
+           fallbackToRemote: !!localExtractModel });
         raw = resp.choices[0]?.message?.content ?? '';
         respMeta = { transport: 'minimax-fallback', ...describeCompletion(resp) };
       } catch (fbErr) {
@@ -577,7 +588,12 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
           { role: 'user',   content: userPrompt },
         ],
       }, { label: 'memory-extractor', preferMinimax: true, fallbackToGemini: true,
-           suppressReasoning: true });
+           suppressReasoning: true,
+           // preferLocal takes priority inside bgChatCompletion; the minimax
+           // opts stay set deliberately so fallbackToRemote's degrade target is
+           // MiniMax (flat-fee) rather than metered OpenRouter.
+           preferLocal: !!localExtractModel, localModel: localExtractModel,
+           fallbackToRemote: !!localExtractModel });
       raw = resp.choices[0]?.message?.content ?? '';
       // `transport` names the LANE requested, not the provider that answered —
       // `servedModel` (from describeCompletion) carries that. A row reading
@@ -807,11 +823,26 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
     });
   }
 
+  // Validated, not cast. The bare `as` this replaces let any string the model
+  // emitted reach the store verbatim — including decay-EXEMPT types the prompt
+  // never offered, which is a path to a permanent row with no writer intending it.
+  //
+  // Then clamped if a SELF-HOSTED model served this call: a local type error on
+  // one of the two exempt types mints a permanent row, which is the only
+  // extraction mistake this system cannot heal automatically. Keyed on the
+  // provider's echoed model, so a fall-through to the remote lane is NOT
+  // penalised. See local-extract-clamp.ts.
+  const typeClamp = clampLocalExtractType(
+    normalizeExtractedType(parsed.type), respMeta.servedModel, localExtractModel);
+  if (typeClamp.clamped) {
+    logger.info('memory-extractor: clamped decay-exempt type on local lane', {
+      from: typeClamp.from, to: typeClamp.type, servedModel: respMeta.servedModel,
+      title: String(parsed.title ?? '').slice(0, 80), agent_id: input.agent_id ?? undefined,
+    });
+  }
+
   const memory: ExtractedMemory = {
-    // Validated, not cast. The bare `as` this replaces let any string the model
-    // emitted reach the store verbatim — including decay-EXEMPT types the prompt
-    // never offered, which is a path to a permanent row with no writer intending it.
-    type:           normalizeExtractedType(parsed.type),
+    type:           typeClamp.type,
     title:          String(parsed.title).slice(0, 120),
     summary:        String(parsed.summary ?? '').slice(0, 600),
     content:        String(parsed.content ?? parsed.summary ?? '').slice(0, 4000),

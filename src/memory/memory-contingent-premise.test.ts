@@ -265,9 +265,21 @@ test('premise source: the bare unvalidated cast is gone', () => {
     'the bare cast must not return — it is the hole that let decay-exempt types ' +
     'the prompt never offered reach the store',
   );
+  // RETARGETED 2026-11-18, not relaxed. The validated value used to be inlined
+  // at the construction site; the local-lane decay-exempt clamp now sits between
+  // validation and assignment, so the one-line form no longer exists. The
+  // property being protected is unchanged — the model's answer must reach the
+  // store only through validation — so this pins the whole CHAIN instead.
+  // Asserting only `type: typeClamp.type` would have been the weakening: that
+  // passes even if the clamp were fed the raw `parsed.type`.
   assert.match(
-    extractorSrc, /type:\s+normalizeExtractedType\(parsed\.type\)/,
-    'the memory construction site must route the model answer through validation',
+    extractorSrc,
+    /clampLocalExtractType\(\s*\n?\s*normalizeExtractedType\(parsed\.type\)/,
+    'the clamp must be fed the VALIDATED type, never the raw model answer',
+  );
+  assert.match(
+    extractorSrc, /type:\s+typeClamp\.type/,
+    'the construction site must take its type from the validated+clamped chain',
   );
 });
 

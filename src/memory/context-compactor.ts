@@ -166,6 +166,76 @@ const MODEL_CTX_WINDOWS: Record<string, number> = {
   // discount, so it must NOT inherit this window by prefix. A future
   // 'bonsai-2:27b' correctly falls through to the fallback until measured.
   'bonsai-2:9b':   65_536,
+  // bumblebee/qwen3.5-9b (llama.cpp behind llama-swap behind LiteLLM). Registered
+  // 2026-11-18 to close the SAME fail-open as bonsai-2:9b above: LiteLLM's
+  // /models declares `max_input_tokens: null` for this alias, so there is no
+  // 'catalog' row, classifyContextWindow returns 'fallback', and
+  // resolveToolResultCapBytes then leaves contextCap UNCAPPED. Two 9B models,
+  // both with the smallest nominal windows in the fleet, were the only two in it
+  // with no per-result ceiling at all.
+  //
+  // MEASURED, not assumed — needle-at-the-front sweep through LiteLLM 2026-11-18:
+  //
+  //    target    echoed prompt_tokens    needle    latency
+  //      1k               935            HIT         1.9s
+  //     16k            14,060            HIT         5.8s
+  //     48k            42,060            HIT        13.1s
+  //     64k            56,060            HIT        14.7s
+  //    140k           122,560            HIT        48.8s
+  //
+  // The needle was planted at the START of the prompt specifically to catch
+  // SILENT truncation: a backend that drops oldest-first would still answer
+  // `finish: stop` with a plausible completion while the needle vanished. It
+  // never did, and echoed prompt_tokens stayed LINEAR in input with no plateau,
+  // which is the second independent signature of a real window rather than a
+  // quiet trim. This settles the open question of whether this model was
+  // silently truncating at ~49k like the 35B on the same box — it is not. That
+  // 49,152 wall is the 35B's own `-c`, not a property of the gateway.
+  //
+  // WHY 131_072 AND NOT THE OBSERVED 122_560: 122,560 is the largest size
+  // probed, not an edge that was found — nothing in the sweep showed strain
+  // approaching it. Registering the largest successful probe would understate a
+  // verified-working window. Deliberately the OPPOSITE call to bonsai-2:9b,
+  // where 90K genuinely WAS the measured edge and 65_536 backs off from it.
+  //
+  // LATENCY IS THE REAL BOUND HERE, NOT TOKENS — 48.8s for one 122k-token prompt
+  // on a single-seat GPU. This table does not and must not express that; see
+  // config.litellm.timeoutMs. 'litellm' is not in GATEWAY_PROVIDERS, so this
+  // value only moves OUR compaction trigger and tool-result cap and can never
+  // become a hard upstream 400. If num_ctx changes upstream and LiteLLM starts
+  // declaring a real max_input_tokens, 'catalog' outranks this row automatically.
+  //
+  // SIZE-SPECIFIC ON PURPOSE, same as bonsai-2:9b: keyed to the 9b alias so the
+  // 35B on the SAME gateway — which genuinely does hard-400 at 49,152, verified
+  // 2026-11-16 — cannot inherit this window by prefix.
+  'bumblebee/qwen3.5-9b': 131_072,
+  'qwen3.5-9b':           131_072,
+  // qwen3.6-35b-a3b-heretic (Q5_K_M, llama.cpp on bumblebee AND on Optimus/WSL,
+  // both behind LiteLLM). Registered 2026-11-18 to fix a PRE-EXISTING overshoot
+  // found while registering the 9B above, and it is the dangerous direction.
+  //
+  // Before this row the id fell through to the 'qwen' CATCH-ALL at 128_000 —
+  // the family's architectural window. But this deployment serves it with
+  // `-c 49152`, and llama.cpp enforces the launch flag, not the architecture.
+  // Verified 2026-11-16: a 49,261-token request returns a clean HTTP 400
+  // (`request (49261 tokens) exceeds the available context size (49152)`), and
+  // 49,151 runs but comes back flagged `truncated: 1`. So the catch-all was
+  // telling compaction it had 2.6x the room it really has — an overshoot is a
+  // hard upstream 400, whereas undershooting only compacts a little early.
+  //
+  // WHY 49_152 AND NOT A SAFER 32K: this number is the KV cache, shared between
+  // prompt AND completion, so the usable input ceiling is lower still — reserve
+  // the enforced 16,384 max_tokens plus the 1,024 reasoning budget and real
+  // usable input is ~31.7k. That reservation belongs to the caller's own token
+  // budgeting, not here: this table's contract is "the window the backend
+  // declares", and quietly folding a completion reserve into it would make the
+  // two numbers mean different things for different rows.
+  //
+  // UNLIKE the 9B row above, this one is NOT size-keyed to one host: the same
+  // alias at the same `-c` is served from two boxes, so a shared row is correct.
+  // If either upstream raises `-c` and LiteLLM starts declaring a real
+  // max_input_tokens, the 'catalog' tier outranks this automatically.
+  'qwen3.6-35b-a3b-heretic-q5_k_m': 49_152,
 };
 
 /**
