@@ -98,6 +98,13 @@ test('both planes consult all THREE fabrication detectors', () => {
   // the sub-agent plane still inlines all three. Check each where its arms live,
   // and pin the backbone to the full predicate so dropping EITHER prose arm
   // fails (a bare /isPromissory\(/ would match the import line and prove nothing).
+  //
+  // `fakedProse` is UNCHANGED by the 2026-11-19 delivery-claim fix — see the
+  // NOTE comment pinned right above it in the source. The delivery arm lives
+  // entirely in its own OR'd `fakedDelivery` below; a turn can satisfy both at
+  // once (okWorkToolCalls and okDeliveryToolCalls are independent counters),
+  // which is harmless since only one retry ever fires and `kind` checks
+  // `fakedDelivery` first.
   assert.match(
     backbone,
     /const fakedProse\s*=\s*okWorkToolCalls === 0 && \(isPromissory\(final\) \|\| claimedDone\)/,
@@ -108,6 +115,38 @@ test('both planes consult all THREE fabrication detectors', () => {
   assert.match(SUBAGENT_COND, /isPromissory\(/, 'sub-agent: promissory arm missing');
   assert.match(SUBAGENT_COND, /claimedDone/,    'sub-agent: completion-claim arm missing');
   assert.match(SUBAGENT_COND, /fakedMedia/,     'sub-agent: fabricated-media arm missing');
+});
+
+test('the delivery-claim arm is gated on DELIVERY success, not generic work success', () => {
+  // 2026-11-19 regression guard, the bug this fix closes. Horikita (litellm ->
+  // bumblebee/qwen3.5-9b) ran a successful PDF-edit tool (okWorkToolCalls > 0),
+  // then claimed "I've sent the updated paystub" without ever calling
+  // send_document. The generic `okWorkToolCalls === 0` gate was false, so the
+  // claim was never even inspected. Assert the arm rides its OWN counter.
+  assert.match(
+    backbone, /const fakedDelivery\s*=\s*okDeliveryToolCalls === 0 && claimedDelivery/,
+    'backbone: fakedDelivery must be gated on okDeliveryToolCalls, not okWorkToolCalls',
+  );
+  assert.doesNotMatch(
+    backbone, /const fakedDelivery\s*=\s*okWorkToolCalls/,
+    'backbone: fakedDelivery must NOT ride the generic work-success counter',
+  );
+  // It still keeps the anti-roleplay clause so pure-narrative turns (0 tool
+  // calls at all) stay exempt — see the comment on `claimedDone`.
+  assert.match(
+    backbone, /const claimedDelivery\s*=\s*workToolCalls > 0 && isDeliveryClaim\(final\)/,
+    'backbone: claimedDelivery must require workToolCalls > 0',
+  );
+  assert.match(BACKBONE_COND, /fakedDelivery/, 'backbone: delivery-claim arm not reached from the gate');
+  // A gate on a counter nothing increments is permanently open. Assert the feed.
+  assert.match(
+    backbone, /const isDelivery = isDeliveryProducingTool\(name\)/,
+    'backbone: tool results are never classified as delivery-producing',
+  );
+  assert.match(
+    backbone, /if \(isDelivery\) okDeliveryToolCalls\+\+/,
+    'backbone: okDeliveryToolCalls is never incremented',
+  );
 });
 
 test('the media arm is gated on MEDIA success, not generic work success', () => {
@@ -169,9 +208,20 @@ test('the forced-retry acceptance test is a DELTA, not an absolute', () => {
     'backbone: the absolute acceptance test must be gone, not merely supplemented',
   );
   // And a retry that fabricates AGAIN must be rejected even when it did other work.
+  // Split into per-class checks since 2026-11-19 (retryRefabricatesMedia /
+  // retryRefabricatesDelivery), combined into the one gate used below.
   assert.match(
-    backbone, /const retryRefabricates = fakedMedia && isFabricatedMedia\(retryText\)/,
-    'backbone: the retry output is never re-checked for fabrication',
+    backbone, /const retryRefabricatesMedia = fakedMedia && isFabricatedMedia\(retryText\)/,
+    'backbone: the retry output is never re-checked for media fabrication',
+  );
+  assert.match(
+    backbone,
+    /const retryRefabricatesDelivery\s*=\s*fakedDelivery && retryDeliveryNewOk === 0 && isDeliveryClaim\(retryText\)/,
+    'backbone: a delivery-triggered retry that re-claims delivery without a matching tool success must be rejected',
+  );
+  assert.match(
+    backbone, /const retryRefabricates = retryRefabricatesMedia \|\| retryRefabricatesDelivery;/,
+    'backbone: both refabrication checks must feed the one acceptance gate',
   );
 });
 

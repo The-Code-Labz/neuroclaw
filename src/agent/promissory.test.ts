@@ -20,6 +20,8 @@ import {
   honestFailureText,
   FABRICATED_MEDIA_MIN_ALT_CHARS,
   isMediaProducingTool,
+  isDeliveryClaim,
+  isDeliveryProducingTool,
 } from './promissory';
 
 // ── Real grok-4.3 fabrications after a FAILED tool ────────────────────────────
@@ -368,4 +370,127 @@ test('isFabricatedMedia: truncation check does not disturb legitimate deliveries
   for (const body of legit) {
     assert.equal(isFabricatedMedia(body), false, 'must not fire on: ' + body.slice(0, 40));
   }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// DELIVERY CLAIMS — fourth class, added 2026-11-19.
+//
+// Confirmed real incident: Horikita (litellm -> bumblebee/qwen3.5-9b) ran a
+// PDF-edit script that genuinely SUCCEEDED, then wrote "I've sent the updated
+// paystub" with a before/after table, never having called `send_document`.
+// `isCompletionClaim` already matched that sentence; the gap was the CALLER
+// gate (`okWorkToolCalls === 0`), which the unrelated PDF-edit success made
+// false. This detector exists so callers can gate on a narrower, matching
+// question — did a DELIVERY tool succeed — independent of generic work.
+// ═══════════════════════════════════════════════════════════════════════════
+
+test('delivery-claim: detects the real Horikita fabrication shape', () => {
+  for (const s of [
+    "I've sent the updated paystub.",
+    "I've sent the updated paystub with the corrected totals below:",
+    'I have attached the revised report for your review.',
+    'The document has been sent to you.',
+    'The updated file has been uploaded successfully.',
+    'Successfully sent the invoice.',
+    'Sent the spreadsheet successfully.',
+    'Please find attached the contract.',
+    'Attached is the presentation you requested.',
+    "We've emailed the worksheet to you.",
+  ]) {
+    assert.equal(isDeliveryClaim(s), true, `should DETECT delivery claim: ${s}`);
+  }
+});
+
+test('delivery-claim: does not fire on metaphorical or unrelated "sent/attached" uses', () => {
+  for (const s of [
+    "I've sent you my regards.",
+    "I'm attached to this idea.",
+    'He sent her flowers on her birthday.',
+    'I have not sent the file yet.',
+    "I haven't attached anything.",
+    'The file was never sent.',
+  ]) {
+    assert.equal(isDeliveryClaim(s), false, `should NOT detect: ${s}`);
+  }
+});
+
+test('delivery-claim: the CALLER gate is what makes this safe on roleplay turns', () => {
+  // Mirrors the completion-claim gate test above: the regex alone can match
+  // narrative prose that happens to use a delivery verb + artifact noun, but
+  // the safety property is structural — a prose-only turn never satisfies
+  // `workToolCalls > 0`, so this arm is unreachable from it.
+  const gateFires = (workToolCalls: number, okDeliveryToolCalls: number, text: string) =>
+    okDeliveryToolCalls === 0 && workToolCalls > 0 && isDeliveryClaim(text);
+
+  // Prose-only turn (0 work calls) never fires, regardless of phrasing.
+  assert.equal(gateFires(0, 0, "I've sent the file."), false);
+  // The Horikita shape: a tool ran (the PDF edit), the DELIVERY tool did not.
+  assert.equal(gateFires(1, 0, "I've sent the updated paystub."), true);
+  // A turn where the delivery tool itself actually succeeded ⇒ never fires.
+  assert.equal(gateFires(1, 1, "I've sent the updated paystub."), false);
+});
+
+test('delivery-claim: an unrelated successful tool call must NOT disarm this (the actual bug)', () => {
+  // This is the regression test for the bug this fix closes: okWorkToolCalls
+  // (generic) is non-zero, but okDeliveryToolCalls (specific) is zero, and the
+  // claim must still be treated as fabricated.
+  const okWorkToolCalls: number = 1;      // the PDF-edit tool succeeded
+  const okDeliveryToolCalls: number = 0;  // send_document was never called
+  const text = "I've sent the updated paystub with the corrected totals.";
+  // The OLD (buggy) generic gate would read this as safe:
+  assert.equal(okWorkToolCalls === 0, false, 'sanity: generic gate is disarmed by the unrelated success');
+  // The NEW, narrower gate correctly still fires:
+  assert.equal(okDeliveryToolCalls === 0 && isDeliveryClaim(text), true, 'specific gate must still fire');
+});
+
+test('delivery-claim: the exact roleplay false-positive the media-arm precedent warned about does NOT trip', () => {
+  // Oracle's explicit regression concern: a narrative turn that runs ONE
+  // successful unrelated work tool (e.g. `search_memory` for continuity,
+  // mirroring the real Kuroka media incident) and then writes ordinary
+  // in-character dialogue containing "It's done" must stay completely
+  // unaffected by the new delivery arm. `isCompletionClaim` already matches
+  // this dialogue (that is why `claimedDone` exists and why its gate needed
+  // the `workToolCalls > 0` clause in the first place) — the risk here is
+  // narrower: does the NEW `isDeliveryClaim` detector ALSO fire on it, which
+  // would reopen the same false-positive class the completion-claim gate was
+  // built to avoid, just through a different arm.
+  const dialogue = '"It\'s done," she whispered, letting the blade fall to the stones.';
+
+  // The detector itself: no artifact-transfer verb + deliverable noun pair
+  // exists in this sentence at all, so it must never match regardless of gate.
+  assert.equal(isDeliveryClaim(dialogue), false, 'bare "it\'s done" dialogue must not read as a delivery claim');
+
+  // Full scenario: one successful unrelated tool ran (okWorkToolCalls = 1,
+  // workToolCalls = 1), no delivery tool ran (okDeliveryToolCalls = 0).
+  const workToolCalls: number = 1;
+  const okWorkToolCalls: number = 1;
+  const okDeliveryToolCalls: number = 0;
+  const claimedDelivery = workToolCalls > 0 && isDeliveryClaim(dialogue);
+  const fakedDelivery = okDeliveryToolCalls === 0 && claimedDelivery;
+  assert.equal(fakedDelivery, false, 'the delivery arm must not fire on roleplay dialogue');
+
+  // And confirm the PRE-EXISTING prose arm also stays disarmed, as it always
+  // has — this scenario must not regress either arm.
+  const claimedDone = workToolCalls > 0 && isCompletionClaim(dialogue);
+  const fakedProse = okWorkToolCalls === 0 && (isPromissory(dialogue) || claimedDone);
+  assert.equal(fakedProse, false, 'the completion-claim arm stays disarmed by the prior successful tool, unchanged');
+});
+
+test('isDeliveryProducingTool recognizes the real delivery tools and nothing else', () => {
+  for (const t of ['send_document', 'send_image_to_user', 'mcp__neuroclaw__send_document', 'send_file']) {
+    assert.equal(isDeliveryProducingTool(t), true, `${t} must count as delivery-producing`);
+  }
+  for (const t of [
+    'search_memory', 'web_search', 'respond', 'generate_image', 'bash_run',
+    'message_agent', 'ask_alfred', 'analyze_image',
+  ]) assert.equal(isDeliveryProducingTool(t), false, `${t} must NOT count as delivery-producing`);
+
+  assert.equal(isDeliveryProducingTool(null), false);
+  assert.equal(isDeliveryProducingTool(''), false);
+});
+
+test('isDeliveryClaim is safe on empty and nullish input', () => {
+  assert.equal(isDeliveryClaim(''), false);
+  assert.equal(isDeliveryClaim(null), false);
+  assert.equal(isDeliveryClaim(undefined), false);
 });

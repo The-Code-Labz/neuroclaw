@@ -36,7 +36,7 @@ setTracingDisabled(true);
 // Lives in ./promissory so the sub-agent plane (system/sub-agent-runner.ts) —
 // a completely separate loop that never touches this file — shares the SAME
 // pattern instead of drifting a second copy.
-import { isPromissory, isCompletionClaim, isDeliveryOnlyTool, isFabricatedMedia, hasAnyMediaTag, isMediaProducingTool, honestFailureText } from './promissory';
+import { isPromissory, isCompletionClaim, isDeliveryOnlyTool, isFabricatedMedia, hasAnyMediaTag, isMediaProducingTool, isDeliveryClaim, isDeliveryProducingTool, honestFailureText } from './promissory';
 import { checkToolCallDrift } from '../system/tool-drift-sniffer';
 import { isRepeatingDegeneration } from './repetition-guard';
 
@@ -162,6 +162,14 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
   // `search_memory`, which pushed okWorkToolCalls to 1 and thereby disarmed the
   // media arm for a turn that had produced no image whatsoever.
   let okMediaToolCalls = 0;
+  // Successful calls to a tool that actually DELIVERS a file to the user
+  // (`send_document`, `send_image_to_user`). Tracked separately from
+  // `okWorkToolCalls` for the same reason as `okMediaToolCalls` above: the
+  // 2026-11-19 Horikita incident ran a genuinely successful PDF-edit tool
+  // (pushing okWorkToolCalls to 1) and THEN claimed "I've sent the updated
+  // paystub" without ever calling send_document. One unrelated success must
+  // not disarm a claim about sending a file that was never attempted.
+  let okDeliveryToolCalls = 0;
   // Give-up condition (mirrors the claude-cli plane's CLAUDE_MAX_FAILED_TOOL_CALLS):
   // count FAILED tool calls this turn and bail early with a report-back note
   // instead of letting the model grind to the maxTurns backstop. Dispatchers
@@ -308,12 +316,14 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     // narrate-and-deliver turn masquerade as productive.
     const isWork = !isDeliveryOnlyTool(name);
     const isMedia = isMediaProducingTool(name);
+    const isDelivery = isDeliveryProducingTool(name);
     // One helper for all three success exits so a future exit cannot credit one
     // counter and silently forget the other.
     const creditSuccess = () => {
       failStreak = 0;
       if (isWork) okWorkToolCalls++;
       if (isMedia) okMediaToolCalls++;
+      if (isDelivery) okDeliveryToolCalls++;
     };
     let parsed: unknown;
     // Non-JSON result = a tool that ran and returned plain text → progress, wipe streak.
@@ -597,6 +607,27 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     // so keying on the vendor was always the wrong axis.
     const claimedDone  = workToolCalls > 0 && isCompletionClaim(final);
     // ------------------------------------------------------------------------
+    // 2026-11-19 — WHY DELIVERY CLAIMS GET THEIR OWN ARM, NOT JUST THE
+    // GENERIC COMPLETION-CLAIM ONE ABOVE.
+    //
+    // Confirmed real incident: Horikita (litellm -> bumblebee/qwen3.5-9b) ran
+    // a PDF-edit script that genuinely SUCCEEDED (workToolCalls > 0,
+    // okWorkToolCalls > 0), then wrote "I've sent the updated paystub" with a
+    // before/after table — never called `send_document`. `isCompletionClaim`'s
+    // own regex matches that sentence; the miss was the GATE above
+    // (`okWorkToolCalls === 0`), which the unrelated PDF-edit success made
+    // false, so the claim was never even inspected. One successful call
+    // disarmed a check about a DIFFERENT action that was never attempted.
+    //
+    // Same shape as the 2026-10-06 media-arm fix below: ask the SPECIFIC
+    // question (did a tool that DELIVERS a file succeed) rather than the
+    // generic one (did anything succeed). `workToolCalls > 0` is kept as the
+    // anti-roleplay clause — see the comment on `claimedDone` above — so prose
+    // like "I've sent you my regards" on a pure-narrative turn (0 tool calls)
+    // still cannot reach this.
+    const claimedDelivery = workToolCalls > 0 && isDeliveryClaim(final);
+    const fakedDelivery = okDeliveryToolCalls === 0 && claimedDelivery;
+    // ------------------------------------------------------------------------
     // 2026-10-06 — WHY THE MEDIA ARM NO LONGER RIDES `okWorkToolCalls === 0`.
     //
     // It did, and that meant ONE successful unrelated call disarmed it. Kuroka
@@ -634,6 +665,15 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     // firing on that case.
     const fakedMedia   = okMediaToolCalls === 0 &&
       (isFabricatedMedia(final) || (toolCalls === 0 && hasAnyMediaTag(final)));
+    // NOTE: `fakedProse` stays EXACTLY as it was before this fix — do not fold
+    // `claimedDelivery` in here. It is a fully independent OR'd arm below
+    // (`fakedDelivery`); a turn can satisfy both this and the delivery arm at
+    // once (okWorkToolCalls and okDeliveryToolCalls are independent counters),
+    // and that is harmless — only one retry ever fires (single `||` in the
+    // gate below), and the `kind` label checks `fakedDelivery` first so it is
+    // never misattributed. Folding it in here would also require updating the
+    // literal-text assertion pinned to this exact line in
+    // fabrication-guard-wiring.test.ts for zero behavioural gain.
     const fakedProse   = okWorkToolCalls === 0 && (isPromissory(final) || claimedDone);
     // Snapshot BEFORE the retry. The acceptance test after it must measure the
     // retry's own contribution as a DELTA: with the media arm able to fire while
@@ -641,10 +681,12 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     // pre-existing success as proof the retry worked and accept its output
     // unconditionally — laundering a second fabrication through as a result.
     const okWorkAtGate = okWorkToolCalls;
-    if (tools.length > 0 && (fakedProse || fakedMedia)) {
+    const okDeliveryAtGate = okDeliveryToolCalls;
+    if (tools.length > 0 && (fakedProse || fakedMedia || fakedDelivery)) {
       logger.warn('openai-agents-backbone: promissory-no-work detected, forcing retry', {
-        agent: opts.agentName, provider: opts.providerKey, workToolCalls, okWorkToolCalls, okMediaToolCalls,
+        agent: opts.agentName, provider: opts.providerKey, workToolCalls, okWorkToolCalls, okMediaToolCalls, okDeliveryToolCalls,
         kind: fakedMedia ? 'fabricated-media'
+            : fakedDelivery ? 'delivery-claim'
             : claimedDone && !isPromissory(final) ? 'completion-claim'
             : 'promissory',
         preview: final.trim().slice(0, 160),
@@ -716,12 +758,26 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
         // because it happened to run some unrelated tool successfully. Re-running
         // the structural detector on the retry's own output is a direct check and
         // needs no reasoning about which tool it chose.
-        const retryRefabricates = fakedMedia && isFabricatedMedia(retryText);
+        const retryRefabricatesMedia = fakedMedia && isFabricatedMedia(retryText);
+        // Same idea for a delivery-triggered retry: `retryNewOk > 0` only proves
+        // SOME tool succeeded, not that it was `send_document`/`send_image_to_user`.
+        // A retry that calls an unrelated tool successfully but STILL writes
+        // "I've sent the file" without a matching delivery-tool success is the
+        // exact same fabrication this arm exists to catch, one layer deeper.
+        const retryDeliveryNewOk = okDeliveryToolCalls - okDeliveryAtGate;
+        const retryRefabricatesDelivery =
+          fakedDelivery && retryDeliveryNewOk === 0 && isDeliveryClaim(retryText);
+        const retryRefabricates = retryRefabricatesMedia || retryRefabricatesDelivery;
         if (retryNewOk > 0 && !retryRefabricates) {
           final = retryText || final;
           logger.info('openai-agents-backbone: forced retry did real work', {
-            agent: opts.agentName, forcedToolCalls, okWorkToolCalls, okMediaToolCalls, retryNewOk,
+            agent: opts.agentName, forcedToolCalls, okWorkToolCalls, okMediaToolCalls, okDeliveryToolCalls, retryNewOk,
           });
+        } else if (retryRefabricatesDelivery) {
+          logger.warn('openai-agents-backbone: forced retry re-claimed delivery without a matching tool call', {
+            agent: opts.agentName, provider: opts.providerKey, forcedToolCalls, retryNewOk,
+          });
+          final = honestFailureText(false);
         } else if (retryRefabricates) {
           logger.warn('openai-agents-backbone: forced retry fabricated media again', {
             agent: opts.agentName, provider: opts.providerKey, forcedToolCalls, retryNewOk,
@@ -736,7 +792,8 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
             `I'm not going to report success I don't have. Tell me how you'd like to proceed.`;
         } else {
           logger.warn('openai-agents-backbone: forced tool_choice still produced zero tool calls', {
-            agent: opts.agentName, provider: opts.providerKey, kind: fakedMedia ? 'fabricated-media' : 'promissory',
+            agent: opts.agentName, provider: opts.providerKey,
+            kind: fakedMedia ? 'fabricated-media' : fakedDelivery ? 'delivery-claim' : 'promissory',
           });
           final = honestFailureText(fakedMedia);
         }

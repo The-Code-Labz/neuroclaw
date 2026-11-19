@@ -239,6 +239,104 @@ export function isCompletionClaim(text: string | null | undefined): boolean {
 }
 
 // ---------------------------------------------------------------------------
+// DELIVERY CLAIMS — a narrower sibling of the completion claim, gated
+// DIFFERENTLY on purpose. Added 2026-11-19.
+//
+// CONFIRMED REAL INCIDENT (Horikita, litellm -> bumblebee/qwen3.5-9b): a turn
+// ran a PDF-editing script that genuinely succeeded (okWorkToolCalls > 0), and
+// in the SAME turn the model wrote "I've sent the updated paystub" with a
+// before/after table, having never called `send_document`. Caught only because
+// the user asked "did you even call the send file to user tool" and the agent
+// admitted it two turns later.
+//
+// `isCompletionClaim`'s OWN regex already matches "I've sent…" — the miss was
+// never the pattern, it was the GATE. `okWorkToolCalls === 0` asks "did
+// anything succeed this turn", which the PDF edit satisfies, so the completion
+// arm's gate (`workToolCalls > 0 && okWorkToolCalls === 0`) was false and the
+// claim was never even inspected — one unrelated success disarmed a check
+// about a COMPLETELY DIFFERENT action (sending that file) that was never
+// attempted at all.
+//
+// The fix is the same shape as the 2026-10-06 media-arm fix above: stop
+// asking the generic "did anything happen" question and ask the SPECIFIC one
+// — did a tool that actually DELIVERS a file to the user succeed THIS TURN.
+// Callers must gate this on `okDeliveryToolCalls === 0`, not `okWorkToolCalls`.
+//
+// SCOPE, deliberately narrow: this covers the confirmed shape — claiming a
+// file was sent/attached/uploaded/delivered/emailed to the user — because that
+// is the one with a real incident and a real matching tool (`send_document`,
+// `send_image_to_user`). Generalizing to every completion verb (e.g. "saved to
+// the vault", "published") would require matching each to ITS OWN delivery
+// tool, which does not exist generically yet and would multiply false-positive
+// surface across every agent in this shared file for no measured incident.
+// Add those narrowly, incident-by-incident, the same way this file always has.
+
+/** Past-tense verbs that specifically claim a file reached the USER. */
+const DELIVERY_VERB_PAST = '(?:sent|attached|uploaded|delivered|emailed)';
+
+/**
+ * Nouns that make a delivery verb concrete rather than metaphorical ("I've
+ * sent you my regards" must not match). Deliberately file/document/image
+ * shaped — the two real delivery tools (`send_document`, `send_image_to_user`)
+ * only ever move one of these.
+ */
+const DELIVERY_ARTIFACT_NOUN =
+  '(?:file|document|doc|pdf|image|picture|photo|report|spreadsheet|attachment|' +
+  'invoice|pay\\s*stub|contract|worksheet|presentation|slide\\s*deck|zip|archive|' +
+  'csv|xlsx?|docx?)';
+
+export const DELIVERY_CLAIM_RE = new RegExp(
+  '(?:' +
+    // "I've sent the updated paystub", "we have now uploaded the file"
+    `\\b(?:i'?ve|i have|we'?ve|we have)\\s+(?:now\\s+|just\\s+|already\\s+|successfully\\s+|finally\\s+)*` +
+      `${DELIVERY_VERB_PAST}\\b[^.!?\\n]{0,40}\\b${DELIVERY_ARTIFACT_NOUN}\\b` +
+    '|' +
+    // "the updated paystub has been sent"  (artifact BEFORE the verb)
+    `\\b${DELIVERY_ARTIFACT_NOUN}\\b[^.!?\\n]{0,60}\\b(?:has|have|had)\\s+been\\s+${DELIVERY_VERB_PAST}\\b` +
+    '|' +
+    // "has been sent the updated file"     (artifact AFTER the verb)
+    `\\b(?:has|have|had)\\s+been\\s+${DELIVERY_VERB_PAST}\\b[^.!?\\n]{0,40}\\b${DELIVERY_ARTIFACT_NOUN}\\b` +
+    '|' +
+    // "successfully sent the file" / "sent the file successfully"
+    `\\bsuccessfully\\s+${DELIVERY_VERB_PAST}\\b[^.!?\\n]{0,40}\\b${DELIVERY_ARTIFACT_NOUN}\\b` +
+    '|' +
+    `\\b${DELIVERY_VERB_PAST}\\b[^.!?\\n]{0,40}\\b${DELIVERY_ARTIFACT_NOUN}\\b[^.!?\\n]{0,20}\\bsuccessfully\\b` +
+    '|' +
+    // "please find attached", "attached is the report"
+    `\\b(?:please\\s+)?find\\s+attached\\b` +
+    '|' +
+    `\\battached\\s+(?:is|are|you'?ll find|below is)\\b` +
+  ')',
+  'i',
+);
+
+/**
+ * True when `text` claims a file reached the user via a specific delivery
+ * action (sent/attached/uploaded/delivered/emailed). Callers must require
+ * `okDeliveryToolCalls === 0` — NOT the generic `okWorkToolCalls === 0` — see
+ * the gating note above: an unrelated successful tool call must not disarm a
+ * claim about a DIFFERENT action that was never attempted.
+ */
+export function isDeliveryClaim(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return DELIVERY_CLAIM_RE.test(text);
+}
+
+/**
+ * True when a successful call to `tool` means a file was actually DELIVERED to
+ * the user (as opposed to merely produced/edited). Broad prefix match rather
+ * than an enumerated allowlist — same reasoning as `isMediaProducingTool`:
+ * every real delivery tool in the registry is named `send_<noun>`
+ * (`send_document`, `send_image_to_user`), and over-matching a future
+ * `send_*` tool is the safe direction.
+ */
+export function isDeliveryProducingTool(tool: string | null | undefined): boolean {
+  if (!tool) return false;
+  const base = tool.replace(/^mcp__.*?__/, '');
+  return /^send_/i.test(base);
+}
+
+// ---------------------------------------------------------------------------
 // FABRICATED MEDIA — the third fabrication class, and the only one that is
 // STRUCTURAL rather than linguistic.
 //
