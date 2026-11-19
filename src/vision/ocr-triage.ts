@@ -214,8 +214,13 @@ export async function triageImage(url: string): Promise<TriageResult | null> {
   if (!py) return null;
 
   // Take a slot BEFORE doing any work. Shadow drops on contention (it is a
-  // sample); route waits, bounded by the same ceiling as the OCR call itself.
-  const gotSlot = t.mode === 'route' ? await acquire(t.timeoutMs) : tryAcquire();
+  // sample); route waits, bounded by its OWN budget.
+  //
+  // This used to pass t.timeoutMs — the SIGKILL ceiling for the classify
+  // process. One knob governed two unrelated budgets, so raising the ceiling to
+  // fit a large image also lengthened every queue wait behind it. Use
+  // queueWaitMs; see the config comment for the measurement that split them.
+  const gotSlot = t.mode === 'route' ? await acquire(t.queueWaitMs) : tryAcquire();
   if (!gotSlot) {
     logger.debug('ocr-triage: no slot, skipping', { mode: t.mode, active });
     return null;

@@ -1831,15 +1831,47 @@ export const config = {
         // onnxruntime session threads. 2 = 1.2x fan-out; the default -1 in
         // RapidOCR's config.yaml means "all cores" and measured 5.0x.
         threads:  parseInt(process.env.VISION_TRIAGE_THREADS ?? '2', 10),
-        // Hard ceiling on the python side. Cold start (interpreter + model
-        // load) is ~840 ms, warm inference ~1.1 s at 2 threads, so 8 s leaves
-        // generous headroom for a large image without ever wedging the path.
         // Max simultaneous classify processes. Each peaks at ~403 MB RSS and
         // holds `threads` onnxruntime threads, and describeImages() fans out
         // with Promise.all — so this is the only thing standing between a
         // 10-attachment message and 4 GB of concurrent python.
         maxConcurrent:  parseInt(process.env.VISION_TRIAGE_MAX_CONCURRENT ?? '2', 10),
-        timeoutMs:      parseInt(process.env.VISION_TRIAGE_TIMEOUT_MS ?? '8000', 10),
+        // Hard SIGKILL ceiling on the python process.
+        //
+        // Was 8000, derived from "warm inference ~1.1 s at 2 threads". That
+        // figure is real but was measured on a SMALL image; it does not
+        // generalise. Re-measured 2026-11-19 on 8 real avatar-sized uploads
+        // (~1448x1086), 2 threads, host load 0.22 — i.e. the best case:
+        //     4759  5068  6413  7353  7544  7573  7775  8549 ms
+        // One of eight ALREADY exceeded the old 8 s ceiling on an idle box, and
+        // maxConcurrent=2 means two of these run against each other in
+        // production, so the real distribution is worse than this one. A
+        // SIGKILL here is not a cheap miss: triage fails OPEN, so the caller
+        // pays the full ceiling in latency AND loses the routing decision.
+        // 15 s covers the measured idle max plus contention headroom without
+        // being unbounded.
+        //
+        // NOTE this is deliberately NOT the queue-wait budget — see
+        // queueWaitMs below. Those were the same knob until 2026-11-19.
+        timeoutMs:      parseInt(process.env.VISION_TRIAGE_TIMEOUT_MS ?? '15000', 10),
+        // How long a route-mode call waits for a concurrency slot.
+        //
+        // Split out of timeoutMs, which governed BOTH the slot wait and the
+        // SIGKILL ceiling ("route waits, bounded by the same ceiling as the OCR
+        // call itself"). Coupling them means raising the process ceiling to fit
+        // a large image silently raises the queue budget by the same amount, so
+        // a 10-attachment message degrades twice over from one edit. They are
+        // unrelated budgets and must be set independently.
+        //
+        // 8000 preserves the previous effective value exactly, so splitting the
+        // knob is not itself a behaviour change. It is also about one classify
+        // duration, which is the right shape: an image should be willing to
+        // wait behind roughly ONE job ahead of it, not a queue of them.
+        //
+        // Route-mode worst case is therefore queueWaitMs + fetchTimeoutMs +
+        // timeoutMs = 28 s, all of it fail-open to cloud. That total is the
+        // reason to keep this value tight rather than track timeoutMs upward.
+        queueWaitMs:    parseInt(process.env.VISION_TRIAGE_QUEUE_WAIT_MS ?? '8000', 10),
         fetchTimeoutMs: parseInt(process.env.VISION_TRIAGE_FETCH_TIMEOUT_MS ?? '5000', 10),
       },
       // Privacy gate — decides whether an image may leave the building AT ALL.
@@ -1955,6 +1987,29 @@ export const config = {
         // probability check and by nothing else), and lowering it vetoes more
         // art for no gain. A 4% false veto on artwork is the right side of that
         // trade; track it in telemetry rather than dialing it out.
+        //
+        // SECOND CORRECTION, same day, on a wider sample -- and it REFUTES the
+        // "asymmetric threshold on the de-escalated path" idea outright. Keep
+        // this note: the idea is otherwise very plausible and will be proposed
+        // again. Re-measured over 45 real avatars through the live gate:
+        //     drawn, de-escalated (n=19) min 0.036 / p50 0.093 / p90 0.222
+        //                                max 0.454  -- and a second avatar at
+        //                                0.504 with choice='sensitive'
+        // Both maxima reproduce EXACTLY on repeated solo runs (0.4526, 0.5037),
+        // so they are deterministic model output, not contention noise.
+        //
+        // That max of 0.454 sits ABOVE the lowest measured photograph (0.392).
+        // The drawn and photographic probability distributions therefore
+        // OVERLAP, and no single cut can separate them -- so tightening the
+        // threshold for de-escalated images (0.21 was the candidate) buys no
+        // separation and costs 3/19 = 16% MORE false vetoes on art. The earlier
+        // "drawn tops out at 0.182" reading came from 4 samples and is wrong.
+        //
+        // The honest state: the photographic side rests on 11 images and cannot
+        // currently be widened -- 30 picsum photos yielded ZERO face-positive
+        // rows, so random stock photography is not a usable negative class for
+        // a FACE-conditioned threshold. Any future move here needs a real
+        // face-photo set first, not a bigger pile of landscapes.
         probMax: parseFloat(process.env.VISION_GATE_PROB_MAX ?? '0.25'),
         // ── Drawn-vs-photographic de-escalation of the FACE veto ───────────
         // YuNet reports a face; it cannot say whether that face is a PERSON or
