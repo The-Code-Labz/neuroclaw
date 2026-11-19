@@ -118,6 +118,7 @@
     "test:mindmap-layout": "tsx --test src/dashboard/v2/src/memory/mindmap-layout.test.ts",
     "test:skill-forge-gate": "tsx --test src/system/skill-forge-gate.test.ts",
     "test:embed-space-migration": "tsx --test src/memory/embed-space-migration.test.ts",
+    "test:kev-memtype": "tsx --test src/memory/kev-type-classifier.test.ts src/memory/cognition/judge-probability.test.ts",
     "test:embed-size-budget": "tsx --test src/memory/embed-size-budget.test.ts"
   },
   "dependencies": {

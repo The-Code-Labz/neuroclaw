@@ -25,8 +25,12 @@ import { kevBody } from './systemone-kev';
 import { d1Body } from './systemone-d1';
 import {
   BackendExhaustedError, ContractError, TransportError,
-  type JudgeBackend, type JudgeResult, type JudgeSpec,
+  type AnswerValue, type JudgeBackend, type JudgeResult, type JudgeSpec,
 } from './types';
+// The margin definition is cross-validated and lives in exactly one module.
+// Reimplementing it here is how two call sites end up gating on slightly
+// different statistics and only one of them is the validated one.
+import { computeMargin } from '../../system/kev4b-client';
 
 // ── C6a/C6b: host allow-list ─────────────────────────────────────────────────
 
@@ -194,24 +198,69 @@ export class SystemOneBackend implements JudgeBackend {
   }
 }
 
-/** answers.{id}.{choice|score, probabilities, confidence} + usage (§2.1). */
-function normalizeAnswers(parsed: unknown): JudgeResult {
+/**
+ * answers.{id}.{choice|score, probabilities, confidence} + usage (§2.1).
+ *
+ * Exported for test: the bug this function carried (probability always
+ * `undefined`) survived a green suite because the fixture asserted a response
+ * shape neither backend produces. Pinning it needs the REAL captured payloads
+ * run through this exact function, not through a hand-built fixture.
+ */
+export function normalizeAnswers(parsed: unknown): JudgeResult {
   const answers = (parsed as Record<string, unknown>)?.answers as Record<string, Record<string, unknown>> | undefined;
   if (!answers || typeof answers !== 'object') {
     throw new ContractError('judge response missing answers object');
   }
   const out: JudgeResult['answers'] = {};
   for (const [id, a] of Object.entries(answers)) {
+    const p = probabilityFields(a.probabilities);
     if (a.choice !== undefined) {
-      out[id] = { value: String(a.choice), probability: num(a.probabilities), confidence: num(a.confidence) };
+      out[id] = { value: String(a.choice), ...p, confidence: num(a.confidence) };
     } else if (a.score !== undefined) {
-      out[id] = { value: num(a.score) ?? 0, probability: num(a.probabilities), confidence: num(a.confidence) };
+      out[id] = { value: num(a.score) ?? 0, ...p, confidence: num(a.confidence) };
     } else {
       throw new ContractError(`judge answer ${id} had neither choice nor score`);
     }
   }
   if (!Object.keys(out).length) throw new ContractError('judge response had zero answers');
   return { answers: out };
+}
+
+/**
+ * Derive {probability, probabilities, margin} from the raw `probabilities` field.
+ *
+ * This replaces `num(a.probabilities)`. Both live backends return an OBJECT —
+ * verified 2026-11-19 against the Kev pool and the d1 node — so `parseFloat` of
+ * it was NaN, `probability` was `undefined` on every answer, and every armed
+ * mutation compared `0 >= threshold` forever. The module's own test fixture
+ * asserted a scalar (`probabilities: 0.91`), a shape NEITHER backend produces,
+ * which is why the suite stayed green over a gate that could not fire.
+ *
+ * A scalar is still accepted rather than rejected: a future dialect reporting
+ * just the top probability should degrade to "no margin available" — which the
+ * armed gate reads as not-decisive — instead of throwing a ContractError and
+ * being misfiled as a backend fault by the circuit breaker.
+ */
+function probabilityFields(raw: unknown): Pick<AnswerValue, 'probability' | 'probabilities' | 'margin'> {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const vec: Record<string, number> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      const n = num(v);
+      if (n !== undefined) vec[k] = n;
+    }
+    const values = Object.values(vec).sort((x, y) => y - x);
+    return {
+      probabilities: vec,
+      probability:   values.length ? values[0] : undefined,
+      // Reuses the client's exported arithmetic — the cross-validated definition
+      // lives in exactly one place. Returns null for <2 entries; mapped to
+      // undefined so "no separation measurable" and "0.0 separation" stay
+      // distinguishable at the gate.
+      margin:        computeMargin(vec) ?? undefined,
+    };
+  }
+  // Scalar (or absent): a top probability with no vector, so no margin exists.
+  return { probability: num(raw), probabilities: undefined, margin: undefined };
 }
 
 function num(v: unknown): number | undefined {

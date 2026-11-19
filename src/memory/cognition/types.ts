@@ -47,7 +47,32 @@ export interface JudgeSpec {
 
 export interface AnswerValue {
   value: string | number;
+  /**
+   * The TOP probability. Was previously `parseFloat(String(probabilities))` —
+   * but BOTH backends return `probabilities` as an OBJECT (the full vector), so
+   * that produced NaN and this field was `undefined` on every answer ever
+   * normalized. Every armed mutation gated on `(probability ?? 0) >= threshold`,
+   * i.e. `0 >= 0.8`, so five of the worker's six mutations could not fire at any
+   * configured threshold. Verified live 2026-11-19 against both dialects.
+   */
   probability?: number;
+  /** Full vector as returned, keyed by choice. Absent for `score` answers. */
+  probabilities?: Record<string, number>;
+  /**
+   * top - runner_up over the vector. THIS is what armed mutations gate on.
+   *
+   * Not `confidence`, and not `probability`: the endpoint's own `confidence` is
+   * top minus the MEAN of the rest, which overstates separation exactly when the
+   * runner-up is concentrated, and a top probability alone says nothing about
+   * separation once there are more than a couple of options. Cross-validated on
+   * two datasets — src/system/kev4b-client.ts owns that arithmetic and is reused
+   * here rather than reimplemented.
+   *
+   * Absent when the vector has fewer than two finite entries: one option is not
+   * a decision, and it is where the endpoint's own formula divides by n-1 = 0.
+   */
+  margin?: number;
+  /** The endpoint's own figure. Telemetry only — never gate on this. */
   confidence?: number;
 }
 

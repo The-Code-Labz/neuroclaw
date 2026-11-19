@@ -277,9 +277,31 @@ test('premise source: the bare unvalidated cast is gone', () => {
     /clampLocalExtractType\(\s*\n?\s*normalizeExtractedType\(parsed\.type\)/,
     'the clamp must be fed the VALIDATED type, never the raw model answer',
   );
+  // RETARGETED AGAIN 2026-11-19, and again not relaxed. A third link now sits
+  // between the clamp and the assignment: the Kev-4B margin-gated second opinion
+  // (kev-type-classifier.ts). The chain is validate -> clamp -> second opinion ->
+  // assign, and every link is pinned rather than only the last. Asserting just
+  // `type: kevType.type` would be exactly the weakening the note above warns
+  // about: it passes even if the classifier were handed the raw `parsed.type`.
   assert.match(
-    extractorSrc, /type:\s+typeClamp\.type/,
-    'the construction site must take its type from the validated+clamped chain',
+    extractorSrc,
+    /classifyMemoryType\(\s*\n?\s*typeClamp\.type/,
+    'the Kev second opinion must be fed the VALIDATED+CLAMPED type, never the raw model answer',
+  );
+  assert.match(
+    extractorSrc, /type:\s+kevType\.type/,
+    'the construction site must take its type from the END of the validated chain',
+  );
+  // "Validated" now also has to mean "could not have been promoted". The
+  // exhaustive 25-pair proof lives in kev-type-classifier.test.ts; this pins the
+  // refusal itself, because this file is where the "nothing reaches the store
+  // unvalidated" property is kept and a second opinion that can raise permanence
+  // would reopen the hole the row quoted at the top of this file came through.
+  assert.ok(
+    /permanenceRank\(kevType\)\s*>\s*permanenceRank\(extractorType\)/
+      .test(readFileSync(join(SRC_DIR, 'kev-type-classifier.ts'), 'utf8')),
+    'the permanence-raising refusal is gone from the classifier — the second ' +
+    'opinion could now mint a decay-exempt row the extractor never chose',
   );
 });
 

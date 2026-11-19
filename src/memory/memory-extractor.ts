@@ -9,6 +9,7 @@ import { searchMemoryIndex } from './memory-service';
 import { repairTruncatedJson } from '../utils/json-repair';
 import { isIncompleteTurnText, demoteIncompleteTurnMemory } from './incomplete-turn';
 import { clampLocalExtractType } from './local-extract-clamp';
+import { classifyMemoryType } from './kev-type-classifier';
 
 // LLM-backed memory extractor. Reads a recent (user, assistant) exchange and
 // classifies it into a structured memory candidate. Returns null when the
@@ -841,8 +842,27 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
     });
   }
 
+  // Then a margin-gated SECOND OPINION from Kev-4B, which — unlike the extractor
+  // — returns a probability vector and can therefore say "I am not sure" about
+  // the one field whose mistakes are permanent. See kev-type-classifier.ts.
+  //
+  // Runs AFTER the clamp so it judges against the type that would actually be
+  // stored, and BEFORE the incomplete-turn guard below so that guard still has
+  // the last word. Ordering is safe in any case: all three of these stages can
+  // only move a claim toward FASTER decay, never slower.
+  //
+  // Never throws and never raises permanence. Disabled, unreachable, over
+  // budget, indecisive or permanence-raising all return `typeClamp.type`
+  // unchanged, so a GPU outage costs latency and nothing else.
+  const kevType = await classifyMemoryType(
+    typeClamp.type,
+    String(parsed.title ?? ''),
+    String(parsed.summary ?? ''),
+    { agent_id: input.agent_id },
+  );
+
   const memory: ExtractedMemory = {
-    type:           typeClamp.type,
+    type:           kevType.type,
     title:          String(parsed.title).slice(0, 120),
     summary:        String(parsed.summary ?? '').slice(0, 600),
     content:        String(parsed.content ?? parsed.summary ?? '').slice(0, 4000),

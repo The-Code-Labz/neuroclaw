@@ -426,20 +426,58 @@ export function buildJudgeSpec(
   return null;
 }
 
-/** C4: keep only the decision values + probabilities — never echo prose. */
-function stripAnswersToVerdict(verdict: JudgeResult): Record<string, unknown> {
+/**
+ * C4: keep only the decision values + probabilities — never echo prose.
+ * Exported for test: the shadow corpus is the only basis on which the arming
+ * threshold can ever be derived, so "it records the statistic the gate reads"
+ * is a claim worth pinning rather than assuming.
+ */
+export function stripAnswersToVerdict(verdict: JudgeResult): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [id, a] of Object.entries(verdict.answers)) {
-    out[id] = { value: a.value, probability: a.probability, confidence: a.confidence };
+    // `margin` is included because it is what the arming gate reads: a shadow
+    // corpus recording only the figures the gate ignores cannot be used to
+    // derive the threshold it will eventually be armed with. Still values and
+    // numbers only — never the prose that produced them (C4).
+    out[id] = { value: a.value, probability: a.probability, margin: a.margin, confidence: a.confidence };
   }
   return out;
 }
 
 // ── Armed application (§4.4) ─────────────────────────────────────────────────
 
-function probAtLeast(verdict: JudgeResult, id: string, value: string, threshold: number): boolean {
+/**
+ * Does this answer clear the arming bar?
+ *
+ * Gates on MARGIN (top - runner_up), not on the top probability and not on the
+ * endpoint's `confidence`. Two reasons, and the first is a live hazard:
+ *
+ * 1. `probability` was `undefined` on every answer until the normalizer was
+ *    fixed (see AnswerValue.probability), so this predicate was constant-false
+ *    and five of the six armed mutations below could not fire at any threshold.
+ *    Fixing the normalizer ALONE would therefore have silently activated all of
+ *    them — on a statistic nobody validated. Moving the gate to `margin` in the
+ *    same change is what keeps that activation deliberate.
+ *
+ * 2. `margin` is the cross-validated statistic (src/system/kev4b-client.ts).
+ *    `confidence` is top minus the MEAN of the rest, which overstates separation
+ *    exactly when the runner-up is concentrated.
+ *
+ * Absent margin (scalar dialect, or a single-option vector) is NOT decisive.
+ * "No separation measurable" must not read as "maximally separated".
+ *
+ * CALIBRATION IS STILL OPEN, and `extraction_judge`'s options still overlap —
+ * a row that is already procedural AND a genuine standing rule makes both
+ * `correct` and `should_be_procedural` true, and the endpoint picked the latter
+ * at 0.74, which in armed mode writes MORE permanence into a system whose
+ * problem is permanence. Re-pose those options as mutually exclusive and derive
+ * a threshold from the shadow corpus before arming extraction.
+ */
+export function probAtLeast(verdict: JudgeResult, id: string, value: string, threshold: number): boolean {
   const a = verdict.answers[id];
-  return !!a && String(a.value) === value && (a.probability ?? 0) >= threshold;
+  if (!a || String(a.value) !== value) return false;
+  if (a.margin === undefined) return false;
+  return a.margin >= threshold;
 }
 
 async function applyArmedVerdict(
