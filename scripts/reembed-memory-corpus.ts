@@ -3,7 +3,7 @@
  *
  *   tsx scripts/reembed-memory-corpus.ts --status
  *   tsx scripts/reembed-memory-corpus.ts --limit 200        # small canary
- *   tsx scripts/reembed-memory-corpus.ts                    # full run (~5h)
+ *   tsx scripts/reembed-memory-corpus.ts                    # full run (~12-16h)
  *
  * Writes ONLY embedding_shadow / embedding_shadow_source. `embedding` stays
  * authoritative the whole time, so retrieval is never served from a half-
@@ -12,22 +12,31 @@
  * Safe to interrupt and re-run: it selects on `embedding_shadow is null`, so a
  * restart resumes exactly where it stopped.
  *
- * ON THAT ETA. This header said ~2.4h, derived from "102.5 ms/row at batch
- * 64". That is the EMBEDDING cost only, and it cannot have been an end-to-end
- * measurement: the shadow column did not exist until the migration was pasted,
- * so no full-pipeline run had ever happened. The WRITE side dominates and is
- * additive. Measured against this instance 2026-11-19:
- *   embed, batch of 64        ~3.1s    ( ~48 ms/row )
- *   single-row update by PK   ~164ms   (mean of 5 — every UPDATE here rewrites
- *                                       a row carrying a 1536-dim vector plus
- *                                       its pgvector index entry, so even a
- *                                       one-column write is not cheap)
- * A batch of 64 therefore costs ~3.1s embedding + ~10.5s writing ≈ 213 ms/row,
- * and 84,687 rows is ~5h. Nothing is wrong when it takes that long — but an
- * operator told 2.4h would reasonably conclude it had hung and kill it halfway.
+ * ON THE ETA, WHICH HAS NOW BEEN WRONG TWICE.
+ * This header first said ~2.4h, from "102.5 ms/row at batch 64" — the EMBED
+ * cost only, and not an end-to-end figure, because the shadow column did not
+ * exist until 2026-11-19 so no full-pipeline run had ever happened. I then
+ * corrected it to ~5h from component measurements, and THAT was wrong too,
+ * because both components had been measured on the wrong inputs:
  *
- * Collapsing those 64 round trips into one `.upsert()` would cut it to ~1.3h
- * and is deliberately NOT done: on a PostgREST upsert, a row whose id vanished
+ *   embed, 64 x a short warmup string ->  ~48 ms/row   (what I measured)
+ *   embed, 64 REAL rows (308 chars avg) -> ~117 ms/row  (what the job does)
+ *   write, one short TEXT column        -> ~164 ms/row  (what I measured)
+ *   write, a 1536-float vector (~20 KB) -> ~330 ms/row  (what the job does)
+ *
+ * The real number is the one the job reports about itself: 1.5-1.9 rows/s
+ * sustained, i.e. ~12-16h for 86,887 rows. Quote THAT, not a sum of parts —
+ * an operator told 2.4h would reasonably conclude a 13-hour run had hung and
+ * kill it halfway, which is the only way this job can actually hurt anything.
+ *
+ * AND PARALLELISM DOES NOT RESCUE IT. Measured: 8 concurrent single-row
+ * updates give only a 1.5x write speedup (330 -> 226 ms/row), because the cost
+ * is the server-side row rewrite plus pgvector index insert, not round-trip
+ * latency. Concurrency just queues on the database. 2.5 saved hours is not
+ * worth the extra load and the harder failure semantics.
+ *
+ * Collapsing the 64 round trips into one `.upsert()` would help more, and is
+ * deliberately NOT done: on a PostgREST upsert, a row whose id vanished
  * between the select and the write is INSERTED rather than skipped, minting a
  * memory row holding a vector and nothing else. Hours are not worth a corrupt
  * row in permanent memory, especially when this run is restartable and
