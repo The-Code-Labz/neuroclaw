@@ -29,9 +29,16 @@ const MAX_EDGE = 1568;
  * under the request-body cap. Non-data URLs and already-small data URIs pass
  * through unchanged. Never throws — returns the original on any failure.
  */
-export async function shrinkDataUriIfLarge(url: string): Promise<string> {
+export async function shrinkDataUriIfLarge(url: string, forceMaxEdge?: number): Promise<string> {
   if (!url.startsWith('data:')) return url;          // remote URL — body stays tiny
-  if (url.length <= MAX_DATA_URI_CHARS) return url;  // already fits comfortably
+  // forceMaxEdge is the LOCAL describer lane: it must clamp resolution even
+  // when the payload already fits the request-body cap, because its cost is
+  // wall-clock on a single-slot CPU encoder rather than bytes on the wire.
+  // Without this the byte-cap early-return below lets a 1920px screenshot
+  // through untouched -- measured 22.8 s and 2064 prompt tokens, vs 17.7 s at
+  // 1024px, because the vision encoder goes multi-tile above ~768px.
+  const edgeCap = forceMaxEdge && forceMaxEdge > 0 ? Math.min(forceMaxEdge, MAX_EDGE) : MAX_EDGE;
+  if (url.length <= MAX_DATA_URI_CHARS && !forceMaxEdge) return url;  // already fits comfortably
 
   const comma = url.indexOf(',');
   if (comma < 0) return url;
@@ -42,8 +49,14 @@ export async function shrinkDataUriIfLarge(url: string): Promise<string> {
     const inputBytes = Buffer.from(url.slice(comma + 1), 'base64');
     const img = await Jimp.read(inputBytes);
     const { width, height } = img.bitmap;
-    if (width > MAX_EDGE || height > MAX_EDGE) {
-      img.scaleToFit(MAX_EDGE, MAX_EDGE);
+    const needsResize = width > edgeCap || height > edgeCap;
+    // Nothing to do: already within the edge cap AND within the byte cap. Only
+    // reachable on the forceMaxEdge path (the plain path returned above), so
+    // returning the ORIGINAL matters -- re-encoding a small PNG as JPEG here
+    // would cost quality for zero benefit.
+    if (!needsResize && url.length <= MAX_DATA_URI_CHARS) return url;
+    if (needsResize) {
+      img.scaleToFit(edgeCap, edgeCap);
     }
     // Re-encode as JPEG, stepping quality down until the base64 fits.
     let quality = 82;
@@ -62,6 +75,7 @@ export async function shrinkDataUriIfLarge(url: string): Promise<string> {
       fromDims: `${width}x${height}`,
       toDims: `${img.bitmap.width}x${img.bitmap.height}`,
       quality,
+      edgeCap,
     });
     return result;
   } catch (err) {

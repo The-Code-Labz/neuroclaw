@@ -15,6 +15,7 @@ import { getOpenRouterClient } from '../agent/openrouter-client';
 import { logHive } from '../system/hive-mind';
 import { logSpend } from '../system/model-spend';
 import { shrinkDataUriIfLarge } from './image-utils';
+import { Semaphore, type AcquiredPermit } from '../utils/semaphore';
 import { triageImage, applyRoute, getLocalVisionClient, type TriageResult } from './ocr-triage';
 import { privacyGate, applyGate, getGateLocalClient, type GateVerdict } from './privacy-gate';
 
@@ -126,6 +127,48 @@ function recordGate(v: GateVerdict | null, outcome: string, opts: DescribeOption
   } catch { /* telemetry is best-effort — never break the vision path */ }
 }
 
+// ── Local describer slot ────────────────────────────────────────────────────
+// The local VLM (LFM3-VL-2B-heretic via LiteLLM) is served by llama.cpp with a
+// SINGLE slot. Measured 2026-11-19: four concurrent 384px calls completed at
+// 5.2 / 9.9 / 14.6 / 19.4 s -- perfect serialisation, not parallelism. Since
+// describeImages() fans out with Promise.all, an unbounded local lane turns an
+// N-image message into N x the latency of a 1-image one.
+//
+// Rebuilt when the cap changes so an env edit takes effect on the next boot
+// without a second, drifting copy of the limiter.
+let localSem: { cap: number; sem: Semaphore } | null = null;
+function getLocalSemaphore(): Semaphore {
+  const cap = Math.max(1, config.vision.local.maxConcurrent);
+  if (localSem?.cap === cap) return localSem.sem;
+  localSem = { cap, sem: new Semaphore(cap) };
+  return localSem.sem;
+}
+
+/**
+ * Acquire the local describer slot, or give up after `timeoutMs`.
+ *
+ * Leak-safe by construction: Semaphore.acquire() has no timeout, so racing it
+ * against a timer would leave a queued waiter that is later granted a permit
+ * nobody releases -- one abandoned wait would retire the slot permanently. The
+ * late-arrival branch hands the permit straight back instead. (Same hazard the
+ * privacy gate's d1Acquire de-queues against; this cannot de-queue, so it
+ * returns the permit.)
+ */
+export async function acquireLocalSlot(timeoutMs: number): Promise<AcquiredPermit | null> {
+  const sem = getLocalSemaphore();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const permitP = sem.acquire().then((p): AcquiredPermit | null => {
+    if (timedOut) { p.release(); return null; }   // arrived too late — hand it back
+    if (timer) clearTimeout(timer);               // won the race — stop holding the loop
+    return p;
+  });
+  const timerP = new Promise<null>(resolve => {
+    timer = setTimeout(() => { timedOut = true; resolve(null); }, Math.max(0, timeoutMs));
+  });
+  return Promise.race([permitP, timerP]);
+}
+
 /**
  * Describe an image as text. Returns a string suitable for inlining into
  * the agent's user message. On failure returns a short placeholder so the
@@ -139,7 +182,12 @@ export async function describeImage(att: ImageAttachment, opts: DescribeOptions 
   // before the call is made (route mode only; see ocr-triage.ts).
   let provider = opts.provider ?? config.vision.provider;
   if (provider !== 'openrouter' && provider !== 'hermes') {
-    logger.warn('vision-service: unknown vision provider, falling back to openrouter/gemini', { provider });
+    // Name the REAL gate. A local describer is not selected by VISION_PROVIDER
+    // -- it is reached only via a triage reroute (VISION_TRIAGE_LOCAL_*) or a
+    // privacy-gate redirect (VISION_GATE_LOCAL_*). Saying "unknown provider"
+    // without saying that is how a correct-looking env setting silently does
+    // nothing.
+    logger.warn('vision-service: VISION_PROVIDER must be openrouter|hermes, falling back to openrouter/gemini; a local describer is selected by VISION_TRIAGE_LOCAL_PROVIDER (route mode) or VISION_GATE_LOCAL_PROVIDER (enforce mode), not here', { provider });
   }
   // Per-provider model resolution. Hermes (grok via the xAI proxy) uses its own
   // model — used for the allowlist agents whose images Gemini refuses. Everything
@@ -232,6 +280,52 @@ export async function describeImage(att: ImageAttachment, opts: DescribeOptions 
         .catch(() => { /* shadow telemetry must never surface an error */ });
     }
 
+    // ── Local slot + resolution clamp ─────────────────────────────────────
+    // Only reachable when the destination is a LOCAL describer, i.e. a triage
+    // reroute or a privacy-gate redirect. The cloud path is untouched.
+    const localCfg   = config.vision.local;
+    const isLocalDest = (p: string) =>
+      (!!gateCfg.localProvider   && p === gateCfg.localProvider)
+      || (!!triageCfg.localProvider && p === triageCfg.localProvider);
+
+    // The URL actually sent to the describer. Distinct from imageUrl because
+    // the local lane clamps resolution further, and a fallback to cloud must
+    // send the UNCLAMPED image — otherwise one busy local slot would silently
+    // degrade Gemini's input quality for the rest of the call.
+    let callUrl = imageUrl;
+    let permit: AcquiredPermit | null = null;
+
+    if (isLocalDest(provider)) {
+      // Asymmetric on purpose, and it is the same asymmetry as reroutedTo vs
+      // privacyLocked: a triage reroute is an OPTIMISATION, so waiting behind
+      // another image is strictly worse than just paying Gemini — shed fast. A
+      // privacy redirect is a CONSTRAINT, so it waits, and on timeout the image
+      // is withheld rather than released to a third party.
+      const waitMs = privacyLocked ? localCfg.privacyWaitMs : localCfg.shedAfterMs;
+      permit = await acquireLocalSlot(waitMs);
+      if (!permit) {
+        if (privacyLocked) {
+          logger.warn('vision-service: local describer slot unavailable for gated image, NOT falling back to cloud', {
+            provider, model, waitedMs: waitMs,
+          });
+          return '(image withheld: classified privacy-sensitive and the local describer is saturated)';
+        }
+        // Abandon the reroute and keep the cloud provider we came from.
+        // reroutedTo is cleared so the error path below does not try to "fall
+        // back" to a provider we are already using.
+        logger.info('vision-service: local slot busy, keeping cloud describer', {
+          localProvider: provider, waitedMs: waitMs,
+        });
+        if (reroutedTo) {
+          provider = reroutedTo.from.provider;
+          model    = reroutedTo.from.model;
+          reroutedTo = null;
+        }
+      } else {
+        callUrl = await shrinkDataUriIfLarge(imageUrl, localCfg.maxEdge);
+      }
+    }
+
     // Route to the correct OpenAI-compatible client. Hermes uses its own proxy
     // client; a triage-selected local VLM uses the generic OpenAI-compatible
     // client; everything else uses the OpenRouter (Gemini) client.
@@ -255,7 +349,7 @@ export async function describeImage(att: ImageAttachment, opts: DescribeOptions 
             content: [
               { type: 'text', text: `${att.name ? `Filename: ${att.name}\n` : ''}${focusLine}` },
               // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              { type: 'image_url', image_url: { url: imageUrl } } as any,
+              { type: 'image_url', image_url: { url: callUrl } } as any,
             ],
           },
         ],
@@ -263,7 +357,15 @@ export async function describeImage(att: ImageAttachment, opts: DescribeOptions 
 
     let resp;
     try {
-      resp = await call(provider, model);
+      try {
+        resp = await call(provider, model);
+      } finally {
+        // Release BEFORE the cloud fallback runs. Holding the local slot across
+        // a Gemini call would let one local failure stall every other image
+        // behind a request that is no longer using the slot at all.
+        permit?.release();
+        permit = null;
+      }
     } catch (err) {
       // A triage reroute is an OPTIMISATION, never a dependency. If the local
       // VLM is unreachable, every cheap image would otherwise degrade to the
@@ -289,6 +391,7 @@ export async function describeImage(att: ImageAttachment, opts: DescribeOptions 
       });
       provider = reroutedTo.from.provider;
       model    = reroutedTo.from.model;
+      callUrl  = imageUrl;   // undo the local-lane clamp for the cloud retry
       resp     = await call(provider, model);
     }
     const text = resp.choices[0]?.message?.content ?? '';
@@ -322,12 +425,45 @@ export async function describeImage(att: ImageAttachment, opts: DescribeOptions 
         });
       }
     } catch { /* metering is best-effort — never break the vision path */ }
+
+    // ── Empty-content guard ───────────────────────────────────────────────
+    // LFM3-VL-2B-heretic is a REASONING model: it emits `reasoning_content`
+    // alongside `content`, and the reasoning is charged against max_tokens.
+    // Measured 2026-11-19 on one 384px image:
+    //   max_tokens=400  -> finish=length, reasoning 1341 chars, content EMPTY
+    //   max_tokens=1200 -> finish=length, reasoning 4001 chars, content EMPTY
+    //   max_tokens=6000 -> finish=stop,   reasoning 16458 chars, content 412
+    // So a budget squeeze does not shorten the answer, it ERASES it.
+    //
+    // Before this guard that outcome was reported as a SUCCESS: the final
+    // return coerced '' to the literal '(empty description)', logged ok:true,
+    // wrote a spend row, and -- critically -- never threw, so neither the
+    // triage fallback nor the privacy-withhold path could see it. The agent was
+    // blinded while telemetry said the describe worked. Throwing instead routes
+    // it into the handlers that already exist: a reroute falls back to Gemini,
+    // a gated image is withheld, and the default path returns a diagnostic
+    // placeholder naming the real cause.
+    //
+    // Metering stays ABOVE this on purpose -- a cloud provider bills for an
+    // empty completion, so the ledger must record it either way.
+    if (!String(text).trim()) {
+      const u2 = resp.usage;
+      const reasoningChars =
+        ((resp.choices[0]?.message as { reasoning_content?: string } | undefined)
+          ?.reasoning_content ?? '').length;
+      throw new Error(
+        `describer returned empty content (finish=${resp.choices[0]?.finish_reason ?? 'none'}, `
+        + `completion_tokens=${u2?.completion_tokens ?? '?'}, reasoning_chars=${reasoningChars})`,
+      );
+    }
     try {
       logHive('vision_describe', `${provider}/${model}`, undefined, {
         agentName: opts.agentName ?? null, provider, model,
         mode: opts.mode ?? null, latencyMs: Date.now() - startedAt, ok: true,
       });
     } catch { /* telemetry is best-effort — never break the vision path */ }
+    // The '|| (empty description)' tail is now only reachable if maxChars is
+    // misconfigured to 0 -- a genuinely empty completion throws above.
     return String(text).slice(0, config.vision.maxChars).trim() || '(empty description)';
   } catch (err) {
     logger.warn('vision-service: describeImage failed', { url: att.url.slice(0, 60), provider, model, err: (err as Error).message });

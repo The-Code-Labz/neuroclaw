@@ -1761,6 +1761,39 @@ export const config = {
       prompt:     process.env.VISION_PROMPT?.trim()
                   || 'Describe this image in detail, including text, objects, layout, and any notable visual elements. Be concise but complete — your description is the only context an LLM will see.',
       maxChars:   parseInt(process.env.VISION_MAX_DESCRIPTION_CHARS ?? '2000', 10),
+      // ── Local describer lane (LFM3-VL-2B-heretic via LiteLLM) ──────────
+      // Applies ONLY when the destination provider is a local one (a triage
+      // reroute or a privacy-gate redirect). The cloud path is untouched.
+      //
+      // Every number here was measured against the live endpoint on 2026-11-19,
+      // not estimated. Replace them by re-measuring, never by taste.
+      local: {
+        // Longest edge, px. Measured, same dense screenshot downscaled:
+        //    384px ->  108 prompt tokens,  5.1 s
+        //   1024px ->  600 prompt tokens, 17.7 s
+        //   1920px -> 2064 prompt tokens, 22.8 s  (vision encoder goes
+        //             multi-tile above ~768 px -- see privacyGate.d1Edge)
+        // Tighter than image-utils' 1568 cloud ceiling on purpose: latency here
+        // is paid in wall-clock on a shared CPU box, not in tokens on someone
+        // else's GPU.
+        maxEdge: parseInt(process.env.VISION_LOCAL_MAX_EDGE ?? '1024', 10),
+        // llama.cpp serves this model with ONE slot. Four concurrent 384px
+        // calls measured 5.2 / 9.9 / 14.6 / 19.4 s -- perfect serialisation,
+        // not parallelism. describeImages() fans out with Promise.all, so an
+        // unbounded local lane turns a 4-image message into 4x the latency of
+        // a 1-image one.
+        maxConcurrent: parseInt(process.env.VISION_LOCAL_MAX_CONCURRENT ?? '1', 10),
+        // How long a TRIAGE reroute waits for the local slot before abandoning
+        // the reroute and keeping the cloud provider. Short on purpose: a
+        // reroute is a cost optimisation, so queueing behind another image is
+        // strictly worse than just paying Gemini.
+        shedAfterMs: parseInt(process.env.VISION_LOCAL_SHED_AFTER_MS ?? '1500', 10),
+        // A PRIVACY redirect must never shed to cloud, so it waits instead.
+        // This bounds that wait; on timeout the image is WITHHELD, never
+        // released -- the same asymmetry the reroute/privacyLocked split
+        // enforces everywhere else in vision-service.
+        privacyWaitMs: parseInt(process.env.VISION_LOCAL_PRIVACY_WAIT_MS ?? '60000', 10),
+      },
       // OCR triage — route text-heavy images to the text-safe describer and
       // let everything else go to a cheap local VLM.
       //
