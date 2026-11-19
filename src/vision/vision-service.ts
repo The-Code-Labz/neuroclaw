@@ -180,6 +180,47 @@ export async function acquireLocalSlot(timeoutMs: number): Promise<AcquiredPermi
 }
 
 /**
+ * Minimum useful description length, in chars, AFTER the prompt echo is removed.
+ *
+ * Deliberately small. The job here is to separate "the model answered with
+ * nothing but our own filename line" from "the model wrote a short but real
+ * description" (a solid-colour swatch or a 16x16 icon legitimately produces
+ * very little). A high floor would discard those, and discarding a correct
+ * description is worse than keeping a terse one -- the cloud fallback is not
+ * free. Measured degenerate remainders were 0 chars; the shortest real local
+ * description measured was 230.
+ */
+const MIN_DESCRIPTION_CHARS = 24;
+
+/**
+ * True when `content` is non-empty but carries no actual description.
+ *
+ * WHY A SEPARATE PREDICATE — the empty-content guard tests `!text.trim()`, so
+ * it is structurally blind to a model that answers with something. The observed
+ * failure (LFM3-VL-2B, 2026-11-19) echoes the request's own `Filename:` line
+ * and stops: non-empty, finish=stop, usage reported, no error anywhere.
+ *
+ * Detection is ECHO-BASED, not length-based, on purpose. Thresholding raw
+ * length alone would reject the legitimately-terse descriptions above. So the
+ * prompt echo is stripped FIRST and only the remainder is measured, which means
+ * a genuine description of any length survives: it has content beyond the
+ * filename by definition.
+ */
+export function isDegenerateDescription(content: string, name?: string): boolean {
+  const t = String(content ?? '').trim();
+  if (!t) return true;                       // the empty guard owns this, but be total
+  let rest = t;
+  if (name) {
+    // Strip a leading `Filename: <name>` however the model punctuated it, then
+    // any separator it left behind (';', '.', ',', '-', ':' or whitespace).
+    const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    rest = rest.replace(new RegExp(`^\\s*filename\\s*:?\\s*${esc}`, 'i'), '');
+    rest = rest.replace(/^[\s;.,:\-–—]+/, '');
+  }
+  return rest.trim().length < MIN_DESCRIPTION_CHARS;
+}
+
+/**
  * Describe an image as text. Returns a string suitable for inlining into
  * the agent's user message. On failure returns a short placeholder so the
  * agent at least sees "an image was attached but couldn't be processed"
@@ -209,9 +250,21 @@ export async function describeImage(att: ImageAttachment, opts: DescribeOptions 
   // Build the user-side instruction. If we know the user's actual question,
   // pass it through so the describer prioritizes the right aspects (e.g.
   // OCR text vs visual layout vs UI state).
+  // The no-question branch MUST name the VISUAL task, not just transcription.
+  // VISION_PROMPT is a forensic text-indexing instruction ("transcribe ALL
+  // visible text verbatim ... no conversational text"), so a bare "transcribe
+  // any visible text" focus line makes the whole request read as text-only. On
+  // a TEXTLESS image a small local model then finds exactly one piece of text
+  // in its input -- the `Filename:` line below -- echoes it, and stops.
+  // Measured 2026-11-19 on LFM3-VL-2B via LiteLLM: 8/8 returned literally
+  // "Filename: p.png" (15 chars, finish=stop, no error). Dropping EITHER the
+  // system prompt, the filename line, or this bare focus line fixed it, and
+  // Gemini was unaffected (945/880 chars) -- a small-model robustness gap, not
+  // a prompt bug. This removes the trigger; isDegenerateDescription() below is
+  // the fail-safe for whatever else trips it.
   const focusLine = opts.userPrompt && opts.userPrompt.trim().length > 0
     ? `The user is asking: "${opts.userPrompt.trim().slice(0, 600)}"\nWrite a description optimized for answering that question. Transcribe any visible text verbatim where relevant.`
-    : 'Describe this image, transcribing any visible text verbatim.';
+    : 'Describe everything visible in this image in full detail, and transcribe any visible text verbatim. If the image contains no text at all, still describe the subject, appearance, pose, colours, layout and background.';
   try {
     // Downscale oversized inline images before sending. The hermes/xAI proxy
     // rejects request bodies over 1 MiB; a large base64 data URI overflows it
@@ -481,6 +534,22 @@ export async function describeImage(att: ImageAttachment, opts: DescribeOptions 
       throw new Error(
         `describer returned empty content (finish=${resp.choices[0]?.finish_reason ?? 'none'}, `
         + `completion_tokens=${u2?.completion_tokens ?? '?'}, reasoning_chars=${reasoningChars})`,
+      );
+    }
+
+    // ── Degenerate-echo guard ─────────────────────────────────────────────
+    // The empty check above tests for '' and therefore CANNOT see the second
+    // degenerate mode: non-empty content that carries no description. Measured
+    // 2026-11-19, LFM3-VL-2B on a textless image with no user question: content
+    // was literally "Filename: p.png" -- 15 chars, finish=stop, usage reported,
+    // nothing thrown. Identical outcome to the empty case (agent blinded,
+    // telemetry says ok) reached through a different door, so it gets the same
+    // disposition rather than a new one.
+    if (isDegenerateDescription(String(text), att.name)) {
+      throw new Error(
+        `describer returned a degenerate description (${String(text).trim().length} chars, `
+        + `finish=${resp.choices[0]?.finish_reason ?? 'none'}): `
+        + `${JSON.stringify(String(text).trim().slice(0, 80))}`,
       );
     }
     try {
