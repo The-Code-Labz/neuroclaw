@@ -165,6 +165,13 @@ export const config = {
       runTime:       process.env.DREAM_RUN_TIME?.trim() || '03:00',
       lookbackHours: parseInt(process.env.DREAM_LOOKBACK_HOURS ?? '24', 10),
       model:         process.env.DREAM_MODEL?.trim() || undefined,
+      // Step 3 self-gate, same shape as dedup.enabled/prune.enabled below.
+      // DEFAULTS TRUE — transform() already runs today, so this flag must not
+      // change current behaviour on its own; it exists so Phase 2 (Rossweisse's
+      // exact-title taxonomy merge, procedure→procedural) can flip it off for
+      // the DML window without a code change, closing the collision where
+      // transform()'s type-rewrite on promotion races the merge.
+      transformEnabled: process.env.DREAM_TRANSFORM_ENABLED !== 'false',
 
       // ── Consolidation scope (see dream-cycle.ts steps 4/5) ────────────────
       // Both dedupe and prune DELETE rows, so every knob here is a bound on
@@ -1259,6 +1266,30 @@ export const config = {
         process.env.OPENAI_AGENTS_MAX_TURNS_LITELLM ?? process.env.OPENAI_AGENTS_MAX_TURNS ?? '200',
         10,
       ),
+      // 2026-11-18 — demo (litellm/bumblebee/qwen3.5-9b) degenerated INSIDE A
+      // SINGLE completion: step_count=1, but 10,216 output tokens over 259s,
+      // the text being the same half-dozen "the image should display inline"
+      // sentences repeated ~80 times until something upstream finally cut it
+      // off. Root cause: modelSettings passed to the Agents SDK for EVERY
+      // provider (grep-confirmed) never set maxTokens, frequencyPenalty, or
+      // presencePenalty — a response from a small/quantized local model was
+      // free to run to whatever ceiling litellm/vLLM itself defaults to, with
+      // no anti-repetition pressure at all. This is a SINGLE-RESPONSE sampling
+      // failure, not a loop across turns, so maxTurnsLitellm/maxFailedToolCalls
+      // above cannot catch it — those only bound the number of steps, not the
+      // length or quality of any one step's own text. Cloud providers (Claude/
+      // GPT/Gemini) are not given the same cap: their own serving stacks are
+      // not observed to degenerate this way, and capping a thinking-heavy
+      // cloud turn's tokens risks truncating legitimate long output. Scoped to
+      // litellm only, same precedent as every other provider-specific knob
+      // above. 0 disables (SDK omits the field).
+      maxTokensLitellm: parseInt(process.env.OPENAI_AGENTS_MAX_TOKENS_LITELLM ?? '4000', 10),
+      // Paired with maxTokensLitellm — a non-zero frequency penalty makes the
+      // sampler progressively avoid tokens it has already used heavily in this
+      // response, which directly discourages the "repeat the same sentence
+      // verbatim dozens of times" failure mode observed above. Modest default
+      // (OpenAI-compat range is -2..2); undefined/0 is a no-op passthrough.
+      frequencyPenaltyLitellm: parseFloat(process.env.OPENAI_AGENTS_FREQUENCY_PENALTY_LITELLM ?? '0.4'),
       // Give-up condition (primary), mirroring CLAUDE_MAX_FAILED_TOOL_CALLS on
       // the claude-cli plane: bail early and report back once this many tool
       // calls have FAILED this turn. 0 disables.

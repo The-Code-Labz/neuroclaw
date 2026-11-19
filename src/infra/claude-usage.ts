@@ -196,12 +196,15 @@ export async function fetchClaudeUsage(timeoutMs = DEFAULT_TIMEOUT_MS): Promise<
     };
   }
 
-  let res: Response;
-  try {
-    res = await fetch(OAUTH_USAGE_URL, {
-      headers: { Authorization: `Bearer ${token}`, 'anthropic-beta': OAUTH_BETA, 'Content-Type': 'application/json' },
+  const doFetch = (bearer: string) =>
+    fetch(OAUTH_USAGE_URL, {
+      headers: { Authorization: `Bearer ${bearer}`, 'anthropic-beta': OAUTH_BETA, 'Content-Type': 'application/json' },
       signal: AbortSignal.timeout(timeoutMs),
     });
+
+  let res: Response;
+  try {
+    res = await doFetch(token);
   } catch (err) {
     const message = (err as Error).message ?? String(err);
     logger.warn('claude-usage: fetch failed', { error: message });
@@ -213,6 +216,38 @@ export async function fetchClaudeUsage(timeoutMs = DEFAULT_TIMEOUT_MS): Promise<
   // not". Say that explicitly; the old wording sent people chasing an outage
   // that was not happening.
   const fallbackNote = ' — agents unaffected (running on the long-lived token); run `claude auth login` to restore reporting';
+
+  if (res.status === 401 || res.status === 403) {
+    // Our local staleness check already said this token looked fine (we only
+    // get here when !auth.expired && !auth.accessTokenStale above), but
+    // Anthropic rejected it live anyway. Observed cause: multiple concurrent
+    // `claude` CLI subprocesses sharing one ~/.claude/.credentials.json with
+    // no cross-process refresh lock — a refresh-token rotation from one
+    // process can invalidate the access token another just read as "fresh".
+    // Previously this branch just reported failure with zero visibility and
+    // no retry, even though a forced refresh usually clears it immediately.
+    if (!usingFallback) {
+      logger.warn('claude-usage: live 401/403 despite local token looking fresh — forcing refresh + retry', {
+        status: res.status,
+      });
+      if (await healStaleAccessToken()) {
+        const fresh = readClaudeOauthToken();
+        if (fresh) {
+          try {
+            const retryRes = await doFetch(fresh);
+            if (retryRes.ok) {
+              res = retryRes;
+              token = fresh;
+            } else {
+              logger.warn('claude-usage: retry after forced refresh still failed', { status: retryRes.status });
+            }
+          } catch (err) {
+            logger.warn('claude-usage: retry fetch after forced refresh threw', { error: (err as Error).message });
+          }
+        }
+      }
+    }
+  }
 
   if (res.status === 401 || res.status === 403) {
     return {

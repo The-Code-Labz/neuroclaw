@@ -60,6 +60,7 @@ import { createTask, updateTask, getTasks, archiveTask, type AppTask, type Prior
 import { spawnAgentAsync, countActiveTempAgents } from '../system/spawner';
 import { evaluateSpawn } from '../system/decomposer';
 import { getSpawnConfig } from '../db';
+import { resolveContextWindow } from '../memory/context-compactor';
 import { logHive } from '../system/hive-mind';
 import { logSpend } from '../system/model-spend';
 import { classifyComplexity } from '../system/model-triage';
@@ -1080,6 +1081,96 @@ async function proxyMcpImageToolStaged(
 // generic path to stand down here, since this call already fires its own
 // archive with richer metadata — without it, every wrapped-tool image would
 // get indexed twice.
+/** Ceiling for a localization pull. Matched to send_image_to_user's own
+ *  25 MB decode cap on purpose: fetching more than the bytes branch will
+ *  accept just buys a guaranteed rejection after paying for the transfer. */
+export const LOCALIZE_MAX_BYTES  = 25 * 1024 * 1024;
+export const LOCALIZE_TIMEOUT_MS = 20_000;
+
+/**
+ * Pull a provider's REMOTE image url into local bytes, so delivery takes
+ * send_image_to_user's bytes branch instead of its url-passthrough branch.
+ *
+ * WHY. Passthrough is a deliberate, tested feature (registry "passthrough url"
+ * log line; promissory.test.ts "ignores every REAL delivery shape") and is
+ * correct for a one-off re-display of something that already lives elsewhere.
+ * It is the wrong TERMINAL state for a generation. Passthrough writes no local
+ * bytes, so the markdown tag that ends up in the transcript points at the
+ * provider's object — and that tag is the dashboard's reload path, verbatim:
+ * "the markdown tag the LLM will emit afterwards is the persistence path on
+ * reload" (v2/src/page-chat.jsx). xAI's `imgen.x.ai/.../xai-tmp-imgen-*` is
+ * explicitly temporary, so the image rendered once and was a dead link on every
+ * later read — which is the broken-image report that opened this thread, and
+ * the reason a 9B model then went hunting for a local file to "save" instead
+ * (it invented /tmp/grok_anime_girl.png, twice).
+ *
+ * Note the Discord lane never depended on the echo — it captures the
+ * `agent_image` SSE event and posts a real attachment (discord-bot.ts) — so the
+ * harm was dashboard-reload-shaped, not delivery-shaped. Which is also why the
+ * fix here is to make the echoed url durable rather than to stop the echo: the
+ * echo IS the persistence mechanism.
+ *
+ * FAIL-OPEN, and that is the load-bearing property. Every failure mode —
+ * blocked host, non-2xx, timeout, over-cap body, unrecognized container —
+ * leaves `payload` exactly as it arrived, so the worst case is today's
+ * passthrough. A generation that genuinely succeeded must never be reported as
+ * a delivery failure because a CDN hiccuped.
+ *
+ * The validate-BEFORE-swap is what makes that guarantee real rather than
+ * aspirational: the bytes branch only accepts PNG/JPEG/GIF/WEBP, so committing
+ * to an AVIF/SVG/HTML-error-page body would convert a working passthrough into
+ * a hard error. We sniff the container ourselves and decline to swap unless the
+ * bytes are ones the branch provably takes. Sniffing the Content-Type header
+ * instead would not do: a provider mislabeling an error page as image/png would
+ * sail past and fail downstream, after the swap was already committed.
+ */
+export async function localizeRemoteImage(
+  payload: Record<string, unknown>,
+  meta:    { source: string },
+): Promise<void> {
+  const url = payload.url;
+  // Relative /uploads/... values are already durable local artifacts, and
+  // send_image_to_user re-routes them to its local-file read anyway.
+  if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return;
+  // Bytes already in hand (venice/kie/fal/openart) — nothing remote to pull.
+  if (typeof payload.base64 === 'string' && payload.base64.length > 0) return;
+  if (typeof payload.path   === 'string' && payload.path.length   > 0) return;
+
+  try {
+    const { fetchRemoteBytes } = await import('../system/safe-fetch');
+    // SSRF-guarded, real timeout, STREAMING size cap — same door as the
+    // edit-input fetch below. A provider url is caller-influenced data.
+    const { buf } = await fetchRemoteBytes(url, {
+      timeoutMs:   LOCALIZE_TIMEOUT_MS,
+      maxBytes:    LOCALIZE_MAX_BYTES,
+      label:       `${meta.source} image`,
+      defaultMime: 'image/png',
+    });
+    const verdict = validateImageIntegrity(buf);
+    if (!verdict.ok) {
+      logger.warn('deliverAndArchive: remote image not localizable — passing through', {
+        source: meta.source, url: url.slice(0, 120), bytes: buf.length,
+        reason: verdict.error.slice(0, 140),
+      });
+      return;
+    }
+    payload.base64    = buf.toString('base64');
+    payload.mime_type = verdict.mime;
+    // send_image_to_user requires EXACTLY ONE of path/base64/url and rejects
+    // the call otherwise, so the url must go, not merely be supplemented.
+    delete payload.url;
+    logger.info('deliverAndArchive: localized remote image', {
+      source: meta.source, bytes: buf.length, mime: verdict.mime,
+      remote: url.slice(0, 120),
+    });
+  } catch (err) {
+    logger.warn('deliverAndArchive: remote image fetch failed — passing through', {
+      source: meta.source, url: url.slice(0, 120),
+      err: String(err instanceof Error ? err.message : err).slice(0, 200),
+    });
+  }
+}
+
 async function deliverAndArchive(
   payload: Record<string, unknown>,
   ctx:     ToolContext,
@@ -1087,6 +1178,10 @@ async function deliverAndArchive(
 ): Promise<unknown> {
   const sendTool = registry.find(t => t.name === 'send_image_to_user');
   if (!sendTool) return { ok: false, error: 'send_image_to_user tool not found in registry' };
+  // Before delegating: turn a remote provider url into local bytes. This also
+  // removes the archive's second fetch of the same object — it prefers
+  // `base64` and only falls back to re-downloading `sourceUrl`.
+  await localizeRemoteImage(payload, meta);
   payload.__skipAutoArchive = true;
   const res = await sendTool.handler(payload, ctx);
   if (res && typeof res === 'object' && (res as { ok?: boolean }).ok) {
@@ -2268,7 +2363,25 @@ Always include \`alt\` for accessibility. The image renders live in the dashboar
         return {
           ok: true,
           ...sharedPayload,
-          instructions: 'Image has already been delivered to the user inline. Include the markdown verbatim in your text reply so it persists across reload.',
+          // The markdown echo is MANDATED, not decorative: the dashboard
+          // persists the saved message text and re-renders the image from that
+          // tag on reload (v2/src/page-chat.jsx). Removing the echo would make
+          // every image vanish on refresh, so this instruction stays.
+          //
+          // What it previously did NOT say is that delivery is already FINISHED.
+          // A small model (demo, litellm -> qwen3.5-9b, 2026-11-18) read
+          // "delivered inline" as a status report rather than a terminal state,
+          // offered to "save the image to your local files", then called a
+          // delivery tool with a fabricated path — /tmp/grok_anime_girl.png —
+          // twice, because no local file was ever named to it. Naming the
+          // terminal state, and the absence of a path, is the cheap half of
+          // that fix; localizeRemoteImage() is the half that makes the echoed
+          // url durable in the first place.
+          instructions: 'Image is ALREADY delivered to the user inline — delivery is complete. '
+            + 'Do NOT call another tool to send, save, download, or re-deliver it, and do NOT invent '
+            + 'or guess a local file path for it (there is no path argument to this result; `url` is the '
+            + 'only location). Include the `markdown` field verbatim in your text reply — that tag is how '
+            + 'the image persists across reload.',
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -5553,7 +5666,20 @@ Requires ABACUS_API_KEY in .env.`,
         }
 
         // Cap raw HTML to keep agent contexts sane (browserless can return MBs).
-        const HTML_CAP = 500_000;
+        // The flat 500KB cap below was sized against large cloud-model context
+        // windows and silently assumed every caller had one. A 9B local model
+        // (e.g. litellm/bumblebee/qwen3.5-9b, ~163,840 tokens) can blow its
+        // *entire* budget on a SINGLE fetch at that cap (~500K bytes ≈ 125K
+        // tokens), then blow it again on the next retry — exactly the
+        // "ContextWindowExceededError" loop seen on 'demo'. Scale the cap to
+        // the calling agent's actual resolved context window (same live
+        // catalog/learned-window lookup alfred.ts already uses for
+        // compaction) so a single page fetch can never eat more than ~25% of
+        // a small model's budget, while large-window models keep the
+        // original generous ceiling.
+        const agentModel = ctx.agentId ? getAgentById(ctx.agentId)?.model : null;
+        const ctxWindowTokens = resolveContextWindow(agentModel ?? undefined, config.compaction.contextWindow);
+        const HTML_CAP = Math.min(500_000, Math.max(60_000, Math.floor(ctxWindowTokens * 4 * 0.25)));
         let html_truncated = false;
         if (html.length > HTML_CAP) {
           html = html.slice(0, HTML_CAP);
@@ -5605,6 +5731,7 @@ Requires ABACUS_API_KEY in .env.`,
 
         logHive('browser_action', `registry: browser_fetch ${args.url}`, ctx.agentId ?? undefined, {
           tool: 'browser_fetch', url: args.url, html_bytes: html.length, html_truncated, via_proxy: usedProxy,
+          html_cap: HTML_CAP, ctx_window_tokens: ctxWindowTokens,
           included: { main_text: !!args.include_main_text, screenshot: !!args.include_screenshot },
         });
         return out;

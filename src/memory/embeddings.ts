@@ -206,6 +206,53 @@ export function canonicalEmbedModel(model: string): string {
 }
 
 /**
+ * The text a memory row is embedded FROM. Title and summary, joined by a
+ * newline — deliberately byte-identical to what the cross-encoder is handed in
+ * rerankMemoryPool (`${h.title}\n${h.summary}`).
+ *
+ * WHY THIS EXISTS (measured 2026-11-19): all four store write paths used
+ * `summary ?? title`, i.e. summary ALONE whenever a summary existed. Two
+ * consequences, both silent:
+ *
+ *  1. Having a summary made a row LESS likely to be embedded, because the
+ *     `??` discarded the longer field. A user-profiler row is
+ *     title="[domain] AI models" / summary="AI models" — 9 chars, under
+ *     MEMORY_EMBEDDING_MIN_CHARS, so embedText returned null and the row got
+ *     no vector at all. 1,514 of 3,195 `user_model` rows (52.6% coverage)
+ *     were vector-invisible, reachable by keyword only — and `user_model` is
+ *     decay-exempt, so they are permanent.
+ *  2. Retrieval scored a DIFFERENT string than the one it had indexed. The
+ *     vector came from the summary; the cross-encoder rescored title+summary.
+ *     The title is the most compressed statement of the fact (and on profiler
+ *     rows carries the whole `[domain]`/`[preference]` discriminator), so the
+ *     recall stage was blind to signal the precision stage relied on.
+ *
+ * Evidence (1,200 newest rows, 8 queries, pools of 50 rescored by the live
+ * ms-marco cross-encoder, rows kept at logit ≥ -8): 111% of the rows the
+ * current rule surfaces (123 vs 111), and the gain is concentrated exactly
+ * where the title carries the signal — "what domains does the user work in"
+ * went 4 → 16. One query lost 2. 34 of 1,200 rows cleared the min-chars floor
+ * that previously did not.
+ *
+ * NOT a metric-space change: same model, same 1536 dims, so cosine between an
+ * old summary-only vector and a new title+summary vector stays meaningful —
+ * merely computed over slightly different text. Mixing is degraded, not
+ * corrupt, and a re-embed resolves it.
+ */
+export function memoryEmbedSource(
+  title?: string | null,
+  summary?: string | null,
+): string {
+  // Filter BEFORE joining: a missing field must not leave a leading/trailing
+  // newline, which would otherwise make "title only" and "summary only"
+  // embed different strings than the bare field they represent.
+  return [title, summary]
+    .map(s => (s ?? '').trim())
+    .filter(s => s.length > 0)
+    .join('\n');
+}
+
+/**
  * Embed a string into a Float32 vector. Returns null when:
  *   - embeddings are disabled globally
  *   - the input is too short to be useful (below MEMORY_EMBEDDING_MIN_CHARS)

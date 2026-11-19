@@ -82,6 +82,18 @@ const Providers = () => {
     finally { setRefreshing(false); }
   };
 
+  const [togglingId, setTogglingId] = React.useState(null);
+  const toggleProvider = async (p) => {
+    const turningOff = p.enabled !== false;
+    if (turningOff && !confirm(`Disable ${p.name}? No agent will be able to call it until you re-enable it here.`)) return;
+    setTogglingId(p.id);
+    try {
+      const result = await window.NC_API.post(`/api/providers/${encodeURIComponent(p.id)}/toggle`, { enabled: !turningOff });
+      if (Array.isArray(result?.providers)) setProviders(result.providers);
+    } catch (e) { alert('Toggle failed: ' + e.message); }
+    finally { setTogglingId(null); }
+  };
+
   const displayProviders = providers.length ? providers : PROVIDERS;
   const refreshableProviders = displayProviders.filter(p => p.refreshable);
   const selectedIsRefreshable = selectedProvider === 'all' || refreshableProviders.some(p => p.id === selectedProvider);
@@ -132,7 +144,7 @@ const Providers = () => {
                 <span className={`dot ${p.status === 'online' ? 'green' : p.status === 'warn' ? 'amber' : 'muted'} ${p.status === 'online' ? 'pulse' : ''}`}/>
                 <span style={{ fontFamily: 'var(--display)', fontSize: 16, fontWeight: 600 }}>{p.name}</span>
               </div>
-              {p.soon ? <span className="tag muted" style={{ fontSize: 9 }}>SOON</span> : <span className={`tag ${p.status === 'online' ? 'green' : p.status === 'warn' ? 'amber' : 'muted'}`} style={{ fontSize: 9 }}>{p.status}</span>}
+              {p.soon ? <span className="tag muted" style={{ fontSize: 9 }}>SOON</span> : <span className={`tag ${p.enabled === false ? 'danger' : p.status === 'online' ? 'green' : p.status === 'warn' ? 'amber' : 'muted'}`} style={{ fontSize: 9 }}>{p.enabled === false ? 'disabled' : p.status}</span>}
             </div>
             <div className="mono muted" style={{ fontSize: 10, marginBottom: 10 }}>backend · {p.backend}</div>
             <div className="mono" style={{ fontSize: 11, color: 'var(--text-soft)', marginBottom: 8 }}>{p.model}</div>
@@ -143,6 +155,17 @@ const Providers = () => {
               <div><div className="label-tiny">ERRORS</div><div className="mono" style={{ fontSize: 14, color: p.errors > 0 ? 'var(--amber)' : 'var(--text)' }}>{p.errors}</div></div>
             </div>
             {p.detail && <div className="mono muted" style={{ fontSize: 9, marginTop: 10, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{p.detail}</div>}
+            {p.toggleable && (
+              <button
+                className="nc-btn"
+                style={{ width: '100%', marginTop: 10, fontSize: 10, ...(p.enabled === false ? {} : { borderColor: 'var(--danger)', color: 'var(--danger)' }) }}
+                disabled={togglingId === p.id}
+                onClick={() => toggleProvider(p)}
+                title={p.enabled === false ? 'Re-enable — agents may call this provider again' : 'Disable — no agent can call this provider until re-enabled'}
+              >
+                {togglingId === p.id ? 'working...' : p.enabled === false ? 'Enable provider' : 'Disable provider'}
+              </button>
+            )}
           </div>
         ))}
       </div>

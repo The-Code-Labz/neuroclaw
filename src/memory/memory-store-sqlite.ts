@@ -4,7 +4,7 @@
 // NOT call back into memory-service (that would recurse).
 import { randomUUID } from 'crypto';
 import { getDb, logAudit, enqueueJob } from '../db';
-import { unpackVector, cosine } from './embeddings';
+import { unpackVector, cosine, memoryEmbedSource } from './embeddings';
 import type {
   MemoryIndexRow, MemoryIndexInput, AttachGraphInput, MemoryRelationshipRow,
 } from './memory-service';
@@ -58,7 +58,7 @@ export const sqliteStore: MemoryStore = {
     );
     logAudit('memory_indexed', 'memory_index', id, { type: input.type, title: input.title });
 
-    const embedSource = (input.summary ?? input.title ?? '').trim();
+    const embedSource = memoryEmbedSource(input.title, input.summary);
     if (embedSource) {
       try { enqueueJob('embedding_generate', { memoryIndexId: id, text: embedSource }, 4); } catch { /* non-fatal */ }
     }
@@ -68,8 +68,13 @@ export const sqliteStore: MemoryStore = {
   async updateMemory(id, patch): Promise<void> {
     const fields: string[] = [];
     const args: unknown[] = [];
-    for (const k of ['type', 'title', 'summary', 'salience', 'importance'] as const) {
+    for (const k of ['type', 'title', 'summary', 'salience', 'importance', 'verified_source'] as const) {
       if (patch[k] !== undefined) { fields.push(`${k} = ?`); args.push(patch[k]); }
+    }
+    // Stamp verified_at alongside verified_source — same pairing as indexMemory.
+    if (patch.verified_source !== undefined) {
+      fields.push('verified_at = ?');
+      args.push(new Date().toISOString());
     }
     if (!fields.length) return;
     args.push(id);
@@ -79,11 +84,12 @@ export const sqliteStore: MemoryStore = {
     // updateMemory never did — so any content rewrite left the vector pointing at
     // the superseded text, and vector recall matched the row by words it no longer
     // contains. Read back rather than trusting the patch: a title-only patch must
-    // still embed the row's existing summary (embed source is summary ?? title).
+    // still embed the row's existing summary (see memoryEmbedSource: the source
+    // is title+summary, so EITHER field changing invalidates the vector).
     // Salience/importance-only updates — the dream-cycle hot path — skip this.
     if (patch.summary === undefined && patch.title === undefined) return;
     const row = await this.getMemoryIndexById(id);
-    const embedSource = (row?.summary ?? row?.title ?? '').trim();
+    const embedSource = memoryEmbedSource(row?.title, row?.summary);
     if (embedSource) {
       try { enqueueJob('embedding_generate', { memoryIndexId: id, text: embedSource }, 4); } catch { /* non-fatal */ }
     }
@@ -136,6 +142,13 @@ export const sqliteStore: MemoryStore = {
       UPDATE memory_index SET type = ?, degraded_reason = ? WHERE id = ?
     `).run(newType, reason, id);
     logAudit('memory_degraded', 'memory_index', id, { newType, reason });
+  },
+
+  async linkRelatedClaims(id, relatedIds): Promise<void> {
+    // JSON array in a TEXT column (no array type) — same treatment as
+    // indexMemory's related_claim_ids input. Ids only, no prose.
+    getDb().prepare('UPDATE memory_index SET related_claim_ids = ? WHERE id = ?')
+      .run(JSON.stringify(relatedIds), id);
   },
 
   async detachSession(sessionId): Promise<void> {

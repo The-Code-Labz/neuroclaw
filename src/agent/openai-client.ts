@@ -13,6 +13,7 @@ import { logSpend } from '../system/model-spend';
 let client:              OpenAI | null = null;
 let bgClient:            OpenAI | null = null;
 let bgOpenRouterClient:  OpenAI | null = null;
+let bgLocalClient:       OpenAI | null = null;
 let skillForgeClient:    OpenAI | null = null;
 
 // ── VoidAI outage detection ────────────────────────────────────────────────
@@ -102,7 +103,82 @@ function getVoidaiBgClient(): OpenAI {
   return bgClient;
 }
 
+/**
+ * Dedicated LiteLLM background client — the SELF-HOSTED lane.
+ *
+ * Separate from every interactive litellm path on purpose: this one carries
+ * `config.litellm.timeoutMs` (pre-header bound, sized for a cold llama-swap
+ * model load) and `retryMax` 0. The zero is load-bearing, not conservative —
+ * litellm here fronts a SINGLE-SEAT GPU behind Cloudflare, and the SDK's
+ * default `maxRetries: 2` retries on 5xx, which includes Cloudflare's 524.
+ * A 524 means the one seat is already held by orphaned work, so each retry
+ * fires another request into a saturated backend: 3x queued work for one
+ * logical call, which is the documented cascade amplifier (config.litellm).
+ */
+function getLocalBgClient(): OpenAI {
+  if (!bgLocalClient) {
+    bgLocalClient = new OpenAI({
+      apiKey:     config.litellm.apiKey,
+      baseURL:    config.litellm.baseURL,
+      timeout:    config.litellm.timeoutMs,
+      maxRetries: config.litellm.retryMax,
+    });
+  }
+  return bgLocalClient;
+}
+
 export interface BgChatOpts {
+  /**
+   * Route this call to the SELF-HOSTED LiteLLM lane (bumblebee/*) instead of any
+   * remote provider. Takes priority over preferMinimax and preferGemini.
+   *
+   * WHY THIS LANE HAD TO BE ADDED RATHER THAN CONFIGURED. Until now there was no
+   * local route through this function at all — the three lanes were minimax,
+   * openrouter and voidai — AND every one of them builds its request as
+   * `{ ...args, model }` with `model` AFTER the spread, so a caller's own
+   * `args.model` is silently discarded and the lane's configured model always
+   * wins. Net effect: pointing a background task at a local model was not merely
+   * unimplemented, it was UNDETECTABLY unimplemented. `MEMORY_EXTRACT_MODEL` and
+   * `SKILL_FORGE_MODEL` are both live env vars that reach nothing for exactly
+   * this reason; the latter's own comment still claims it is honored. Setting
+   * either to a local alias would have logged clean, reported success, and run
+   * the remote model — the same silent-success class as the llama.cpp
+   * `chat_template_kwargs` flag that LiteLLM stripped before it reached the GPU.
+   *
+   * The model is NOT taken from args.model. It comes from opts.localModel, or
+   * config.litellm.model — explicit, for the same reason the other three lanes
+   * are explicit: honoring args.model here and nowhere else would mean the same
+   * field is authoritative on one lane and ignored on three, and eight of the
+   * current callers pass a provider-SPECIFIC value in it (minimax ids, gemini
+   * ids, review tier models). Honoring it universally would hand each of those
+   * to the wrong backend.
+   */
+  preferLocal?: boolean;
+  /**
+   * The self-hosted model id for the `preferLocal` lane (e.g.
+   * 'bumblebee/qwen3.5-9b'). Falls back to config.litellm.model, which is
+   * deliberately empty by default — see config.litellm.model on why a hardcoded
+   * default here silently pins calls to a model that may not be registered.
+   */
+  localModel?: string;
+  /**
+   * `preferLocal` ONLY: on failure, fall through to this call's REMOTE routing
+   * (whatever preferMinimax/preferGemini/default would have selected) instead of
+   * throwing.
+   *
+   * Falls through to the caller's OWN remote lane rather than to a hardcoded
+   * provider, deliberately. `fallbackToGemini` names its target because the
+   * MiniMax lane has exactly one sensible degrade path; a local lane does not —
+   * extraction's remote lane is MiniMax (flat-fee, free at the margin) and
+   * skipping it to land on metered OpenRouter would make a local-lane outage
+   * cost money for no reason. Composing with the existing routing also means
+   * this flag cannot drift away from it.
+   *
+   * OPT-IN, per caller. A local-only caller with nowhere else to go should fail
+   * loudly; silent remote substitution is how you end up believing a local
+   * pilot is working when every call is being served from the cloud.
+   */
+  fallbackToRemote?: boolean;
   /**
    * Route this call to OpenRouter google/gemini-2.5-flash-lite instead of the
    * default VoidAI gpt-4.1-nano. Set true ONLY for nuanced-inference callers
@@ -192,15 +268,50 @@ export interface BgChatOpts {
  *    the two tasks where gemini's reasoning edge and memory-quality compounding
  *    justify OpenRouter's per-token cost.
  *
- * Cross-provider fallback is OPT-IN and exists on exactly one edge: MiniMax →
- * gemini, via { fallbackToGemini: true } (see BgChatOpts). Every other lane still
- * has no fallback. The caller's args.model is ignored; the lane's configured model
- * always wins (override via opts.openrouterModel / opts.voidaiModel).
+ *  - LOCAL lane   → LiteLLM self-hosted (bumblebee/*), taken ONLY when the caller
+ *    passes { preferLocal: true, localModel: '…' }. Added 2026-11-18; before it
+ *    there was no local route through this function at all, which is why both
+ *    MEMORY_EXTRACT_MODEL and SKILL_FORGE_MODEL are live env vars that reach
+ *    nothing. See BgChatOpts.preferLocal.
+ *
+ * Cross-provider fallback is OPT-IN and exists on exactly two edges: MiniMax →
+ * gemini via { fallbackToGemini: true }, and local → this call's own remote lane
+ * via { fallbackToRemote: true } (see BgChatOpts). Every other lane still has no
+ * fallback. The caller's args.model is ignored on EVERY lane; the lane's configured
+ * model always wins (override via opts.openrouterModel / opts.voidaiModel /
+ * opts.localModel / opts.minimaxModel).
  */
 export async function bgChatCompletion(
   args: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
   opts: BgChatOpts = {},
 ): Promise<OpenAI.Chat.Completions.ChatCompletion> {
+  if (opts.preferLocal) {
+    const model = opts.localModel || config.litellm.model;
+    // No model and no configured default → this is a MISCONFIGURATION, not an
+    // outage, so it must not be laundered into a silent remote call even when
+    // fallbackToRemote is set. A pilot that quietly serves every request from
+    // the cloud while reporting success is the exact failure this lane exists
+    // to end. Degrade only on a real provider failure, never on bad config.
+    if (!config.litellm.enabled || !model) {
+      throw new Error(
+        `bgChatCompletion: preferLocal requested but local lane is not usable ` +
+        `(enabled=${config.litellm.enabled}, model=${model || '<unset>'}). ` +
+        `Set LITELLM_BASE_URL/LITELLM_API_KEY and pass opts.localModel.`);
+    }
+    try {
+      return finishBgResponse(await withHealthReport('litellm', () =>
+        getLocalBgClient().chat.completions.create({ ...args, model, stream: false })),
+        opts, 'litellm', model);
+    } catch (err) {
+      if (!shouldFallbackAfterLocalError(opts, err)) throw err;
+      logger.warn('bg: local lane failed — falling through to remote routing', {
+        label: opts.label, model, error: (err as Error).message,
+      });
+      // Deliberate fall-through: execution continues into the remote lane
+      // selection below, so the degrade target is always whatever this caller
+      // already asked for remotely.
+    }
+  }
   if (opts.preferMinimax) {
     const model = opts.minimaxModel || config.subAgent.minimax.model;
 
@@ -286,6 +397,22 @@ export function shouldPreemptMinimax(opts: BgChatOpts, minimaxAvailable: boolean
  */
 export function shouldFallbackAfterMinimaxError(opts: BgChatOpts, err: unknown): boolean {
   if (!opts.fallbackToGemini) return false;
+  return !isInconclusiveError(err);
+}
+
+/**
+ * Decide whether a failed LOCAL call falls through to remote routing or propagates.
+ *
+ * Same inconclusive-error carve-out as the MiniMax edge, and it matters MORE here.
+ * The local backend is a single-seat GPU behind Cloudflare: when we abort our own
+ * request (user stop / shutdown / our own pre-header timeout firing) the ORIGIN
+ * KEEPS WORKING and keeps holding the seat — verified 2026-09-28, a 524'd probe's
+ * model was still resident and `state:"ready"` afterwards. So an inconclusive
+ * error does NOT mean the work failed; re-issuing it elsewhere would bill a second
+ * provider for a call that may still be completing locally.
+ */
+export function shouldFallbackAfterLocalError(opts: BgChatOpts, err: unknown): boolean {
+  if (!opts.fallbackToRemote) return false;
   return !isInconclusiveError(err);
 }
 
@@ -441,6 +568,11 @@ export function resetClient(): void {
   client             = null;
   bgClient           = null;
   bgOpenRouterClient = null;
+  // Must be reset here too. A cached client pins baseURL/apiKey/timeout from
+  // first use, so omitting it would leave the local lane talking to the OLD
+  // LiteLLM endpoint after a config-watcher reload — silently, since a stale
+  // but still-reachable proxy answers normally.
+  bgLocalClient      = null;
   skillForgeClient   = null;
 }
 

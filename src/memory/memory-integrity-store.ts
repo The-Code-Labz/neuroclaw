@@ -38,6 +38,7 @@ import {
   applyTypeGuard, isImmortalType, isSuperseded,
   type DedupThresholds,
 } from './memory-integrity';
+import { enqueueExtractionJudge, enqueueDedupArbitrate } from './cognition/enqueue';
 
 /* ------------------------------------------------------------------ types */
 
@@ -202,6 +203,62 @@ export function withMemoryIntegrity(
       const { config } = await import('../config');
       const cfg = config.memory;
 
+      // ── Cognition enqueue helpers (spec §4.4, C2/C8) ─────────────────────
+      //
+      // C2: the extraction_judge enqueue sits HERE, inside the INTEGRITY
+      // decorator — which runs INSIDE defense (caller → defense → integrity →
+      // adapter). Defense can REDACT title/summary; an enqueue at
+      // getMemoryStore() (memory-store.ts:150) would see pre-redaction text
+      // and defeat the C1(b) scrub's purpose. The decorrupt bypass
+      // (broker/memoryDecorrupt.ts) uses bypassDefense and never reaches this
+      // decorator, so it enqueues nothing — the most dangerous future
+      // regression, pinned at memory-integrity.test.ts.
+      //
+      // Both enqueues are fail-soft by contract (a judgment is telemetry; a
+      // refused write is an outage) — the try/catch around them is belt, the
+      // fail-soft inside enqueue.ts is braces.
+      const insertAndJudge = async (toInsert: MemoryIndexInput): Promise<MemoryIndexRow> => {
+        const row = await base.indexMemory(toInsert);
+        try {
+          if (config.memoryCognition.enabled) {
+            // Lexical top-3 near neighbours for the contradicts_existing
+            // question (§9.2: reusing the guard's vector results is an open
+            // question; FTS is cheap and embedding may still be queued).
+            let neighbors: Array<Pick<MemoryIndexRow, 'id' | 'title' | 'summary'>> = [];
+            try {
+              neighbors = await base.searchMemoryIndex((row.summary ?? row.title ?? '').slice(0, 512), 4);
+            } catch { /* neighbors are enrichment, never fatal */ }
+            enqueueExtractionJudge(row, neighbors);
+          }
+        } catch { /* fail-soft by contract */ }
+        return row;
+      };
+
+      // C8 restructure: the gray-zone enqueue fires for insert-LINKED decisions
+      // REGARDLESS of dedupEnforce state. Previously the enqueue site lived
+      // inside `if (!cfg.dedupEnforce)` — flipping dedupEnforce=true later
+      // would have silently swallowed it (cognition dedup un-arms with no log
+      // line). A.S.A.G.I's nuance, pinned: the filter is insert-LINKED
+      // specifically (the 0.80–0.92 gray interior), not merely "non-insert" —
+      // a reinforce decision is the band already doing the right thing on a
+      // true duplicate. ARM_DEDUP && DEDUP_ENFORCE together remain forbidden
+      // by the worker's startup assertion; that pairing is incoherent, but
+      // shadow verdicts under enforce=true are harmless telemetry.
+      const maybeEnqueueDedup = (row: MemoryIndexRow, decision: DedupDecision): void => {
+        if (decision.action !== 'insert-linked') return;
+        try {
+          enqueueDedupArbitrate({
+            candidate_id:      row.id,
+            existing_id:       decision.relatedIds?.[0] ?? decision.targetId ?? '',
+            candidate_title:   row.title ?? '',
+            candidate_summary: row.summary ?? '',
+            similarity:        decision.similarity ?? 0,
+            agent_id:          row.agent_id ?? null,
+            decision_action:   decision.action,
+          });
+        } catch { /* fail-soft by contract */ }
+      };
+
       // ── Type Guard ────────────────────────────────────────────────────────
       let guarded = input;
       try {
@@ -213,7 +270,7 @@ export function withMemoryIntegrity(
         guarded = input;
       }
 
-      if (!cfg.dedupEnabled) return base.indexMemory(guarded);
+      if (!cfg.dedupEnabled) return insertAndJudge(guarded);
 
       // ── Replication Guard ─────────────────────────────────────────────────
       let decision: DedupDecision;
@@ -228,7 +285,7 @@ export function withMemoryIntegrity(
         logger.warn('memory-integrity: dedup probe failed — inserting', {
           err: (err as Error).message,
         });
-        return base.indexMemory(guarded);
+        return insertAndJudge(guarded);
       }
 
       // SHADOW MODE. The thresholds are placeholders until calibrated against
@@ -249,7 +306,9 @@ export function withMemoryIntegrity(
               });
           } catch { /* best-effort */ }
         }
-        return base.indexMemory(guarded);
+        const row = await insertAndJudge(guarded);
+        maybeEnqueueDedup(row, decision);
+        return row;
       }
 
       if (decision.action === 'reinforce' && decision.targetId) {
@@ -259,7 +318,7 @@ export function withMemoryIntegrity(
           // prune/dedupe runs concurrently). Nothing to reinforce — insert
           // rather than silently dropping the write.
           logger.debug('memory-integrity: reinforce target gone — inserting', { id: decision.targetId });
-          return base.indexMemory(guarded);
+          return insertAndJudge(guarded);
         }
         await base.reinforceMemory(decision.targetId);
         try {
@@ -280,10 +339,12 @@ export function withMemoryIntegrity(
       }
 
       if (decision.action === 'insert-linked') {
-        return base.indexMemory({ ...guarded, related_claim_ids: decision.relatedIds ?? [] });
+        const row = await insertAndJudge({ ...guarded, related_claim_ids: decision.relatedIds ?? [] });
+        maybeEnqueueDedup(row, decision);
+        return row;
       }
 
-      return base.indexMemory(guarded);
+      return insertAndJudge(guarded);
     },
   };
 }

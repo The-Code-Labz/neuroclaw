@@ -30,9 +30,13 @@
     "test:broker": "tsx tests/broker/run-all.ts",
     "test:broker-bounds": "tsx tests/broker/write-bounds.ts",
     "test:core-allowlist": "tsx --test src/tools/core-tool-allowlist.test.ts",
+    "test:bg-local-lane": "tsx --test src/agent/bg-local-lane.test.ts",
+    "test:injection-gate": "tsx --test src/memory/injection-gate.test.ts",
+    "test:embed-text-source": "tsx --test src/memory/embed-text-source.test.ts",
     "test:kev4b-gate": "tsx --test src/system/kev4b-gate.test.ts",
     "test:failed-turn-marker": "tsx --test src/system/failed-turn-marker.test.ts",
     "test:snapshot": "tsx --test src/tools/tool-schemas.snapshot.test.ts",
+    "test:image-localize": "tsx --test src/tools/image-localize.test.ts",
     "test:prompt-tools": "tsx --test src/agent/prompt-tool-names.test.ts",
     "test:gateway-ctx": "tsx --test src/providers/gateway-ctx-window.test.ts",
     "test:tool-result-cap": "tsx --test src/agent/tool-result-cap.test.ts",
@@ -43,6 +47,7 @@
     "test:mem-decay": "tsx --test src/memory/memory-decay.test.ts",
     "test:dream-consolidation": "tsx --test src/memory/dream-consolidation.test.ts",
     "test:dream-prefix-blocking": "tsx --test src/memory/dream-prefix-blocking.test.ts",
+    "test:dream-transform-gate": "tsx --test --experimental-test-module-mocks src/memory/dream-transform-gate.test.ts",
     "test:incomplete-turn": "tsx --test src/memory/incomplete-turn.test.ts",
     "test:contingent-premise": "tsx --test src/memory/memory-contingent-premise.test.ts",
     "test:drift": "tsx --test src/system/tool-drift-sniffer.test.ts",
@@ -64,6 +69,7 @@
     "test:drift-wiring": "tsx --test src/agent/drift-wiring.test.ts",
     "test:promissory": "tsx --test src/agent/promissory.test.ts",
     "test:fabrication-guard": "tsx --test src/agent/fabrication-guard-wiring.test.ts",
+    "test:repetition-guard": "tsx --test src/agent/repetition-guard.test.ts",
     "test:tool-capability": "tsx --test src/system/tool-capability-probe.test.ts",
     "test:dual-model": "tsx --test src/agent/dual-model.test.ts",
     "test:dual-model-db": "tsx --test src/agent/dual-model-db.test.ts",
@@ -104,7 +110,8 @@
     "test:upload-unavailable": "tsx --test src/system/upload-unavailable.test.ts",
     "test:bound-error": "tsx --test src/utils/bound-error-text.test.ts",
     "test:memory-graph": "tsx --test src/memory/memory-graph.test.ts",
-    "test:mindmap-layout": "tsx --test src/dashboard/v2/src/memory/mindmap-layout.test.ts"
+    "test:mindmap-layout": "tsx --test src/dashboard/v2/src/memory/mindmap-layout.test.ts",
+    "test:skill-forge-gate": "tsx --test src/system/skill-forge-gate.test.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.2.123",
@@ -141,7 +148,8 @@
     "undici": "^6",
     "ws": "^8.20.0",
     "yaml": "^2.8.4",
-    "zod": "^4"
+    "zod": "^4",
+    "pg": "^8.13.1"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.11",
@@ -157,6 +165,7 @@
     "typedoc": "^0.28.19",
     "typedoc-plugin-markdown": "^4.11.0",
     "typescript": "^5.5.0",
-    "vite": "^8.0.14"
+    "vite": "^8.0.14",
+    "@types/pg": "^8.15.6"
   }
 }

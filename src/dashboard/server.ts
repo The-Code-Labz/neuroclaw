@@ -46,6 +46,7 @@ import { startTaskHealthMonitor } from '../system/task-health';
 import { startCronScheduler } from '../system/cron-scheduler';
 import { startJobWorker } from '../system/job-worker';
 import { startNotebookIngestWorker } from '../system/notebook-ingest-worker';
+import { startCognitionWorker } from '../memory/cognition/worker';
 import { assertKbEmbeddingHealthy, assertMemoryEmbeddingHealthy, warnMemoryConfigInert } from '../kb/kb-embeddings';
 import { startStephanieScheduler } from '../system/stephanie';
 import { startTaskArchivist } from '../system/task-archivist';
@@ -871,6 +872,11 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   // Notebook async-ingestion worker (spec: notebook-rag-v2 §4.4). Idles unless
   // NOTEBOOK_ASYNC_INGEST_ENABLED (+ master flag) is on — safe to always start.
   startNotebookIngestWorker();
+  // Memory cognition worker (spec: 2026-11-01-memory-cognition-worker-p0).
+  // Idles unless MEMORY_COGNITION_ENABLED — and even then refuses to start
+  // while MEMORY_DEFENSE_DRY_RUN=true (C1a) or ARM_DEDUP+DEDUP_ENFORCE are
+  // both set (C8). Safe to always call.
+  startCognitionWorker();
   // task-watchdog RETIRED (P3). Its orphan + stuck predicates now live in
   // task-detectors.ts and are applied by the supervisor's recovery pass, which
   // arbitrates to one finding per task; its review-sweep moved into the same

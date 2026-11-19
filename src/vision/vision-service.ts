@@ -16,6 +16,7 @@ import { logHive } from '../system/hive-mind';
 import { logSpend } from '../system/model-spend';
 import { shrinkDataUriIfLarge } from './image-utils';
 import { triageImage, applyRoute, getLocalVisionClient, type TriageResult } from './ocr-triage';
+import { privacyGate, applyGate, getGateLocalClient, type GateVerdict } from './privacy-gate';
 
 export interface ImageAttachment {
   /** Public URL or data: URI. data: URIs work for VoidAI/OpenAI vision endpoints. */
@@ -88,6 +89,44 @@ function recordTriage(
 }
 
 /**
+ * Emit one `vision_privacy_gate` hive row per gated image.
+ *
+ * Logs EVIDENCE, never CONTENT. The PII scan deliberately records only the
+ * kinds that matched ('secret', 'iban', 'ssn') and never the matched strings:
+ * a hit is by definition something that must not be copied into a telemetry
+ * table. Likewise the face signal stores a count, not a crop.
+ *
+ * This is the point of shadow mode — the real-traffic verdict distribution and
+ * the false-positive rate on ordinary screenshots have to be measurable before
+ * anything is actually withheld from the cloud describer.
+ */
+function recordGate(v: GateVerdict | null, outcome: string, opts: DescribeOptions): void {
+  if (!v) return;
+  try {
+    logHive('vision_privacy_gate', `${v.decision}/${v.reason}`, undefined, {
+      agentName:   opts.agentName ?? null,
+      mode:        config.vision.privacyGate.mode,
+      decision:    v.decision,
+      reason:      v.reason,
+      outcome,                              // what actually happened to the call
+      calibration: v.calibration,           // thresholds are only valid for this tag
+      faces:       v.signals.faces,
+      // Recorded so faceMinConf can be tuned from REAL traffic instead of the
+      // 3-photo synthetic set. Corpus p50 was 0.712 and known photos 0.877-0.885.
+      faceMaxConf: v.signals.faceMaxConf,
+      d1Choice:    v.signals.d1Choice,
+      d1Prob:      v.signals.d1Prob,
+      piiKinds:    v.signals.piiKinds,      // kinds only — never values
+      signalErrors: v.signals.errors,
+      faceMs:      v.signals.faceMs ?? null,
+      ocrMs:       v.signals.ocrMs  ?? null,
+      d1Ms:        v.signals.d1Ms   ?? null,
+      totalMs:     v.totalMs,
+    });
+  } catch { /* telemetry is best-effort — never break the vision path */ }
+}
+
+/**
  * Describe an image as text. Returns a string suitable for inlining into
  * the agent's user message. On failure returns a short placeholder so the
  * agent at least sees "an image was attached but couldn't be processed"
@@ -135,7 +174,50 @@ export async function describeImage(att: ImageAttachment, opts: DescribeOptions 
     const triageCfg = config.vision.triage;
     // Remembers what we redirected AWAY from, so a local outage can fall back.
     let reroutedTo: { from: { provider: string; model: string } } | null = null;
-    if (triageCfg.mode === 'route') {
+
+    // ── Privacy gate ──────────────────────────────────────────────────────
+    // Runs BEFORE triage because it is the harder constraint: triage picks the
+    // better model, the gate decides whether a third party may see the image at
+    // all. A privacy veto is not negotiable by a cost heuristic, so when the
+    // gate redirects we skip triage entirely rather than let it re-decide.
+    const gateCfg = config.vision.privacyGate;
+    // Distinct from reroutedTo: a privacy redirect must NEVER fall back to the
+    // cloud provider on local failure. That fallback exists for triage, where a
+    // reroute is an optimisation; here it would turn every local hiccup into a
+    // silent leak of exactly the images we withheld.
+    let privacyLocked = false;
+    if (gateCfg.mode === 'shadow') {
+      // DETACHED, exactly like shadow triage. Awaiting here would charge every
+      // image 1 s (tier 1) to ~13 s (tier 1 + d1) for a verdict that by
+      // definition changes nothing — which is how an observability mode gets
+      // blamed for a latency regression and switched off before it has
+      // produced the dataset that justifies enforcing.
+      void privacyGate(imageUrl)
+        .then(v => recordGate(v, 'observed', opts))
+        .catch(() => { /* shadow telemetry must never surface an error */ });
+    } else if (gateCfg.mode === 'enforce') {
+      const verdict = await privacyGate(imageUrl);
+      const gated   = applyGate(verdict);
+      if (gated && 'withheld' in gated) {
+        // Must stay local, but no local describer is configured. Returning a
+        // cloud description here would make the gate decorative, so refuse.
+        recordGate(verdict, 'withheld', opts);
+        logger.warn('vision-service: image withheld by privacy gate, no local describer configured', {
+          reason: verdict.reason, signals: verdict.signals.errors,
+        });
+        return '(image withheld: classified privacy-sensitive and no local describer is configured)';
+      }
+      if (gated) {
+        provider      = gated.provider;
+        model         = gated.model;
+        privacyLocked = true;
+      }
+      recordGate(verdict, privacyLocked ? 'local' : verdict.decision, opts);
+    }
+
+    if (privacyLocked) {
+      // skip triage — the gate already pinned the destination
+    } else if (triageCfg.mode === 'route') {
       const tri    = await triageImage(imageUrl);
       const routed = applyRoute(tri, provider);
       if (routed && getLocalVisionClient()) {
@@ -154,7 +236,8 @@ export async function describeImage(att: ImageAttachment, opts: DescribeOptions 
     // client; a triage-selected local VLM uses the generic OpenAI-compatible
     // client; everything else uses the OpenRouter (Gemini) client.
     const pickClient = (p: string) =>
-      (p === triageCfg.localProvider && triageCfg.localProvider ? getLocalVisionClient() : null)
+      (p === gateCfg.localProvider   && gateCfg.localProvider   ? getGateLocalClient()   : null)
+      ?? (p === triageCfg.localProvider && triageCfg.localProvider ? getLocalVisionClient() : null)
       ?? (p === 'hermes' ? getHermesProxyClient() : getOpenRouterClient());
 
     const call = (p: string, m: string) =>
@@ -189,6 +272,17 @@ export async function describeImage(att: ImageAttachment, opts: DescribeOptions 
       // dead endpoint this path turns a hard failure into a normal Gemini
       // description. Only retries when we actually rerouted, so the default
       // path keeps its existing single-attempt semantics.
+      // A PRIVACY redirect is not an optimisation and must not be undone. If
+      // the local describer is down for a gated image, the correct outcome is
+      // no description — falling back to Gemini here would leak precisely the
+      // images the gate withheld, and would do it only during an outage, i.e.
+      // the moment nobody is watching.
+      if (privacyLocked) {
+        logger.warn('vision-service: local describer failed for gated image, NOT falling back to cloud', {
+          provider, model, err: (err as Error).message,
+        });
+        return '(image withheld: classified privacy-sensitive and the local describer is unavailable)';
+      }
       if (!reroutedTo) throw err;
       logger.warn('vision-service: local VLM failed, falling back', {
         from: provider, to: reroutedTo.from.provider, err: (err as Error).message,

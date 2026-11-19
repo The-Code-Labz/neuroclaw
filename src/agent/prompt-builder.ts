@@ -1,6 +1,7 @@
 import type { ChatCompletionMessageParam, ChatCompletionTool } from 'openai/resources';
 import type Anthropic from '@anthropic-ai/sdk';
 import { createHash } from 'crypto';
+import path from 'path';
 import { RESEARCH_DISCIPLINE, buildImageGenDiscipline, buildNotebookDiscipline, SSH_DISCIPLINE, SKILL_DISCIPLINE } from './prompt-fragments';
 import {
   getAllAgents,
@@ -17,7 +18,7 @@ import { formatAndDrainInbox } from './agent-inbox';
 import { getMemoryProvider } from '../memory/providers';
 import type { MemoryContext } from '../memory/memory-provider';
 import { getContext as getUserContext } from '../system/user-profiler';
-import { resolveWorkspace } from '../system/workspace';
+import { resolveWorkspace, workspaceRoot } from '../system/workspace';
 import { logger } from '../utils/logger';
 import { capHistoryByBytes } from '../utils/token-guard';
 import { logHive } from '../system/hive-mind';
@@ -144,7 +145,7 @@ You have a scoped workspace. Its literal absolute path is printed in the "Your w
 - **Absolute paths still work** for reading and editing existing code (shared-read model). Use them for real repository work — but only under the allowed roots (see below). Never invent conventional-looking paths like \`/workspace\`, \`/app\`, or \`/repo\`; those are container conventions this system does not use.
 - **Never create new project directories inside the app/deploy tree.** That tree is a live git checkout: files written there pollute \`git status\`, and a deploy-time \`git clean\`/\`reset --hard\` will delete your work without warning.
 
-If you need scratch that outlives the session TTL, write under \`"$WORKSPACE_DIR/_shared/<project>"\` — ALWAYS anchored to \`$WORKSPACE_DIR\`. Never a bare relative \`_shared/\`: that resolves against your current directory, so while doing repo work it lands inside the deploy tree — the exact thing this section forbids.`;
+If you need scratch that outlives the session TTL, write it under the **shared bucket** — its literal absolute path is printed in the "Your workspace" block below. Use that literal string, never \`$WORKSPACE_DIR/_shared/...\`: \`$WORKSPACE_DIR\` is NOT set in every shell (the Claude-native Bash tool does not export it), so that form silently expands to \`/_shared/...\` and writes to the filesystem ROOT. And never a bare relative \`_shared/\`: that resolves against your current directory, so while doing repo work it lands inside the deploy tree — the exact thing this section forbids.`;
 
 /**
  * The one piece of workspace guidance that CANNOT live in the cached sections.
@@ -178,7 +179,15 @@ function buildWorkspacePathBlock(
   const rootsLine = roots.length
     ? `\nFilesystem access is limited to these roots: ${roots.join(', ')} — paths outside them are refused.`
     : '';
-  return `\n\n### Your workspace\nLiteral path (usable directly in \`fs_*\` tools): \`${dir}\`\nIt starts EMPTY — clone or create what you need before reading from it.${rootsLine}`;
+  // Advertise the shared bucket as a LITERAL path too. Agents previously got
+  // only `"$WORKSPACE_DIR/_shared/<project>"`, and in any shell that does not
+  // export WORKSPACE_DIR (the Claude-native Bash tool inherits a plain
+  // process.env) that expanded to `/_shared/<project>` at the filesystem root.
+  let sharedLine = '';
+  try {
+    sharedLine = `\nShared scratch that outlives the session TTL (literal path — do NOT build it from \`$WORKSPACE_DIR\`): \`${path.join(workspaceRoot(), '_shared')}/<project>\``;
+  } catch { /* non-fatal: omit the line rather than fail prompt building */ }
+  return `\n\n### Your workspace\nLiteral path (usable directly in \`fs_*\` tools): \`${dir}\`\nIt starts EMPTY — clone or create what you need before reading from it.${sharedLine}${rootsLine}`;
 }
 
 // Token-optimization directives (spec 2026-07-10, Component A). Plain system-
@@ -702,6 +711,61 @@ export function buildAnthropicSystemBlocks(tiers: PromptTiers): Anthropic.Messag
  */
 export function flattenAnthropicSystemBlocks(blocks: Anthropic.Messages.TextBlockParam[]): string {
   return blocks.map(b => b.text).join('\n\n');
+}
+
+/**
+ * THE single composition point for transports that flatten the entire request
+ * into one system string (Claude CLI, Codex, gateway, tmux, sync). Every such
+ * site must call this instead of concatenating by hand — five sites previously
+ * each wrote their own `${stable+context}\n\n## Recent conversation\n${history}`
+ * and therefore each had to get the order right independently.
+ *
+ * ORDER IS LOAD-BEARING, and it is NOT the order you would write by hand:
+ *
+ *     [stable]  →  [## Recent conversation]  →  [## Current turn context]
+ *
+ * Prompt caching matches the longest common prefix, BYTE-EXACT. A block that
+ * changes invalidates everything BELOW it — so the cost of a volatile block is
+ * never its own size, it is the size of everything that follows it.
+ *
+ * The context tier holds the memory-recall block, which is rebuilt from the
+ * user's query on EVERY turn. The original order placed it ABOVE the
+ * transcript, which put the largest and fastest-growing part of the prompt
+ * underneath the most volatile part: the whole transcript re-prefilled at full
+ * price every turn instead of being read from cache at ~1/10th. Measured at the
+ * time of this change: 15,816 turns, ~330k mean input tokens per turn.
+ *
+ * History is append-only across turns, so `[stable][history]` is a genuine
+ * growing common prefix. Per-turn context belongs at the TAIL, after it.
+ *
+ * The explicit `## Current turn context` header is required, not cosmetic: this
+ * block now sits AFTER a transcript, and without a delimiter the model can read
+ * injected memory as if it were one more conversation turn.
+ *
+ * `PROMPT_TAIL_CONTEXT=false` restores the legacy order for a fast revert
+ * without a rebuild (restart required either way).
+ */
+export function composeFlatSystemPrompt(
+  stable: string,
+  context: string[],
+  priorHistoryText: string,
+): string {
+  const ctx = context.map(c => c.trim()).filter(Boolean).join('\n\n');
+  const history = priorHistoryText.trim()
+    ? `## Recent conversation\n${priorHistoryText}`
+    : '';
+
+  // Legacy order: context above history. Kept byte-identical to the pre-change
+  // assembly (no `## Current turn context` header) so the flag is a true revert.
+  if (!config.memory.promptTailContext) {
+    return [stable, ctx, history].filter(Boolean).join('\n\n');
+  }
+
+  return [
+    stable,
+    history,
+    ctx ? `## Current turn context\n${ctx}` : '',
+  ].filter(Boolean).join('\n\n');
 }
 
 // ── Memory-injection echo guard ───────────────────────────────────────────────

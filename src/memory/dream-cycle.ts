@@ -444,7 +444,13 @@ function jaccard(a: Set<string>, b: Set<string>): number {
 
 interface TransformStats { promoted: number; bumped: number }
 
-async function transform(memories: MemoryIndexRow[]): Promise<TransformStats> {
+export async function transform(memories: MemoryIndexRow[]): Promise<TransformStats> {
+  // Self-gate, same pattern as dedupe()/prune() below. Checked BEFORE
+  // getMemoryStore() so disabling this step touches no store at all — not
+  // just "promotes nothing" but genuinely inert, which is what Phase 2 needs
+  // to hold true during its taxonomy-merge DML window.
+  if (!config.dream.transformEnabled) return { promoted: 0, bumped: 0 };
+
   const store = await getMemoryStore();
   let promoted = 0;
   let bumped   = 0;
@@ -479,9 +485,15 @@ async function transform(memories: MemoryIndexRow[]): Promise<TransformStats> {
     const head = group[0];
     const newSalience = clamp01((head.salience ?? 0) + 0.1 * group.length);
     await store.updateMemory(head.id, { type: newType, salience: newSalience });
-    if (newType === 'procedural') {
-      SkillForge.generateFromMemory(head).catch(() => {});
-    }
+    // Skill authoring is DECOUPLED from memory promotion as of 2026-11-11.
+    // Promotion to the permanent `procedural` tier is not evidence that anyone
+    // wants a skill document, and coupling them minted two pieces of permanent
+    // debt from one classification. Measured before removal: 0 rows of
+    // `skill_promoted_from_memory` in hive_mind over the corpus' whole history
+    // — this trigger never authored a single skill, so nothing is lost. The
+    // generator was entirely the per-turn SkillForge.evaluate() path.
+    // SkillForge.generateFromMemory() still exists for explicit invocation and
+    // is itself gated OFF by config.skillForge.fromMemory.
     promoted++;
     promotedSigs.add(sig);   // guard against a duplicate signature later in THIS run too
     // Keep the rest (they still happened) but raise salience. They leave the

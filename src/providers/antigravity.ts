@@ -58,19 +58,15 @@ function resolveSettingsPath(): string {
 // writeModelToSettings() puts them straight into settings.json and agy rejects
 // anything it doesn't recognise ("Error: invalid model selection").
 //
-// Ground truth (re-verified live 2026-07-29, agy 1.1.8) from two sources that
-// agree: `agy models` (slugs) and the "Available models:" block agy prints when
-// handed an unknown --model. Update here when agy adds or removes models; the
-// live refresh below keeps availability in sync automatically.
+// Ground truth (re-verified live 2026-11-04, agy 1.5.0) via `agy models`, which
+// as of this version emits "slug<TAB>Display Name" pairs directly — no more
+// guessing. Gemini 3.6/3.5 Flash and 3.1 Pro have been retired and replaced by
+// the 3.8 Flash family. Update here when agy adds or removes models; the live
+// refresh below keeps availability in sync automatically.
 export const MODEL_DISPLAY_NAMES: Record<string, string> = {
-  'antigravity/gemini-3-6-flash-high':     'Gemini 3.6 Flash (High)',
-  'antigravity/gemini-3-6-flash-medium':   'Gemini 3.6 Flash (Medium)',
-  'antigravity/gemini-3-6-flash-low':      'Gemini 3.6 Flash (Low)',
-  'antigravity/gemini-3-5-flash-high':     'Gemini 3.5 Flash (High)',
-  'antigravity/gemini-3-5-flash-medium':   'Gemini 3.5 Flash (Medium)',
-  'antigravity/gemini-3-5-flash-low':      'Gemini 3.5 Flash (Low)',
-  'antigravity/gemini-3-1-pro-high':       'Gemini 3.1 Pro (High)',
-  'antigravity/gemini-3-1-pro-low':        'Gemini 3.1 Pro (Low)',
+  'antigravity/gemini-3-8-flash-high':     'Gemini 3.8 Flash (High)',
+  'antigravity/gemini-3-8-flash-medium':   'Gemini 3.8 Flash (Medium)',
+  'antigravity/gemini-3-8-flash-low':      'Gemini 3.8 Flash (Low)',
   'antigravity/claude-sonnet-4-6-thinking':'Claude Sonnet 4.6 (Thinking)',
   'antigravity/claude-opus-4-6-thinking':  'Claude Opus 4.6 (Thinking)',
   'antigravity/gpt-oss-120b-medium':       'GPT-OSS 120B (Medium)',
@@ -335,10 +331,14 @@ function deriveDisplayName(slug: string): string {
  * hard-disabled to stop the bleeding, which froze the list and left the entire
  * Gemini 3.6 family unselectable.
  *
- * `agy models` is a real subcommand: deterministic, one slug per line, exit 0.
- * The strict slug guard below is what makes re-enabling this safe — any prose
- * line (spaces/punctuation) is rejected rather than slugified into the catalog.
- * Returns display names because refreshAntigravity() keys off them.
+ * `agy models` is a real subcommand: deterministic, exit 0. As of agy 1.5.0 it
+ * emits "slug<TAB>Display Name" pairs — agy's own official display name, no
+ * more guessing/deriving. Older agy builds emitted one bare slug per line with
+ * no display name; that shape is still handled below as a fallback via the
+ * curated map / deriveDisplayName(), in case a future agy build reverts to it.
+ * The strict slug guard is what makes this safe either way — any prose line
+ * (spaces/punctuation, no tab) is rejected rather than slugified into the
+ * catalog. Returns display names because refreshAntigravity() keys off them.
  */
 export async function fetchAntigravityModels(timeoutMs = 15_000): Promise<string[]> {
   const cmd = resolveCliBinary();
@@ -356,11 +356,23 @@ export async function fetchAntigravityModels(timeoutMs = 15_000): Promise<string
       clearTimeout(timer);
       if (code !== 0) return resolve([]);
       const names: string[] = [];
+      const slugGuard = /^[a-z0-9][a-z0-9.-]*$/;
       for (const raw of out.split('\n')) {
-        const slug = raw.trim();
-        // Slug guard — a model id only: lowercase alnum/dot/dash, must contain a
-        // dash, no whitespace. Prose can never pass this.
-        if (!slug || !/^[a-z0-9][a-z0-9.-]*$/.test(slug) || !slug.includes('-')) continue;
+        const line = raw.trim();
+        if (!line) continue;
+        const tab = line.indexOf('\t');
+        if (tab !== -1) {
+          // Current format (agy >= 1.5.0): "slug<TAB>Display Name" — trust
+          // agy's own display name directly, skip guessing entirely.
+          const slug = line.slice(0, tab).trim();
+          const display = line.slice(tab + 1).trim();
+          if (!slug || !display || !slugGuard.test(slug)) continue;
+          names.push(display);
+          continue;
+        }
+        // Legacy format: bare slug per line, no display name supplied.
+        const slug = line;
+        if (!slugGuard.test(slug) || !slug.includes('-')) continue;
         const known = SLUG_DISPLAY_OVERRIDES[slug] ?? MODEL_DISPLAY_NAMES[slugifyAntigravityModel(slug)];
         if (known) { names.push(known); continue; }
         const derived = deriveDisplayName(slug);

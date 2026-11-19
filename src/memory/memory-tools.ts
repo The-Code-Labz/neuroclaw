@@ -10,6 +10,7 @@ import {
 import { initialSalience, clamp01, isKnownMemoryType, decayClassFor } from './memory-scorer';
 import { retrieve, toAgentFacing, type AgentFacingRetrieval } from './memory-retriever';
 import { findDuplicateMemoryId } from './memory-pipeline';
+import { gateInjectionCandidates } from './injection-gate';
 
 // ── In-memory prefetch cache for memory context blocks ───────────────────────
 // Reduces time-to-first-chunk by caching retrieval results across turns.
@@ -109,7 +110,7 @@ function _buildMemoryContextBlockInner(opts: {
   // the structural fix. Set MEMORY_PREINJECT_MIN_SCORE=0 to disable.
   const minScore = Number.isFinite(cfg.preinjectMinScore) ? cfg.preinjectMinScore : 0;
   return retrieve({ query: opts.query, agentId: opts.agentId ?? null, limit })
-    .then((result) => {
+    .then(async (result) => {
       if (result.total === 0) return '';
       const lines: string[] = ['', '---', '## Relevant long-term memory'];
       const groupBy: { label: string; key: keyof typeof result }[] = [
@@ -150,7 +151,36 @@ function _buildMemoryContextBlockInner(opts: {
       // Identity set, not titles — see applyExemptCap. When the cap is off this
       // set contains every hit, so the filter below is a provable no-op and the
       // emitted block is byte-identical.
-      const survivors = new Set(cap.kept);
+      let survivors = new Set(cap.kept);
+
+      // Local-model relevance gate — the LAST stage, and opt-in. Runs on the
+      // cap's survivors because every cheap filter should precede the expensive
+      // one: score floor and exempt cap are arithmetic, this is an LLM call.
+      //
+      // Ranked by SCORE here rather than reusing `flat`'s group order. The gate
+      // protects rank 1 from being dropped (injection-gate.ts safety property
+      // 2), and that guarantee is only meaningful against true retrieval rank —
+      // `flat` leads with the first *procedure*, which on a given query may be
+      // the weakest survivor in the block. Rendering still walks the original
+      // group order, so a non-running gate leaves the emitted block
+      // byte-identical.
+      let gateDropped = 0;
+      try {
+        const ranked = [...cap.kept].sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+        const verdict = await gateInjectionCandidates(opts.query, ranked);
+        if (verdict.ran) {
+          gateDropped = ranked.length - verdict.kept.length;
+          survivors   = new Set(verdict.kept);
+        }
+      } catch (err) {
+        // Defence in depth: gateInjectionCandidates is written never to throw,
+        // so this is unreachable by design. It exists because the cost of being
+        // wrong about that is an exception during prompt build, which costs the
+        // whole turn — far more than the memory lines the gate was trimming.
+        logger.warn('memory: injection gate threw — injecting unfiltered', {
+          error: (err as Error)?.message ?? String(err),
+        });
+      }
 
       let kept = 0;
       for (const g of groups) {
@@ -173,6 +203,14 @@ function _buildMemoryContextBlockInner(opts: {
         logger.debug('memory: preinject exempt cap dropped lines', {
           kept, exemptDropped: cap.dropped, cap: cfg.preinjectExemptMax,
         });
+      }
+      if (gateDropped > 0) {
+        // info, not debug, unlike its two siblings above. Those report
+        // arithmetic filters whose thresholds are inspectable in config; this
+        // one reports an LLM's judgement, which is the only stage here that can
+        // be wrong in a way no threshold review would reveal. The count is the
+        // single number that says whether the gate is trimming or shredding.
+        logger.info('memory: injection gate dropped lines', { kept, gateDropped });
       }
       lines.push('');
       lines.push('Cite these by title when they apply. Prefer reusing existing procedures over re-deriving them. ' +

@@ -36,8 +36,9 @@ setTracingDisabled(true);
 // Lives in ./promissory so the sub-agent plane (system/sub-agent-runner.ts) —
 // a completely separate loop that never touches this file — shares the SAME
 // pattern instead of drifting a second copy.
-import { isPromissory, isCompletionClaim, isDeliveryOnlyTool, isFabricatedMedia, isMediaProducingTool, honestFailureText } from './promissory';
+import { isPromissory, isCompletionClaim, isDeliveryOnlyTool, isFabricatedMedia, hasAnyMediaTag, isMediaProducingTool, isDeliveryClaim, isDeliveryProducingTool, honestFailureText } from './promissory';
 import { checkToolCallDrift } from '../system/tool-drift-sniffer';
+import { isRepeatingDegeneration } from './repetition-guard';
 
 export interface RunBackboneOpts {
   client:       OpenAI; // openai v4 — cast to v6 at the model constructor (bundled inside @openai/agents-openai)
@@ -161,6 +162,14 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
   // `search_memory`, which pushed okWorkToolCalls to 1 and thereby disarmed the
   // media arm for a turn that had produced no image whatsoever.
   let okMediaToolCalls = 0;
+  // Successful calls to a tool that actually DELIVERS a file to the user
+  // (`send_document`, `send_image_to_user`). Tracked separately from
+  // `okWorkToolCalls` for the same reason as `okMediaToolCalls` above: the
+  // 2026-11-19 Horikita incident ran a genuinely successful PDF-edit tool
+  // (pushing okWorkToolCalls to 1) and THEN claimed "I've sent the updated
+  // paystub" without ever calling send_document. One unrelated success must
+  // not disarm a claim about sending a file that was never attempted.
+  let okDeliveryToolCalls = 0;
   // Give-up condition (mirrors the claude-cli plane's CLAUDE_MAX_FAILED_TOOL_CALLS):
   // count FAILED tool calls this turn and bail early with a report-back note
   // instead of letting the model grind to the maxTurns backstop. Dispatchers
@@ -182,6 +191,19 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
   let failStreak = 0;                      // CONSECUTIVE failure streak — resets on any clean result; drives the bail
   let lastFailedTool = '';
   let lastFailure = '';
+  // Same-turn repetition breaker (2026-11-18, demo/litellm/qwen3.5-9b: a turn
+  // that kept emitting FRESH tokens on a tight content loop — ~12 stock
+  // sentences cycled for several minutes into a 49KB reply — trips neither the
+  // idle watchdog (never went silent) nor the absolute ceiling fast enough.
+  // See repetition-guard.ts. Checked inline on text deltas, throttled by
+  // `repeatCheckedLen` so the scan cost stays flat instead of scaling with
+  // total turn length. Distinct flag from the others so bailReportBack can
+  // report the real reason.
+  let repeatAborted = false;
+  let repeatCheckedLen = 0;
+  // Re-scanning on every tiny delta would make the check's cost scale with
+  // token count; this many new chars must accumulate before the next scan.
+  const REPEAT_CHECK_STRIDE_CHARS = 300;
   // Inactivity watchdog: a provider that stalls mid-generation otherwise leaves
   // the turn streaming nothing forever — the run heartbeats 'thinking' and never
   // reaches a terminal state, so nothing is ever delivered. Re-armed on every SDK
@@ -294,12 +316,14 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     // narrate-and-deliver turn masquerade as productive.
     const isWork = !isDeliveryOnlyTool(name);
     const isMedia = isMediaProducingTool(name);
+    const isDelivery = isDeliveryProducingTool(name);
     // One helper for all three success exits so a future exit cannot credit one
     // counter and silently forget the other.
     const creditSuccess = () => {
       failStreak = 0;
       if (isWork) okWorkToolCalls++;
       if (isMedia) okMediaToolCalls++;
+      if (isDelivery) okDeliveryToolCalls++;
     };
     let parsed: unknown;
     // Non-JSON result = a tool that ran and returned plain text → progress, wipe streak.
@@ -364,6 +388,13 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
       note = `\n\n---\n🛑 **Stopping — hit the ${maxMin}-minute ceiling for one turn.**\n\n` +
         (acc.length > 0 ? `Here's what I had so far above. ` : ``) +
         `That's the absolute cap for a single uninterrupted turn — reply to have me continue from here.`;
+    } else if (repeatAborted) {
+      logger.warn('openai-agents-backbone: aborted on same-turn repetition loop', {
+        agent: opts.agentName, provider: opts.providerKey, chars: acc.length, toolCalls,
+      });
+      note = `\n\n---\n🛑 **Stopping — the response got stuck repeating itself.**\n\n` +
+        `This looks like a generation loop rather than real progress, so I'm cutting the turn ` +
+        `instead of letting it run on. Tell me to continue and I'll try again.`;
     } else {
       const usedMs = idleAbortedBeforeFirstEvent ? firstEventMs : idleMs;
       logger.warn('openai-agents-backbone: aborted on stream inactivity', {
@@ -407,12 +438,27 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     sentToolCount = tools.length;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     sentToolNames = tools.map((t: any) => t?.name).filter((n: unknown): n is string => typeof n === 'string');
+    // litellm-only single-response degeneration guard (2026-11-18, demo/
+    // bumblebee/qwen3.5-9b: step_count=1 but 10,216 output tokens of the same
+    // sentence repeated ~80x). See config.openaiAgents.maxTokensLitellm for
+    // the full incident writeup. No-ops for every other provider.
+    const litellmAntiDegenSettings = opts.providerKey === 'litellm'
+      ? {
+          ...(config.openaiAgents.maxTokensLitellm > 0
+            ? { maxTokens: config.openaiAgents.maxTokensLitellm } : {}),
+          ...(config.openaiAgents.frequencyPenaltyLitellm
+            ? { frequencyPenalty: config.openaiAgents.frequencyPenaltyLitellm } : {}),
+        }
+      : {};
+    const hasModelSettings = !!opts.providerData || Object.keys(litellmAntiDegenSettings).length > 0;
     const agent = new Agent({
       name:         opts.agentName || 'agent',
       instructions: opts.systemPrompt,
       model,
       tools,
-      ...(opts.providerData ? { modelSettings: { providerData: opts.providerData } } : {}),
+      ...(hasModelSettings
+        ? { modelSettings: { ...litellmAntiDegenSettings, ...(opts.providerData ? { providerData: opts.providerData } : {}) } }
+        : {}),
     });
 
     // PREFLIGHT request-size guard (hermes only). The hermes proxy binary hard-
@@ -481,7 +527,16 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
       } else if (toolsInFlight === 0) {
         armIdle(); // model output while no tool runs — push the deadline forward
       }
-      if (mapped.kind === 'text') acc += mapped.delta;
+      if (mapped.kind === 'text') {
+        acc += mapped.delta;
+        if (!gaveUp && !repeatAborted && acc.length - repeatCheckedLen >= REPEAT_CHECK_STRIDE_CHARS) {
+          repeatCheckedLen = acc.length;
+          if (isRepeatingDegeneration(acc)) {
+            repeatAborted = true;
+            abort.abort();
+          }
+        }
+      }
       await bridgeBackendEvent(mapped, sink);
     }
     await stream.completed;
@@ -490,7 +545,7 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
 
     // Our deliberate aborts can land here instead of the catch — the SDK often
     // ends a signal-aborted streamed run gracefully rather than throwing.
-    if (gaveUp || idleAborted || absAborted || extAborted) return bailReportBack();
+    if (gaveUp || idleAborted || absAborted || extAborted || repeatAborted) return bailReportBack();
 
     // Prefer the SDK's finalOutput, but fall back to the streamed accumulation
     // if it's absent or empty (defensive — never return '' when text streamed).
@@ -552,6 +607,27 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     // so keying on the vendor was always the wrong axis.
     const claimedDone  = workToolCalls > 0 && isCompletionClaim(final);
     // ------------------------------------------------------------------------
+    // 2026-11-19 — WHY DELIVERY CLAIMS GET THEIR OWN ARM, NOT JUST THE
+    // GENERIC COMPLETION-CLAIM ONE ABOVE.
+    //
+    // Confirmed real incident: Horikita (litellm -> bumblebee/qwen3.5-9b) ran
+    // a PDF-edit script that genuinely SUCCEEDED (workToolCalls > 0,
+    // okWorkToolCalls > 0), then wrote "I've sent the updated paystub" with a
+    // before/after table — never called `send_document`. `isCompletionClaim`'s
+    // own regex matches that sentence; the miss was the GATE above
+    // (`okWorkToolCalls === 0`), which the unrelated PDF-edit success made
+    // false, so the claim was never even inspected. One successful call
+    // disarmed a check about a DIFFERENT action that was never attempted.
+    //
+    // Same shape as the 2026-10-06 media-arm fix below: ask the SPECIFIC
+    // question (did a tool that DELIVERS a file succeed) rather than the
+    // generic one (did anything succeed). `workToolCalls > 0` is kept as the
+    // anti-roleplay clause — see the comment on `claimedDone` above — so prose
+    // like "I've sent you my regards" on a pure-narrative turn (0 tool calls)
+    // still cannot reach this.
+    const claimedDelivery = workToolCalls > 0 && isDeliveryClaim(final);
+    const fakedDelivery = okDeliveryToolCalls === 0 && claimedDelivery;
+    // ------------------------------------------------------------------------
     // 2026-10-06 — WHY THE MEDIA ARM NO LONGER RIDES `okWorkToolCalls === 0`.
     //
     // It did, and that meant ONE successful unrelated call disarmed it. Kuroka
@@ -566,7 +642,38 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     // the matching question — did a MEDIA tool succeed — rather than the generic
     // one. The prose arms keep the generic gate: their subject really is "did
     // anything happen".
-    const fakedMedia   = okMediaToolCalls === 0 && isFabricatedMedia(final);
+    // 2026-11-18 — WHY `hasAnyMediaTag` IS ALSO CHECKED HERE, NOT JUST
+    // `isFabricatedMedia`.
+    //
+    // demo (litellm -> bumblebee/qwen3.5-9b), toolCalls: 0 (confirmed via
+    // runs.step_count — nothing ran at all, not even an unrelated call),
+    // produced a complete, well-formed `![alt](https://imgen.x.ai/xai-imgen/
+    // xai-tmp-imgen-<uuid>.jpeg)` tag in its narration. `isFabricatedMedia`
+    // correctly does NOT flag that shape — it is structurally identical to a
+    // genuine send_image_to_user passthrough, which `isFabricatedMedia` must
+    // keep accepting (see its own PLAUSIBLE_MEDIA_TARGET_RE comment; an
+    // earlier attempt to narrow that acceptance broke the documented real
+    // shape and risked discarding a genuinely successful forced retry).
+    //
+    // But when `toolCalls` — the RAW count, every tool, any outcome — is
+    // literally zero, there is no path by which ANY media tag, however
+    // well-formed, could be real: nothing ran to produce it. That is a
+    // strictly stronger and safer signal than `okMediaToolCalls === 0`, which
+    // only means no MEDIA tool succeeded and says nothing about whether some
+    // OTHER tool call happened and legitimately surfaced a real URL (e.g. a
+    // web-search result). Scoping to `toolCalls === 0` keeps this from ever
+    // firing on that case.
+    const fakedMedia   = okMediaToolCalls === 0 &&
+      (isFabricatedMedia(final) || (toolCalls === 0 && hasAnyMediaTag(final)));
+    // NOTE: `fakedProse` stays EXACTLY as it was before this fix — do not fold
+    // `claimedDelivery` in here. It is a fully independent OR'd arm below
+    // (`fakedDelivery`); a turn can satisfy both this and the delivery arm at
+    // once (okWorkToolCalls and okDeliveryToolCalls are independent counters),
+    // and that is harmless — only one retry ever fires (single `||` in the
+    // gate below), and the `kind` label checks `fakedDelivery` first so it is
+    // never misattributed. Folding it in here would also require updating the
+    // literal-text assertion pinned to this exact line in
+    // fabrication-guard-wiring.test.ts for zero behavioural gain.
     const fakedProse   = okWorkToolCalls === 0 && (isPromissory(final) || claimedDone);
     // Snapshot BEFORE the retry. The acceptance test after it must measure the
     // retry's own contribution as a DELTA: with the media arm able to fire while
@@ -574,10 +681,12 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     // pre-existing success as proof the retry worked and accept its output
     // unconditionally — laundering a second fabrication through as a result.
     const okWorkAtGate = okWorkToolCalls;
-    if (tools.length > 0 && (fakedProse || fakedMedia)) {
+    const okDeliveryAtGate = okDeliveryToolCalls;
+    if (tools.length > 0 && (fakedProse || fakedMedia || fakedDelivery)) {
       logger.warn('openai-agents-backbone: promissory-no-work detected, forcing retry', {
-        agent: opts.agentName, provider: opts.providerKey, workToolCalls, okWorkToolCalls, okMediaToolCalls,
+        agent: opts.agentName, provider: opts.providerKey, workToolCalls, okWorkToolCalls, okMediaToolCalls, okDeliveryToolCalls,
         kind: fakedMedia ? 'fabricated-media'
+            : fakedDelivery ? 'delivery-claim'
             : claimedDone && !isPromissory(final) ? 'completion-claim'
             : 'promissory',
         preview: final.trim().slice(0, 160),
@@ -589,7 +698,7 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
           instructions: opts.systemPrompt,
           model:        forcedModel,
           tools,
-          modelSettings: { ...(opts.providerData ? { providerData: opts.providerData } : {}), toolChoice: 'required' },
+          modelSettings: { ...litellmAntiDegenSettings, ...(opts.providerData ? { providerData: opts.providerData } : {}), toolChoice: 'required' },
         });
         let forcedToolCalls = 0;
         // The watchdogs were cleared when the first stream completed. Re-arm them
@@ -630,7 +739,7 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
         clearAbsolute();
         // A watchdog that tripped DURING the retry must bail the same way the
         // main path does, rather than falling through and reporting a "success".
-        if (gaveUp || idleAborted || absAborted || extAborted) return bailReportBack();
+        if (gaveUp || idleAborted || absAborted || extAborted || repeatAborted) return bailReportBack();
         // Fold the retry's spend into the turn total (it is a full extra LLM run;
         // omitting it under-reports cost by ~2x on every enforced turn).
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -649,12 +758,26 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
         // because it happened to run some unrelated tool successfully. Re-running
         // the structural detector on the retry's own output is a direct check and
         // needs no reasoning about which tool it chose.
-        const retryRefabricates = fakedMedia && isFabricatedMedia(retryText);
+        const retryRefabricatesMedia = fakedMedia && isFabricatedMedia(retryText);
+        // Same idea for a delivery-triggered retry: `retryNewOk > 0` only proves
+        // SOME tool succeeded, not that it was `send_document`/`send_image_to_user`.
+        // A retry that calls an unrelated tool successfully but STILL writes
+        // "I've sent the file" without a matching delivery-tool success is the
+        // exact same fabrication this arm exists to catch, one layer deeper.
+        const retryDeliveryNewOk = okDeliveryToolCalls - okDeliveryAtGate;
+        const retryRefabricatesDelivery =
+          fakedDelivery && retryDeliveryNewOk === 0 && isDeliveryClaim(retryText);
+        const retryRefabricates = retryRefabricatesMedia || retryRefabricatesDelivery;
         if (retryNewOk > 0 && !retryRefabricates) {
           final = retryText || final;
           logger.info('openai-agents-backbone: forced retry did real work', {
-            agent: opts.agentName, forcedToolCalls, okWorkToolCalls, okMediaToolCalls, retryNewOk,
+            agent: opts.agentName, forcedToolCalls, okWorkToolCalls, okMediaToolCalls, okDeliveryToolCalls, retryNewOk,
           });
+        } else if (retryRefabricatesDelivery) {
+          logger.warn('openai-agents-backbone: forced retry re-claimed delivery without a matching tool call', {
+            agent: opts.agentName, provider: opts.providerKey, forcedToolCalls, retryNewOk,
+          });
+          final = honestFailureText(false);
         } else if (retryRefabricates) {
           logger.warn('openai-agents-backbone: forced retry fabricated media again', {
             agent: opts.agentName, provider: opts.providerKey, forcedToolCalls, retryNewOk,
@@ -669,7 +792,8 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
             `I'm not going to report success I don't have. Tell me how you'd like to proceed.`;
         } else {
           logger.warn('openai-agents-backbone: forced tool_choice still produced zero tool calls', {
-            agent: opts.agentName, provider: opts.providerKey, kind: fakedMedia ? 'fabricated-media' : 'promissory',
+            agent: opts.agentName, provider: opts.providerKey,
+            kind: fakedMedia ? 'fabricated-media' : fakedDelivery ? 'delivery-claim' : 'promissory',
           });
           final = honestFailureText(fakedMedia);
         }
@@ -679,7 +803,7 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
         // A watchdog abort surfaces here as a thrown AbortError on some SDK paths —
         // route it to the same report-back the main stream uses instead of the
         // generic "hit an error" text, which would misreport a timeout as a tool bug.
-        if (gaveUp || idleAborted || absAborted || extAborted) return bailReportBack();
+        if (gaveUp || idleAborted || absAborted || extAborted || repeatAborted) return bailReportBack();
         logger.warn('openai-agents-backbone: forced tool_choice retry failed', {
           agent: opts.agentName, provider: opts.providerKey, message: (forceErr as Error).message,
         });
@@ -787,7 +911,7 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     const message = (err as Error).message ?? String(err);
     // Deliberate-abort paths (give-up after repeated tool failures, or the idle
     // watchdog). Report back as a normal completion — never an error turn.
-    if (gaveUp || idleAborted || absAborted || extAborted) return bailReportBack();
+    if (gaveUp || idleAborted || absAborted || extAborted || repeatAborted) return bailReportBack();
     // MaxTurnsExceeded backstop: the model did real (non-failing) work but blew
     // through the turn cap. Also a report-back completion, not an error — the
     // partial progress is real and the user can say "continue".

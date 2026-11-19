@@ -239,6 +239,104 @@ export function isCompletionClaim(text: string | null | undefined): boolean {
 }
 
 // ---------------------------------------------------------------------------
+// DELIVERY CLAIMS — a narrower sibling of the completion claim, gated
+// DIFFERENTLY on purpose. Added 2026-11-19.
+//
+// CONFIRMED REAL INCIDENT (Horikita, litellm -> bumblebee/qwen3.5-9b): a turn
+// ran a PDF-editing script that genuinely succeeded (okWorkToolCalls > 0), and
+// in the SAME turn the model wrote "I've sent the updated paystub" with a
+// before/after table, having never called `send_document`. Caught only because
+// the user asked "did you even call the send file to user tool" and the agent
+// admitted it two turns later.
+//
+// `isCompletionClaim`'s OWN regex already matches "I've sent…" — the miss was
+// never the pattern, it was the GATE. `okWorkToolCalls === 0` asks "did
+// anything succeed this turn", which the PDF edit satisfies, so the completion
+// arm's gate (`workToolCalls > 0 && okWorkToolCalls === 0`) was false and the
+// claim was never even inspected — one unrelated success disarmed a check
+// about a COMPLETELY DIFFERENT action (sending that file) that was never
+// attempted at all.
+//
+// The fix is the same shape as the 2026-10-06 media-arm fix above: stop
+// asking the generic "did anything happen" question and ask the SPECIFIC one
+// — did a tool that actually DELIVERS a file to the user succeed THIS TURN.
+// Callers must gate this on `okDeliveryToolCalls === 0`, not `okWorkToolCalls`.
+//
+// SCOPE, deliberately narrow: this covers the confirmed shape — claiming a
+// file was sent/attached/uploaded/delivered/emailed to the user — because that
+// is the one with a real incident and a real matching tool (`send_document`,
+// `send_image_to_user`). Generalizing to every completion verb (e.g. "saved to
+// the vault", "published") would require matching each to ITS OWN delivery
+// tool, which does not exist generically yet and would multiply false-positive
+// surface across every agent in this shared file for no measured incident.
+// Add those narrowly, incident-by-incident, the same way this file always has.
+
+/** Past-tense verbs that specifically claim a file reached the USER. */
+const DELIVERY_VERB_PAST = '(?:sent|attached|uploaded|delivered|emailed)';
+
+/**
+ * Nouns that make a delivery verb concrete rather than metaphorical ("I've
+ * sent you my regards" must not match). Deliberately file/document/image
+ * shaped — the two real delivery tools (`send_document`, `send_image_to_user`)
+ * only ever move one of these.
+ */
+const DELIVERY_ARTIFACT_NOUN =
+  '(?:file|document|doc|pdf|image|picture|photo|report|spreadsheet|attachment|' +
+  'invoice|pay\\s*stub|contract|worksheet|presentation|slide\\s*deck|zip|archive|' +
+  'csv|xlsx?|docx?)';
+
+export const DELIVERY_CLAIM_RE = new RegExp(
+  '(?:' +
+    // "I've sent the updated paystub", "we have now uploaded the file"
+    `\\b(?:i'?ve|i have|we'?ve|we have)\\s+(?:now\\s+|just\\s+|already\\s+|successfully\\s+|finally\\s+)*` +
+      `${DELIVERY_VERB_PAST}\\b[^.!?\\n]{0,40}\\b${DELIVERY_ARTIFACT_NOUN}\\b` +
+    '|' +
+    // "the updated paystub has been sent"  (artifact BEFORE the verb)
+    `\\b${DELIVERY_ARTIFACT_NOUN}\\b[^.!?\\n]{0,60}\\b(?:has|have|had)\\s+been\\s+${DELIVERY_VERB_PAST}\\b` +
+    '|' +
+    // "has been sent the updated file"     (artifact AFTER the verb)
+    `\\b(?:has|have|had)\\s+been\\s+${DELIVERY_VERB_PAST}\\b[^.!?\\n]{0,40}\\b${DELIVERY_ARTIFACT_NOUN}\\b` +
+    '|' +
+    // "successfully sent the file" / "sent the file successfully"
+    `\\bsuccessfully\\s+${DELIVERY_VERB_PAST}\\b[^.!?\\n]{0,40}\\b${DELIVERY_ARTIFACT_NOUN}\\b` +
+    '|' +
+    `\\b${DELIVERY_VERB_PAST}\\b[^.!?\\n]{0,40}\\b${DELIVERY_ARTIFACT_NOUN}\\b[^.!?\\n]{0,20}\\bsuccessfully\\b` +
+    '|' +
+    // "please find attached", "attached is the report"
+    `\\b(?:please\\s+)?find\\s+attached\\b` +
+    '|' +
+    `\\battached\\s+(?:is|are|you'?ll find|below is)\\b` +
+  ')',
+  'i',
+);
+
+/**
+ * True when `text` claims a file reached the user via a specific delivery
+ * action (sent/attached/uploaded/delivered/emailed). Callers must require
+ * `okDeliveryToolCalls === 0` — NOT the generic `okWorkToolCalls === 0` — see
+ * the gating note above: an unrelated successful tool call must not disarm a
+ * claim about a DIFFERENT action that was never attempted.
+ */
+export function isDeliveryClaim(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return DELIVERY_CLAIM_RE.test(text);
+}
+
+/**
+ * True when a successful call to `tool` means a file was actually DELIVERED to
+ * the user (as opposed to merely produced/edited). Broad prefix match rather
+ * than an enumerated allowlist — same reasoning as `isMediaProducingTool`:
+ * every real delivery tool in the registry is named `send_<noun>`
+ * (`send_document`, `send_image_to_user`), and over-matching a future
+ * `send_*` tool is the safe direction.
+ */
+export function isDeliveryProducingTool(tool: string | null | undefined): boolean {
+  if (!tool) return false;
+  const base = tool.replace(/^mcp__.*?__/, '');
+  return /^send_/i.test(base);
+}
+
+// ---------------------------------------------------------------------------
 // FABRICATED MEDIA — the third fabrication class, and the only one that is
 // STRUCTURAL rather than linguistic.
 //
@@ -357,6 +455,35 @@ const TRUNCATED_MEDIA_TAG_RE = new RegExp(
   '!\\[[^\\]]{' + FABRICATED_MEDIA_MIN_ALT_CHARS + ',}$',
 );
 
+// CORRECTION, same day (2026-11-18): an earlier version of this comment and
+// regex narrowed this to drop `https?:\/\/` entirely, reasoning that demo
+// (litellm -> bumblebee/qwen3.5-9b) fabricated `![alt](https://imgen.x.ai/
+// xai-imgen/xai-tmp-imgen-<uuid>.jpeg)` on a `toolCalls: 0` turn and that no
+// legitimate emitter needed the https branch because a real passthrough
+// success implies `okMediaToolCalls > 0`. Both halves of that reasoning were
+// wrong, caught by the existing test suite before deploy, not after:
+//   (1) `isFabricatedMedia` is NOT only ever consulted behind that gate — the
+//       forced-retry path (openai-agents-backbone.ts) calls it directly on
+//       the retry's own output (`retryRefabricates`) to decide whether a
+//       retry that DID call a tool successfully (`retryNewOk > 0`) should
+//       still be discarded. Narrowing this regex made that check fire on
+//       every well-formed https tag, including a genuinely successful one —
+//       i.e. it would have DISCARDED a real delivered image and replaced it
+//       with a failure message. That is a strictly worse bug than the one
+//       being fixed.
+//   (2) `send_image_to_user` accepts an arbitrary external URL as passthrough
+//       (registry.ts "passthrough url" log line) with no domain allowlist, so
+//       `https://imgen.x.ai/...` is a genuine, tested, real delivery shape
+//       (see promissory.test.ts "ignores every REAL delivery shape") — not
+//       something invented for this incident.
+// The actual fix for demo's case lives in openai-agents-backbone.ts instead:
+// when `toolCalls === 0` (nothing ran at all, the strongest possible signal),
+// ANY complete media tag is fabricated regardless of how plausible its URL
+// looks, because nothing could have produced it. See hasAnyMediaTag() below.
+// This function's job stays narrower and gate-independent: catch only the
+// shapes that are STRUCTURALLY impossible to be real (missing/empty/prose
+// target, truncated tag) so it stays safe to call without knowing whether a
+// tool succeeded.
 const PLAUSIBLE_MEDIA_TARGET_RE =
   /^(?:https?:\/\/|data:|blob:|file:|attachment:|sandbox:|\/|\.\.?\/|[\w.\-/]+\.(?:png|jpe?g|gif|webp|svg|avif|bmp|mp4|webm|mov))/i;
 
@@ -396,6 +523,35 @@ export function isFabricatedMedia(text: string | null | undefined): boolean {
   // whitespace, and a truncated stream routinely ends with some.
   if (TRUNCATED_MEDIA_TAG_RE.test(scrubbed.trimEnd())) return true;
   return false;
+}
+
+/**
+ * True when `text` contains ANY complete `![alt](target)` media tag, with no
+ * judgement on whether the target looks plausible — unlike `isFabricatedMedia`,
+ * this also matches a perfectly well-formed tag.
+ *
+ * MEASURED 2026-11-18 (demo, litellm -> bumblebee/qwen3.5-9b): a `toolCalls: 0`
+ * turn (confirmed via `runs.step_count`) whose final_output contained a
+ * complete, syntactically valid `![alt](https://imgen.x.ai/xai-imgen/
+ * xai-tmp-imgen-<uuid>.jpeg)` tag — `isFabricatedMedia` correctly does not
+ * flag this (it is structurally indistinguishable from the real passthrough
+ * shape that function must keep accepting, see the comment on
+ * PLAUSIBLE_MEDIA_TARGET_RE above), yet the model had not called any tool at
+ * all, so nothing could have produced that URL.
+ *
+ * ONLY safe to use when the caller independently knows zero tool calls ran
+ * AT ALL this turn (raw `toolCalls === 0`, not `okMediaToolCalls === 0` —
+ * a different, unrelated successful tool call does not make a media claim
+ * any more real, but it also does not make this stronger check necessary;
+ * `isFabricatedMedia`'s narrower shapes already cover that case). Do not
+ * wire this into the retry-acceptance check (`retryRefabricates`): a forced
+ * retry that actually calls a tool (`retryNewOk > 0`) may legitimately
+ * produce a well-formed tag, and this function would wrongly flag it.
+ */
+export function hasAnyMediaTag(text: string | null | undefined): boolean {
+  if (!text) return false;
+  const scan = new RegExp(MEDIA_TAG_SCAN_SRC, 'g');
+  return scan.test(stripCodeRegions(text));
 }
 
 /**
