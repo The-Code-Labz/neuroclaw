@@ -31,6 +31,7 @@
     "test:broker-bounds": "tsx tests/broker/write-bounds.ts",
     "test:core-allowlist": "tsx --test src/tools/core-tool-allowlist.test.ts",
     "test:bg-local-lane": "tsx --test src/agent/bg-local-lane.test.ts",
+    "test:injection-gate": "tsx --test src/memory/injection-gate.test.ts",
     "test:kev4b-gate": "tsx --test src/system/kev4b-gate.test.ts",
     "test:failed-turn-marker": "tsx --test src/system/failed-turn-marker.test.ts",
     "test:snapshot": "tsx --test src/tools/tool-schemas.snapshot.test.ts",
