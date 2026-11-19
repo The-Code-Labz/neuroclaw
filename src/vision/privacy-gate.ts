@@ -314,6 +314,34 @@ async function d1Call(bytes: Buffer, t0: number): Promise<{ choice: string; prob
   return { choice, prob, ms: Date.now() - t0 };
 }
 
+// ── Capability vs availability ────────────────────────────────────────────
+/**
+ * Is this d1 failure a CONFIGURATION fault rather than a transient one?
+ *
+ * A llama-server launched without an `--mmproj` loads the same GGUF but has no
+ * vision projector, so it answers every image request with
+ *   501 "This server does not support image input for decisions"
+ * in ~150 ms. That is indistinguishable from a timeout in the error list, and
+ * both resolve to the same veto — which is how a misconfigured node silently
+ * became 41.5% of all recorded verdicts (measured 2026-11-19: the /d1 HAProxy
+ * pool balanced across jazz, which had no projector, so ~50% of gate calls
+ * 501'd and every one became a privacy veto for no privacy reason).
+ *
+ * The VETO is unchanged — a signal that did not answer has not voted 'safe'.
+ * What changes is that the cause is now named, so the next occurrence is one
+ * log line instead of a four-hour investigation.
+ */
+function isCapabilityError(msg: string): boolean {
+  const m = msg.toLowerCase();
+  return m.includes('does not support image')
+      || m.includes('no vision')
+      || m.includes('not multimodal')
+      || /\b501\b/.test(m);
+}
+
+/** One ERROR per process: the condition is static config, and telemetry counts the rest. */
+let warnedIncapable = false;
+
 // ── The gate ──────────────────────────────────────────────────────────────
 
 /**
@@ -385,7 +413,23 @@ export async function privacyGate(url: string): Promise<GateVerdict> {
     const r = await d1Signal(bytes);
     sig.d1Choice = r.choice; sig.d1Prob = r.prob; sig.d1Ms = r.ms;
   } catch (err) {
-    sig.errors.push(`d1: ${(err as Error).message.slice(0, 90)}`);
+    const msg = (err as Error).message;
+    sig.errors.push(`d1: ${msg.slice(0, 90)}`);
+    // Still a veto either way. But a capability fault means the CONFIGURED
+    // endpoint can never answer, so every image will be withheld until it is
+    // fixed — that deserves an ERROR naming the remedy, not a quiet 'local'.
+    if (isCapabilityError(msg)) {
+      if (!warnedIncapable) {
+        warnedIncapable = true;
+        logger.error('privacy-gate: configured d1 endpoint CANNOT accept image input — every image will be vetoed to local until this is fixed', {
+          d1Url: g.d1Url,
+          err: msg.slice(0, 160),
+          remedy: 'point VISION_GATE_D1_URL at an image-capable d1-3B node (llama-server launched WITH --mmproj), or remove the incapable node from the pool',
+          note: 'subsequent occurrences are counted in hive vision_privacy_gate telemetry as local/semantic_incapable, not re-logged',
+        });
+      }
+      return seal('local', 'semantic_incapable');
+    }
     return seal('local', 'semantic_unavailable');
   }
 
