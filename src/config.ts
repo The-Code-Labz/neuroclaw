@@ -289,6 +289,15 @@ export const config = {
       // byte-identical passthrough.
       preinjectDedupEnabled:          (process.env.MEMORY_PREINJECT_DEDUP ?? 'true').toLowerCase() !== 'false',
       preinjectDedupLookbackMessages: parseInt(process.env.MEMORY_PREINJECT_DEDUP_LOOKBACK ?? '20', 10),
+      // Prompt-cache tiering: place the per-turn context tier AFTER the
+      // flattened transcript instead of before it (see composeFlatSystemPrompt
+      // in agent/prompt-builder.ts). The memory-recall block is rebuilt from
+      // the user's query every turn, so sitting ABOVE the transcript made the
+      // entire transcript re-prefill at full price each turn instead of being
+      // read from cache at ~1/10th. Default ON. Set
+      // MEMORY_PROMPT_TAIL_CONTEXT=false to restore the legacy order
+      // byte-for-byte if prompt-ordering behaviour regresses.
+      promptTailContext: (process.env.MEMORY_PROMPT_TAIL_CONTEXT ?? 'true').toLowerCase() !== 'false',
       // Composite-score floor for pre-injection. Raised 0.45 -> 0.58 on
       // 2026-10-08 after a 12-query nonsense probe against the live corpus
       // (Jibril, harness-measured) showed 0.45 ADMITS JUNK: gibberish queries

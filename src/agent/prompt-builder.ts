@@ -713,6 +713,61 @@ export function flattenAnthropicSystemBlocks(blocks: Anthropic.Messages.TextBloc
   return blocks.map(b => b.text).join('\n\n');
 }
 
+/**
+ * THE single composition point for transports that flatten the entire request
+ * into one system string (Claude CLI, Codex, gateway, tmux, sync). Every such
+ * site must call this instead of concatenating by hand — five sites previously
+ * each wrote their own `${stable+context}\n\n## Recent conversation\n${history}`
+ * and therefore each had to get the order right independently.
+ *
+ * ORDER IS LOAD-BEARING, and it is NOT the order you would write by hand:
+ *
+ *     [stable]  →  [## Recent conversation]  →  [## Current turn context]
+ *
+ * Prompt caching matches the longest common prefix, BYTE-EXACT. A block that
+ * changes invalidates everything BELOW it — so the cost of a volatile block is
+ * never its own size, it is the size of everything that follows it.
+ *
+ * The context tier holds the memory-recall block, which is rebuilt from the
+ * user's query on EVERY turn. The original order placed it ABOVE the
+ * transcript, which put the largest and fastest-growing part of the prompt
+ * underneath the most volatile part: the whole transcript re-prefilled at full
+ * price every turn instead of being read from cache at ~1/10th. Measured at the
+ * time of this change: 15,816 turns, ~330k mean input tokens per turn.
+ *
+ * History is append-only across turns, so `[stable][history]` is a genuine
+ * growing common prefix. Per-turn context belongs at the TAIL, after it.
+ *
+ * The explicit `## Current turn context` header is required, not cosmetic: this
+ * block now sits AFTER a transcript, and without a delimiter the model can read
+ * injected memory as if it were one more conversation turn.
+ *
+ * `PROMPT_TAIL_CONTEXT=false` restores the legacy order for a fast revert
+ * without a rebuild (restart required either way).
+ */
+export function composeFlatSystemPrompt(
+  stable: string,
+  context: string[],
+  priorHistoryText: string,
+): string {
+  const ctx = context.map(c => c.trim()).filter(Boolean).join('\n\n');
+  const history = priorHistoryText.trim()
+    ? `## Recent conversation\n${priorHistoryText}`
+    : '';
+
+  // Legacy order: context above history. Kept byte-identical to the pre-change
+  // assembly (no `## Current turn context` header) so the flag is a true revert.
+  if (!config.memory.promptTailContext) {
+    return [stable, ctx, history].filter(Boolean).join('\n\n');
+  }
+
+  return [
+    stable,
+    history,
+    ctx ? `## Current turn context\n${ctx}` : '',
+  ].filter(Boolean).join('\n\n');
+}
+
 // ── Memory-injection echo guard ───────────────────────────────────────────────
 //
 // WHY: memory rows — especially `session_summary` rows — are DISTILLED FROM

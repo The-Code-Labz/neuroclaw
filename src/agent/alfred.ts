@@ -84,6 +84,7 @@ import {
   clearHistory,
   buildAnthropicSystemBlocks,
   flattenAnthropicSystemBlocks,
+  composeFlatSystemPrompt,
   echoFilterTierContext,
   type ChatImageAttachment,
 } from './prompt-builder';
@@ -1041,9 +1042,9 @@ async function chatStreamClaudeCli(
   const activeSystemPrompt = flattenAnthropicSystemBlocks(anthropicSystemBlocks);
 
   const priorHistoryText = flattenAnthropicHistoryAsText(history);
-  const finalSystemPrompt = priorHistoryText
-    ? `${activeSystemPrompt}\n\n## Recent conversation\n${priorHistoryText}`
-    : activeSystemPrompt;
+  // Ordering is owned by composeFlatSystemPrompt (per-turn context goes AFTER
+  // the transcript so the transcript stays inside the cacheable prefix).
+  const finalSystemPrompt = composeFlatSystemPrompt(tiers.stable, echo.context, priorHistoryText);
 
   // Gateway agents (claude-gateway / kimi / minimax) drive their model through an
   // Anthropic endpoint; everything else uses subscription-OAuth Claude. The model
@@ -1360,15 +1361,13 @@ async function chatStreamCodexCli(
     skipHistory: useCodexAppServer,
     sessionId, agentId, transport: 'codex-cli',
   });
-  const activeSystemPrompt = [tiers.stable, ...echo.context].join('\n\n');
-
   // App-server path uses persistent threads: history is injected as structured
   // Responses-API items, so the lossy text flatten is omitted to avoid duplicate
   // context. The CLI path remains stateless and still needs the flatten.
   const priorHistoryText = useCodexAppServer ? '' : flattenAnthropicHistoryAsText(history);
-  const finalSystemPrompt = priorHistoryText
-    ? `${activeSystemPrompt}\n\n## Recent conversation\n${priorHistoryText}`
-    : activeSystemPrompt;
+  // Ordering is owned by composeFlatSystemPrompt — see the note there on why
+  // per-turn context must sit AFTER the transcript.
+  const finalSystemPrompt = composeFlatSystemPrompt(tiers.stable, echo.context, priorHistoryText);
 
   const configuredModel = agentRecord?.model;
   const liveCodexModels = listCatalog({ provider: 'codex' }).map(r => r.model_id);
@@ -1508,12 +1507,10 @@ async function chatStreamOpencodeCli(
   const echo = echoFilterTierContext(tiers, history, {
     sessionId, agentId, transport: 'opencode-cli',
   });
-  const activeSystemPrompt = [tiers.stable, ...echo.context].join('\n\n');
-
   const priorHistoryText = flattenAnthropicHistoryAsText(history);
-  const finalSystemPrompt = priorHistoryText
-    ? `${activeSystemPrompt}\n\n## Recent conversation\n${priorHistoryText}`
-    : activeSystemPrompt;
+  // Ordering is owned by composeFlatSystemPrompt — see the note there on why
+  // per-turn context must sit AFTER the transcript.
+  const finalSystemPrompt = composeFlatSystemPrompt(tiers.stable, echo.context, priorHistoryText);
 
   const model = agentRecord?.model || 'opencode-latest';
   const trace = createChatTrace(sessionId, agentId, agentRecord?.name, userMessage);
@@ -1728,9 +1725,11 @@ async function chatStreamAntigravityCli(
   } else {
     // --print fallback: stateless subprocess per turn — inject context + history.
     const priorHistoryText = flattenAnthropicHistoryAsText(history);
-    const finalSystemPrompt = priorHistoryText
-      ? `${activeSystemPrompt}${contextBlock ? '\n\n' + contextBlock : ''}\n\n## Recent conversation\n${priorHistoryText}`
-      : `${activeSystemPrompt}${contextBlock ? '\n\n' + contextBlock : ''}`;
+    // Ordering is owned by composeFlatSystemPrompt — see the note there on why
+    // per-turn context must sit AFTER the transcript.
+    const finalSystemPrompt = composeFlatSystemPrompt(
+      activeSystemPrompt, echo.context, priorHistoryText,
+    );
     promptForTokens = finalSystemPrompt;
 
     const generation = trace?.generation({
@@ -2071,9 +2070,10 @@ async function chatStreamPlainAnthropic(
   const echo = echoFilterTierContext(tiers, history, {
     sessionId, agentId, transport: 'plain-anthropic',
   });
-  let sys = [tiers.stable, ...echo.context].join('\n\n');
   const priorText = flattenAnthropicHistoryAsText(history);
-  if (priorText) sys += `\n\n## Recent conversation\n${priorText}`;
+  // Ordering is owned by composeFlatSystemPrompt — see the note there on why
+  // per-turn context must sit AFTER the transcript.
+  const sys = composeFlatSystemPrompt(tiers.stable, echo.context, priorText);
 
   let text = '';
   try {

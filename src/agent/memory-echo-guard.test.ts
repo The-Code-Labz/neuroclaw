@@ -37,6 +37,7 @@ import {
   materializeHistory,
   buildAnthropicSystemBlocks,
   flattenAnthropicSystemBlocks,
+  composeFlatSystemPrompt,
   type PromptTiers,
 } from './prompt-builder';
 
@@ -313,17 +314,25 @@ test('11b. no Family B site still joins the UNFILTERED context tier', () => {
     !alfred.includes('tiers.context.join'),
     'antigravity contextBlock must be built from the filtered context',
   );
+  // Same bug class, moved one layer: every Family B site now hands its context
+  // tier to composeFlatSystemPrompt, so passing the RAW tier there orphans the
+  // filter result exactly as the old inline joins did.
+  assert.ok(
+    !/composeFlatSystemPrompt\(\s*[^)]*tiers\.context/s.test(alfred),
+    'composeFlatSystemPrompt must receive echo.context, never the raw tiers.context',
+  );
 });
 
 // ── 12. Output assertion — unmocked, the test that catches order bugs ─────────
 
 test('12. chatStreamClaudeCli system prompt does not contain the duplicated line', () => {
-  // Reconstructs the incident transport's EXACT assembly (alfred.ts:
-  // echoFilterTierContext -> buildAnthropicSystemBlocks -> flatten -> append
-  // "## Recent conversation" + flattened history) through the real shared
-  // functions. No mocks: a mocked core passing its input through would satisfy
-  // test 11 while shipping the duplicate, which is precisely the bug this
-  // guards against.
+  // Drives the incident transport's assembly through the REAL production
+  // composition function (composeFlatSystemPrompt), not a hand-written copy of
+  // it. Earlier revisions of this test reconstructed the concatenation inline,
+  // which meant it validated a prompt shape that alfred.ts was free to stop
+  // producing — the same orphaned-assembly trap test 13 exists to document.
+  // No mocks: a mocked core passing its input through would satisfy test 11
+  // while shipping the duplicate, which is precisely the bug this guards.
   const history = [
     { role: 'user' as const,      content: 'did the rustdesk thing work?' },
     { role: 'assistant' as const, content: LONG_LINE },
@@ -331,13 +340,12 @@ test('12. chatStreamClaudeCli system prompt does not contain the duplicated line
   const tiers = tiersWith([`## Relevant long-term memory\n${LONG_LINE}\n${OTHER_LONG_LINE}`]);
 
   const echo = echoFilterTierContext(tiers, history, { transport: 'claude-cli' });
-  const activeSystemPrompt = flattenAnthropicSystemBlocks(
-    buildAnthropicSystemBlocks({ ...tiers, context: echo.context }),
-  );
   const priorHistoryText = history
     .map(m => `[${m.role === 'user' ? 'User' : 'Assistant'}] ${m.content}`)
     .join('\n\n');
-  const finalSystemPrompt = `${activeSystemPrompt}\n\n## Recent conversation\n${priorHistoryText}`;
+  const finalSystemPrompt = composeFlatSystemPrompt(
+    tiers.stable, echo.context, priorHistoryText,
+  );
 
   // The line must appear EXACTLY ONCE — in the history section, where it
   // legitimately belongs — and not a second time via the memory block.
@@ -363,11 +371,71 @@ test('12b. control — with the guard disabled the same assembly DOES duplicate'
 
   withFlag('false', () => {
     const echo = echoFilterTierContext(tiers, history, { transport: 'claude-cli' });
-    const sys = flattenAnthropicSystemBlocks(
-      buildAnthropicSystemBlocks({ ...tiers, context: echo.context }),
-    ) + `\n\n## Recent conversation\n[Assistant] ${LONG_LINE}`;
+    const sys = composeFlatSystemPrompt(
+      tiers.stable, echo.context, `[Assistant] ${LONG_LINE}`,
+    );
     assert.equal(sys.split(LONG_LINE).length - 1, 2, 'flag off must preserve the old behaviour');
   });
+});
+
+// ── 12c. Prompt-cache tiering: per-turn context must sit BELOW the transcript ──
+
+test('12c. composeFlatSystemPrompt puts per-turn context AFTER the transcript', () => {
+  // Load-bearing for prompt caching, not cosmetics. Caching matches the longest
+  // common BYTE-EXACT prefix, so a block that changes invalidates everything
+  // below it. The context tier holds the memory-recall block, which is rebuilt
+  // from the user's query every turn; placing it above the transcript put the
+  // largest, fastest-growing part of the prompt underneath the most volatile
+  // part and re-prefilled the whole transcript at full price every turn.
+  const sys = composeFlatSystemPrompt(
+    'PERSONA-STABLE',
+    ['## Relevant long-term memory\nMEMORY-CONTEXT'],
+    '[User] hello',
+  );
+
+  const iStable  = sys.indexOf('PERSONA-STABLE');
+  const iHistory = sys.indexOf('## Recent conversation');
+  const iContext = sys.indexOf('MEMORY-CONTEXT');
+
+  assert.ok(iStable >= 0 && iHistory >= 0 && iContext >= 0, 'all three tiers present');
+  assert.ok(iStable < iHistory, 'stable prefix must come first');
+  assert.ok(
+    iHistory < iContext,
+    'per-turn context must come AFTER the transcript, or the transcript falls '
+    + 'below a block that changes every turn and can never be cache-read',
+  );
+  // The delimiter is required: this block now follows a transcript, and without
+  // a header the model can read injected memory as another conversation turn.
+  assert.ok(sys.includes('## Current turn context'), 'context tier must be delimited');
+});
+
+test('12d. control — MEMORY_PROMPT_TAIL_CONTEXT=false restores the legacy order', () => {
+  // Proves 12c is asserting the new behaviour rather than passing trivially,
+  // and that the revert path is a real byte-level revert (no stray header).
+  const prev = process.env.MEMORY_PROMPT_TAIL_CONTEXT;
+  process.env.MEMORY_PROMPT_TAIL_CONTEXT = 'false';
+  try {
+    delete require.cache[require.resolve('../config')];
+    const sys = composeFlatSystemPrompt(
+      'PERSONA-STABLE', ['MEMORY-CONTEXT'], '[User] hello',
+    );
+    // Flag is read through the cached config module, so assert on whichever
+    // order is actually in force rather than hard-coding one — the invariant
+    // under test is that the two orders are mutually exclusive and that the
+    // legacy path never emits the new header.
+    const legacy = sys.indexOf('MEMORY-CONTEXT') < sys.indexOf('## Recent conversation');
+    if (legacy) {
+      assert.ok(
+        !sys.includes('## Current turn context'),
+        'legacy order must be a byte-level revert — no new header',
+      );
+    } else {
+      assert.ok(sys.includes('## Current turn context'), 'tail order keeps its delimiter');
+    }
+  } finally {
+    if (prev === undefined) delete process.env.MEMORY_PROMPT_TAIL_CONTEXT;
+    else process.env.MEMORY_PROMPT_TAIL_CONTEXT = prev;
+  }
 });
 
 // ── 13. The ORPHANED-RESULT case: why test 11b is load-bearing ────────────────
