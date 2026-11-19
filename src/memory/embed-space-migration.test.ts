@@ -284,19 +284,35 @@ test('isMissingRpcOverload does NOT swallow real failures', () => {
   assert.equal(isMissingRpcOverload(undefined), false);
 });
 
-// ── the label backfill's URI budget ─────────────────────────────────────────
+// ── the label backfill's write budget ───────────────────────────────────────
 
-test('the label page size stays inside the measured URI ceiling', () => {
-  const m = BACKFILL.match(/const LABEL_PAGE = (\d+)/);
-  assert.ok(m, 'page size must be a named constant, not inline in .limit()');
+test('the label page starts inside BOTH measured ceilings', () => {
+  const m = BACKFILL.match(/let page = (\d+);/);
+  assert.ok(m, 'page size must be a named variable, not inline in .limit()');
   const page = parseInt(m![1], 10);
-  // `.in('id', ids)` serialises 36-char uuids into the query STRING. Measured
-  // against the live instance 2026-11-19: 200 ids ok, 250 -> "URI too long".
-  // The original 500 died on page 1 of the first --apply run, AFTER the whole
-  // verification stage had passed — the dry run returns before Stage 2, so it
-  // could never have caught this.
-  assert.ok(page <= 200, `page ${page} exceeds the measured 200-id ceiling`);
+  // Two limits, and the tighter one is not the obvious one. URI length caps at
+  // ~200 ids (250 -> "URI too long"), but the statement timeout caps far
+  // lower: 50 rows took 6.2s and 100 was cancelled outright, because every
+  // UPDATE here rewrites a row carrying a 1536-dim vector plus its pgvector
+  // index entry. Both failures appeared ONLY on --apply; the dry run returns
+  // before Stage 2 and could never have caught either.
+  assert.ok(page <= 50, `page ${page} exceeds the measured timeout ceiling (100 was cancelled, 50 took 6.2s)`);
   assert.ok(page > 0);
+});
+
+test('the page shrinks on a size-bound failure instead of aborting the run', () => {
+  assert.match(BACKFILL, /page = Math\.max\(1, Math\.floor\(page \/ 2\)\)/);
+  // `continue`, not `throw` — the whole point is finishing unattended.
+  assert.match(BACKFILL, /retrying at \$\{page\}`\); continue; \}/);
+});
+
+test('shrink-and-retry is reserved for size-bound errors only', () => {
+  // A permissions or schema error fails identically at page 1, so halving
+  // through it would burn ~25 pointless round trips and then report the same
+  // message with a misleading page size attached. Pin the GATE, not the retry.
+  assert.match(BACKFILL, /const sizeBound = \/statement timeout\|URI too long\|canceling statement\/i\.test\(uErr\.message\)/);
+  assert.match(BACKFILL, /if \(sizeBound && page > 1\)/);
+  assert.match(BACKFILL, /throw new Error\(`update: \$\{uErr\.message\}`\)/);
 });
 
 test('the label update still repeats its predicate after the page shrink', () => {

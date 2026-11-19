@@ -3,7 +3,7 @@
  *
  *   tsx scripts/reembed-memory-corpus.ts --status
  *   tsx scripts/reembed-memory-corpus.ts --limit 200        # small canary
- *   tsx scripts/reembed-memory-corpus.ts                    # full run (~2.4h)
+ *   tsx scripts/reembed-memory-corpus.ts                    # full run (~5h)
  *
  * Writes ONLY embedding_shadow / embedding_shadow_source. `embedding` stays
  * authoritative the whole time, so retrieval is never served from a half-
@@ -11,10 +11,31 @@
  *
  * Safe to interrupt and re-run: it selects on `embedding_shadow is null`, so a
  * restart resumes exactly where it stopped.
+ *
+ * ON THAT ETA. This header said ~2.4h, derived from "102.5 ms/row at batch
+ * 64". That is the EMBEDDING cost only, and it cannot have been an end-to-end
+ * measurement: the shadow column did not exist until the migration was pasted,
+ * so no full-pipeline run had ever happened. The WRITE side dominates and is
+ * additive. Measured against this instance 2026-11-19:
+ *   embed, batch of 64        ~3.1s    ( ~48 ms/row )
+ *   single-row update by PK   ~164ms   (mean of 5 — every UPDATE here rewrites
+ *                                       a row carrying a 1536-dim vector plus
+ *                                       its pgvector index entry, so even a
+ *                                       one-column write is not cheap)
+ * A batch of 64 therefore costs ~3.1s embedding + ~10.5s writing ≈ 213 ms/row,
+ * and 84,687 rows is ~5h. Nothing is wrong when it takes that long — but an
+ * operator told 2.4h would reasonably conclude it had hung and kill it halfway.
+ *
+ * Collapsing those 64 round trips into one `.upsert()` would cut it to ~1.3h
+ * and is deliberately NOT done: on a PostgREST upsert, a row whose id vanished
+ * between the select and the write is INSERTED rather than skipped, minting a
+ * memory row holding a vector and nothing else. Hours are not worth a corrupt
+ * row in permanent memory, especially when this run is restartable and
+ * `embedding` stays authoritative throughout, so there is no outage to race.
  */
 import { config } from '../src/config';
 
-const BATCH = 64;          // measured sweet spot on Preceptor: 102.5 ms/row
+const BATCH = 64;          // measured sweet spot for the EMBED call on Preceptor
 const PAGE  = 256;
 
 function arg(name: string): string | undefined {

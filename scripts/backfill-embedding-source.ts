@@ -196,35 +196,57 @@ async function main(): Promise<void> {
   // ── Stage 2: label. Paged, and re-reads the predicate each page so a
   // concurrent writer that labels a row itself is not clobbered.
   //
-  // PAGE SIZE IS A URI BUDGET, NOT A THROUGHPUT KNOB.
-  // `.in('id', ids)` serialises every id into the PostgREST query STRING, so
-  // the page size is really a request-line length. Ids are 36-char uuids plus
-  // quoting/comma, so ~40 bytes each. The first --apply run died on page 1
-  // with "URI too long" at 500 ids (~20 KB) having already passed the whole
-  // verification stage — a failure mode invisible to the dry run, because the
-  // dry run returns before Stage 2.
+  // THE PAGE SIZE IS BOUNDED BY TWO DIFFERENT LIMITS, AND THE TIGHTER ONE IS
+  // NOT THE OBVIOUS ONE.
   //
-  // Measured against this instance 2026-11-19 (same .in() URL shape):
-  //   200 ids (~8 KB)  -> ok          250 ids (~10 KB) -> URI too long
-  // i.e. the ceiling sits at the classic 8 KB request-line limit. 100 is half
-  // of the largest size that worked, and the margin is deliberate: the URL
-  // also carries the base path, the select list and the repeated
-  // `embedding_source=is.null` predicate, none of which are counted above.
-  const LABEL_PAGE = 100;
+  // 1. URI length. `.in('id', ids)` serialises every id into the PostgREST
+  //    query STRING, so the page size is really a request-line length: 36-char
+  //    uuids plus quoting/comma ≈ 40 bytes each. Measured on this instance
+  //    2026-11-19 with the same .in() URL shape:
+  //       200 ids (~8 KB) -> ok        250 ids (~10 KB) -> URI too long
+  //    The original 500 (~20 KB) died on page 1 of the first --apply run.
+  //
+  // 2. Statement timeout — and this binds much tighter. Every UPDATE to this
+  //    table rewrites the whole row under MVCC, and the row carries a 1536-dim
+  //    vector (~6 KB) plus an entry in the pgvector index. So a label-only
+  //    write is NOT cheap. Measured 2026-11-19:
+  //       1 row -> 394ms    25 rows -> 1.9–4.7s    50 rows -> 6.2s
+  //       100 rows -> canceling statement due to statement timeout
+  //
+  // So 100 cleared the URI ceiling and still failed. BOTH of these failed only
+  // on --apply, never on the dry run, which returns before Stage 2 ever runs.
+  //
+  // WHY ADAPTIVE RATHER THAN A SMALLER CONSTANT.
+  // The per-row cost above varies ~2.5x (1.9s to 4.7s for the same 25 rows)
+  // because it competes with live traffic. Any constant is therefore a bet on
+  // load at the moment someone happens to run this, and losing the bet aborts
+  // the run partway. Halving on timeout costs eight lines and makes the script
+  // finish unattended instead. Safe to do bluntly because the operation is
+  // idempotent: the predicate is re-read every page, so a page that timed out
+  // halfway simply yields fewer rows next time round.
+  let page = 25;                    // ~2-5s observed, comfortably inside both limits
   let labelled = 0;
   for (;;) {
     const { data, error } = await sb.from('memory_index')
       .select('id').not('embedding', 'is', null).is('embedding_source', null)
-      .order('created_at', { ascending: true }).limit(LABEL_PAGE);
+      .order('created_at', { ascending: true }).limit(page);
     if (error) throw new Error(`page: ${error.message}`);
     const ids = (data ?? []).map(r => (r as { id: string }).id);
     if (ids.length === 0) break;
     const { error: uErr } = await sb.from('memory_index')
       .update({ embedding_source: TARGET })
       .in('id', ids).is('embedding_source', null);   // predicate repeated: never overwrite a real label
-    if (uErr) throw new Error(`update: ${uErr.message}`);
+    if (uErr) {
+      // Only a size-dependent failure is worth shrinking for. Anything else
+      // (auth, permissions, a dropped column) fails identically at page 1, so
+      // retrying smaller would just burn through 25 pointless round trips
+      // before reporting the same error with a misleading page size attached.
+      const sizeBound = /statement timeout|URI too long|canceling statement/i.test(uErr.message);
+      if (sizeBound && page > 1) { page = Math.max(1, Math.floor(page / 2)); console.warn(`\n  page too large (${uErr.message}) — retrying at ${page}`); continue; }
+      throw new Error(`update: ${uErr.message}`);
+    }
     labelled += ids.length;
-    process.stdout.write(`\r  labelled ${labelled}/${gap}   `);
+    process.stdout.write(`\r  labelled ${labelled}/${gap} (page ${page})   `);
   }
 
   const { count: left } = await sb.from('memory_index')

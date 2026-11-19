@@ -2,10 +2,13 @@
 -- Oracle, 2026-11-12. Apply before running scripts/reembed-memory-corpus.ts.
 --
 -- WHY A SHADOW COLUMN RATHER THAN RE-EMBEDDING IN PLACE
--- Re-embedding 84,687 rows on Preceptor takes ~2.4h (measured: 102.5ms/row at
--- batch 64, single-slot). Rewriting `embedding` in place would leave the table
+-- Re-embedding 84,687 rows on Preceptor takes ~5h end to end (measured
+-- 2026-11-19: ~48ms/row to embed at batch 64, plus ~164ms/row to WRITE, since
+-- every UPDATE rewrites a row carrying a 1536-dim vector and its pgvector
+-- index entry). The earlier ~2.4h here counted the embed cost only.
+-- Rewriting `embedding` in place would leave the table
 -- in a MIXED metric space for that entire window, and the deployed caller uses
--- the unfiltered 2-arg match_memories — so every query for ~2.4h would rank
+-- the unfiltered 2-arg match_memories — so every query for ~5h would rank
 -- across two orthogonal spaces and return effectively random memories.
 --
 -- Writing to a shadow column instead keeps `embedding` authoritative and
