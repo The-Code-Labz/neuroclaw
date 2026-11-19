@@ -27,8 +27,14 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { shouldFallbackAfterLocalError } from './openai-client';
 import {
-  isLocallyServed, clampLocalExtractType, LOCAL_CLAMP_TARGET,
+  isLocallyServed, clampLocalExtractType, LOCAL_CLAMP_TARGET, isExemptClampEnabled,
 } from '../memory/local-extract-clamp';
+
+// The clamp is OPT-IN (measured 0% false-promote on `procedural`, so the default
+// must not pay its cost — see local-extract-clamp.ts header). Behavioural tests
+// below arm it explicitly; `clamp gate` asserts the default separately.
+const armClamp = () => { process.env.MEMORY_LOCAL_CLAMP_EXEMPT = 'true'; };
+const disarmClamp = () => { delete process.env.MEMORY_LOCAL_CLAMP_EXEMPT; };
 import { decayClassFor } from '../memory/memory-scorer';
 import {
   EXTRACTED_MEMORY_TYPES, EXTRACTED_TYPE_FALLBACK, type ExtractedMemoryType,
@@ -173,8 +179,40 @@ describe('extractor wiring — source guards', () => {
   });
 });
 
-describe('clampLocalExtractType — behaviour', () => {
+describe('clamp gate — opt-in, because the measurement did not justify a default', () => {
+  it('is OFF unless explicitly enabled', () => {
+    disarmClamp();
+    assert.equal(isExemptClampEnabled(), false);
+    const r = clampLocalExtractType('procedural', 'bumblebee/qwen3.5-9b', 'bumblebee/qwen3.5-9b');
+    assert.equal(r.clamped, false,
+      'a 0% measured false-promote rate must not cost 9/9 correct procedurals by default');
+    assert.equal(r.type, 'procedural');
+  });
+
+  it('only accepts an explicit true, not any truthy string', () => {
+    for (const v of ['1', 'yes', 'TRUE ', 'false', '']) {
+      process.env.MEMORY_LOCAL_CLAMP_EXEMPT = v;
+      assert.equal(isExemptClampEnabled(), v.trim().toLowerCase() === 'true',
+        `MEMORY_LOCAL_CLAMP_EXEMPT=${JSON.stringify(v)} misread`);
+    }
+    disarmClamp();
+  });
+
+  // Read per call, not cached at module load — so config-watcher can flip it.
+  it('reads the flag per call rather than caching it', () => {
+    disarmClamp();
+    assert.equal(clampLocalExtractType('procedural', 'bumblebee/qwen3.5-9b',
+      'bumblebee/qwen3.5-9b').clamped, false);
+    armClamp();
+    assert.equal(clampLocalExtractType('procedural', 'bumblebee/qwen3.5-9b',
+      'bumblebee/qwen3.5-9b').clamped, true);
+    disarmClamp();
+  });
+});
+
+describe('clampLocalExtractType — behaviour (armed)', () => {
   it('clamps a decay-exempt type when the local model served the call', () => {
+    armClamp();
     const r = clampLocalExtractType('procedural', 'bumblebee/qwen3.5-9b', 'bumblebee/qwen3.5-9b');
     assert.equal(r.clamped, true);
     assert.equal(r.type, LOCAL_CLAMP_TARGET);
@@ -182,6 +220,7 @@ describe('clampLocalExtractType — behaviour', () => {
   });
 
   it('leaves already-decaying types untouched even on the local lane', () => {
+    armClamp();
     for (const t of ['episodic', 'semantic', 'insight'] as ExtractedMemoryType[]) {
       const r = clampLocalExtractType(t, 'bumblebee/qwen3.5-9b', 'bumblebee/qwen3.5-9b');
       assert.equal(r.clamped, false, `${t} must not be rewritten`);
@@ -191,6 +230,7 @@ describe('clampLocalExtractType — behaviour', () => {
 
   // 3 again, behaviourally: the fall-through case.
   it('does NOT clamp when the call fell through to a remote provider', () => {
+    armClamp();
     const r = clampLocalExtractType(
       'procedural', 'google/gemini-2.5-flash-lite', 'bumblebee/qwen3.5-9b');
     assert.equal(r.clamped, false);
@@ -198,6 +238,7 @@ describe('clampLocalExtractType — behaviour', () => {
   });
 
   it('is a no-op when the local lane was never requested', () => {
+    armClamp();
     const r = clampLocalExtractType('procedural', 'MiniMax-M3', undefined);
     assert.equal(r.clamped, false);
     assert.equal(r.type, 'procedural');
@@ -207,6 +248,7 @@ describe('clampLocalExtractType — behaviour', () => {
   // is covered automatically. A missed exempt type is PERMANENT; an
   // over-covered one merely decays.
   it('covers every decay-exempt type the scorer knows, not a hardcoded pair', () => {
+    armClamp();
     const exempt = ['procedural', 'procedure', 'preference', 'user_model', 'agent'];
     assert.ok(exempt.length > 2, 'vacuity guard: the exempt set must be non-trivial');
     for (const t of exempt) {

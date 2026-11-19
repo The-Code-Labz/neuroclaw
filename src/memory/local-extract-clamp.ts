@@ -7,17 +7,44 @@
 // mistake is self-healing: a wrong `insight` or `episodic` fades on the 14-day
 // half-life and stops being retrieved. An over-promoted exempt row does not.
 //
-// MEASURED, AND WHY THE EVIDENCE IS MIXED ON PURPOSE. The 2026-11-18 benchmark
-// over 23 hand-labelled transcripts reports qwen3.5-9b deterministically typing
-// insight-shaped content as `procedural` (3/3). A later 6-fixture probe could
-// NOT reproduce it (3/3 correct on a rich insight fixture). Both results are
-// kept because they disagree, and the clamp is what makes the disagreement
-// cheap: with it, the worst case of the pessimistic reading is a procedure that
-// decays and gets re-extracted. Without it, the worst case is a permanent wrong
-// fact — which is not hypothetical here. The RTX-3080 incident traces to exactly
-// one such row: `procedural`, decay 1.000, asserting hardware specs that were
-// wrong, quoted back near-verbatim by an agent weeks later while the correction
-// (typed `semantic`, decaying) had already faded beneath it.
+// DEFAULT OFF, AND THE MEASUREMENT IS WHY. Enable with
+// MEMORY_LOCAL_CLAMP_EXEMPT=true.
+//
+// The clamp was built on the 2026-11-18 benchmark's claim that qwen3.5-9b
+// deterministically types insight-shaped content as `procedural` (3/3 over 23
+// hand-labelled transcripts). A controlled re-measurement did not support it.
+// 8 fixtures x 3 trials through the REAL exported SYSTEM_PROMPT, same
+// max_tokens/temperature/response_format as the live call sites, with the
+// current production provider as a control arm:
+//
+//                                   qwen3.5-9b (local)   production remote
+//   exact type match                     21/24                22/24
+//   procedural recall                      6/6                  6/6
+//   procedural FALSE-promote              0/18                 0/18
+//   preference recall                      3/3                  3/3
+//   preference FALSE-promote                 1                    0
+//   JSON parse failures                   0/24                 0/24
+//
+// So the premise does not hold for the type the clamp mainly defends: ZERO false
+// promotions to `procedural` across 18 non-procedural trials. Switching it on
+// unconditionally would destroy 9 of 9 CORRECT exempt classifications to prevent
+// 1 error — and prompt-builder explicitly tells agents to "prefer reusing
+// existing procedures over re-deriving them", so a blanket clamp does not merely
+// lose precision, it stops the system acquiring procedures from local turns at
+// all. That is a worse, quieter regression than the one being guarded.
+//
+// THE ONE REAL ERROR IS STILL WORTH KNOWING. The single false promote was a
+// PROPOSAL ("Bumblebee should get a 3060") typed `preference` — exactly the
+// failure class with documented harm here. The RTX-3080 incident traces to one
+// such row: `procedural`, decay 1.000, asserting hardware specs that were wrong,
+// quoted back near-verbatim by an agent weeks later while the correction (typed
+// `semantic`, decaying) had already faded beneath it. The control arm got that
+// fixture right 3/3, so this is a genuine local-model edge — just a 1-in-24 one,
+// concentrated on contingent/proposal-shaped text rather than on procedures.
+//
+// Hence a FLAG rather than a deletion: the mechanism stays available for anyone
+// who sees the pessimistic reading reproduce on their own corpus, the default
+// matches what was actually measured, and the numbers above say which is which.
 //
 // DIRECTION OF FAILURE IS THE WHOLE DESIGN. Under-retention is recoverable — a
 // genuine procedure or preference is restated by the user and re-extracted, and
@@ -91,6 +118,20 @@ export function isLocallyServed(
   return !!bare(asked) && bare(served) === bare(asked);
 }
 
+/**
+ * Is the clamp armed? Read per call, not cached at module load, so the flag can
+ * be flipped by the config-watcher without a restart — and so tests can exercise
+ * both states without reaching into module internals.
+ *
+ * Opt-IN rather than opt-out: the measurement in this file's header found a 0%
+ * false-promote rate on `procedural`, so the default must not pay the clamp's
+ * cost. An opt-out default would silently impose it on every deployment that
+ * never reads this file.
+ */
+export function isExemptClampEnabled(): boolean {
+  return (process.env.MEMORY_LOCAL_CLAMP_EXEMPT ?? '').trim().toLowerCase() === 'true';
+}
+
 export interface ClampResult {
   type:    ExtractedMemoryType;
   clamped: boolean;
@@ -116,6 +157,7 @@ export function clampLocalExtractType(
   servedModel: unknown,
   requestedLocalModel: string | undefined,
 ): ClampResult {
+  if (!isExemptClampEnabled()) return { type, clamped: false };
   if (!isLocallyServed(servedModel, requestedLocalModel)) return { type, clamped: false };
   if (decayClassFor(type) !== 'exempt') return { type, clamped: false };
   return { type: LOCAL_CLAMP_TARGET, clamped: true, from: type };
