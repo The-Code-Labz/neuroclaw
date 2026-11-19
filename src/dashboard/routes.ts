@@ -73,6 +73,7 @@ import {
 } from '../system/model-catalog';
 import { spendLastHourWithCost, spendByTierLastHour, spendByModelLastHour, spendByProvider, spendByProviderAndAgent, spendByCaller, logSpend } from '../system/model-spend';
 import { defaultAnthropicModel } from '../system/model-defaults';
+import { getDisabledProviders, isProviderDisabled, setProviderDisabled } from '../system/provider-toggle';
 import { getWikiTree, getWikiArticle } from './wiki-loader';
 import { warmThumbs } from './avatar-thumbs';
 import { getNeuroLabActivity } from './neurolab-activity';
@@ -474,6 +475,8 @@ interface ProviderSummary {
   configured: boolean;
   refreshable: boolean;
   detail?: string;
+  enabled: boolean;
+  toggleable: boolean;
 }
 
 async function buildProviderSummaries(): Promise<ProviderSummary[]> {
@@ -592,6 +595,15 @@ async function buildProviderSummaries(): Promise<ProviderSummary[]> {
       detail = configured ? 'active MCP-backed agents' : 'no active MCP-backed agents';
     }
 
+    // Admin kill-switch — overrides whatever the live probe found. Checked at
+    // the actual dispatch chokepoint too (alfred.ts), so this is a UI-truthful
+    // mirror, not the enforcement point itself.
+    const disabled = isProviderDisabled(provider);
+    if (disabled) {
+      status = 'offline';
+      detail = 'disabled — no calls will be sent';
+    }
+
     return {
       id: provider,
       name: providerName(provider),
@@ -609,6 +621,8 @@ async function buildProviderSummaries(): Promise<ProviderSummary[]> {
       configured,
       refreshable: MODEL_PROVIDERS.includes(provider as ModelProvider),
       detail,
+      enabled: !disabled,
+      toggleable: true,
     };
   });
 
@@ -634,6 +648,8 @@ async function buildProviderSummaries(): Promise<ProviderSummary[]> {
     configured:  config.browser.enabled,
     refreshable: false,
     detail:      config.browser.enabled ? config.browser.url : 'set BROWSERLESS_URL + BROWSERLESS_TOKEN',
+    enabled:     true,
+    toggleable:  false,
   });
 
   return summaries;
@@ -1141,6 +1157,23 @@ export function registerApiRoutes(app: Hono<any>): void {
         : { ok: false, error: (result.reason as Error)?.message ?? String(result.reason) },
     ]));
     return c.json({ ok: results.every(r => r.status === 'fulfilled'), refreshed, providers: await buildProviderSummaries() });
+  });
+
+  // ── Provider kill-switch — disable/enable without touching env vars ────
+  // Enforced at the actual dispatch chokepoint in alfred.ts; this just flips
+  // the stored flag and returns the refreshed summaries for the UI.
+  app.get('/api/providers/disabled', async (c) => {
+    return c.json({ ok: true, disabled: getDisabledProviders() });
+  });
+
+  app.post('/api/providers/:id/toggle', async (c) => {
+    const id = c.req.param('id');
+    let body: { enabled?: boolean } = {};
+    try { body = await c.req.json(); } catch { /* no body = treat as a flip */ }
+    const current = isProviderDisabled(id);
+    const nextDisabled = typeof body.enabled === 'boolean' ? !body.enabled : !current;
+    const disabled = setProviderDisabled(id, nextDisabled);
+    return c.json({ ok: true, id, enabled: !nextDisabled, disabled, providers: await buildProviderSummaries() });
   });
 
   app.get('/api/providers/codex/usage', async (c) => {

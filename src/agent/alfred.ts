@@ -74,6 +74,7 @@ import * as SkillForge from '../system/skill-forge';
 import { update as updateUserProfile } from '../system/user-profiler';
 import { classifyProviderError, isInconclusiveError, reasonToLegacyAction, jitteredBackoff, type LegacyLlmAction } from './provider-error';
 import { orderByHealth, reportProviderSuccess, reportProviderFailure, extractRetryAfterMs } from '../infra/provider-health';
+import { assertProviderEnabled } from '../system/provider-toggle';
 import { runOpenAiAgentsBackbone, type RunBackboneResult } from './openai-agents-backbone';
 import { backboneEnabled } from './openai-agents-tools';
 import {
@@ -2195,6 +2196,13 @@ export async function chatStream(
   const DEPRECATED_PROVIDERS = ['gemini', 'gemini-api', 'kilo'] as const;
   if (agentRecord?.provider && (DEPRECATED_PROVIDERS as readonly string[]).includes(agentRecord.provider)) {
     throw new Error(`Provider '${agentRecord.provider}' has been removed. Re-assign this agent to a supported provider (e.g. 'antigravity').`);
+  }
+  // Admin kill-switch (Connect → Providers) — blocked here, before any client
+  // is resolved or constructed, so a disabled provider never sends a request.
+  {
+    const rawProvider = agentRecord?.provider;
+    const normalized = !rawProvider || rawProvider === 'openai' ? 'voidai' : rawProvider;
+    assertProviderEnabled(normalized);
   }
   // Pre-warm fire-and-forget: if this agent's last heartbeat is stale (or
   // they've never had one), kick a tiny ping in parallel with the chat call so
