@@ -60,6 +60,7 @@ import { createTask, updateTask, getTasks, archiveTask, type AppTask, type Prior
 import { spawnAgentAsync, countActiveTempAgents } from '../system/spawner';
 import { evaluateSpawn } from '../system/decomposer';
 import { getSpawnConfig } from '../db';
+import { resolveContextWindow } from '../memory/context-compactor';
 import { logHive } from '../system/hive-mind';
 import { logSpend } from '../system/model-spend';
 import { classifyComplexity } from '../system/model-triage';
@@ -5665,7 +5666,20 @@ Requires ABACUS_API_KEY in .env.`,
         }
 
         // Cap raw HTML to keep agent contexts sane (browserless can return MBs).
-        const HTML_CAP = 500_000;
+        // The flat 500KB cap below was sized against large cloud-model context
+        // windows and silently assumed every caller had one. A 9B local model
+        // (e.g. litellm/bumblebee/qwen3.5-9b, ~163,840 tokens) can blow its
+        // *entire* budget on a SINGLE fetch at that cap (~500K bytes ≈ 125K
+        // tokens), then blow it again on the next retry — exactly the
+        // "ContextWindowExceededError" loop seen on 'demo'. Scale the cap to
+        // the calling agent's actual resolved context window (same live
+        // catalog/learned-window lookup alfred.ts already uses for
+        // compaction) so a single page fetch can never eat more than ~25% of
+        // a small model's budget, while large-window models keep the
+        // original generous ceiling.
+        const agentModel = ctx.agentId ? getAgentById(ctx.agentId)?.model : null;
+        const ctxWindowTokens = resolveContextWindow(agentModel ?? undefined, config.compaction.contextWindow);
+        const HTML_CAP = Math.min(500_000, Math.max(60_000, Math.floor(ctxWindowTokens * 4 * 0.25)));
         let html_truncated = false;
         if (html.length > HTML_CAP) {
           html = html.slice(0, HTML_CAP);
@@ -5717,6 +5731,7 @@ Requires ABACUS_API_KEY in .env.`,
 
         logHive('browser_action', `registry: browser_fetch ${args.url}`, ctx.agentId ?? undefined, {
           tool: 'browser_fetch', url: args.url, html_bytes: html.length, html_truncated, via_proxy: usedProxy,
+          html_cap: HTML_CAP, ctx_window_tokens: ctxWindowTokens,
           included: { main_text: !!args.include_main_text, screenshot: !!args.include_screenshot },
         });
         return out;
