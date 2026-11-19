@@ -357,6 +357,35 @@ const TRUNCATED_MEDIA_TAG_RE = new RegExp(
   '!\\[[^\\]]{' + FABRICATED_MEDIA_MIN_ALT_CHARS + ',}$',
 );
 
+// CORRECTION, same day (2026-11-18): an earlier version of this comment and
+// regex narrowed this to drop `https?:\/\/` entirely, reasoning that demo
+// (litellm -> bumblebee/qwen3.5-9b) fabricated `![alt](https://imgen.x.ai/
+// xai-imgen/xai-tmp-imgen-<uuid>.jpeg)` on a `toolCalls: 0` turn and that no
+// legitimate emitter needed the https branch because a real passthrough
+// success implies `okMediaToolCalls > 0`. Both halves of that reasoning were
+// wrong, caught by the existing test suite before deploy, not after:
+//   (1) `isFabricatedMedia` is NOT only ever consulted behind that gate — the
+//       forced-retry path (openai-agents-backbone.ts) calls it directly on
+//       the retry's own output (`retryRefabricates`) to decide whether a
+//       retry that DID call a tool successfully (`retryNewOk > 0`) should
+//       still be discarded. Narrowing this regex made that check fire on
+//       every well-formed https tag, including a genuinely successful one —
+//       i.e. it would have DISCARDED a real delivered image and replaced it
+//       with a failure message. That is a strictly worse bug than the one
+//       being fixed.
+//   (2) `send_image_to_user` accepts an arbitrary external URL as passthrough
+//       (registry.ts "passthrough url" log line) with no domain allowlist, so
+//       `https://imgen.x.ai/...` is a genuine, tested, real delivery shape
+//       (see promissory.test.ts "ignores every REAL delivery shape") — not
+//       something invented for this incident.
+// The actual fix for demo's case lives in openai-agents-backbone.ts instead:
+// when `toolCalls === 0` (nothing ran at all, the strongest possible signal),
+// ANY complete media tag is fabricated regardless of how plausible its URL
+// looks, because nothing could have produced it. See hasAnyMediaTag() below.
+// This function's job stays narrower and gate-independent: catch only the
+// shapes that are STRUCTURALLY impossible to be real (missing/empty/prose
+// target, truncated tag) so it stays safe to call without knowing whether a
+// tool succeeded.
 const PLAUSIBLE_MEDIA_TARGET_RE =
   /^(?:https?:\/\/|data:|blob:|file:|attachment:|sandbox:|\/|\.\.?\/|[\w.\-/]+\.(?:png|jpe?g|gif|webp|svg|avif|bmp|mp4|webm|mov))/i;
 
@@ -396,6 +425,35 @@ export function isFabricatedMedia(text: string | null | undefined): boolean {
   // whitespace, and a truncated stream routinely ends with some.
   if (TRUNCATED_MEDIA_TAG_RE.test(scrubbed.trimEnd())) return true;
   return false;
+}
+
+/**
+ * True when `text` contains ANY complete `![alt](target)` media tag, with no
+ * judgement on whether the target looks plausible — unlike `isFabricatedMedia`,
+ * this also matches a perfectly well-formed tag.
+ *
+ * MEASURED 2026-11-18 (demo, litellm -> bumblebee/qwen3.5-9b): a `toolCalls: 0`
+ * turn (confirmed via `runs.step_count`) whose final_output contained a
+ * complete, syntactically valid `![alt](https://imgen.x.ai/xai-imgen/
+ * xai-tmp-imgen-<uuid>.jpeg)` tag — `isFabricatedMedia` correctly does not
+ * flag this (it is structurally indistinguishable from the real passthrough
+ * shape that function must keep accepting, see the comment on
+ * PLAUSIBLE_MEDIA_TARGET_RE above), yet the model had not called any tool at
+ * all, so nothing could have produced that URL.
+ *
+ * ONLY safe to use when the caller independently knows zero tool calls ran
+ * AT ALL this turn (raw `toolCalls === 0`, not `okMediaToolCalls === 0` —
+ * a different, unrelated successful tool call does not make a media claim
+ * any more real, but it also does not make this stronger check necessary;
+ * `isFabricatedMedia`'s narrower shapes already cover that case). Do not
+ * wire this into the retry-acceptance check (`retryRefabricates`): a forced
+ * retry that actually calls a tool (`retryNewOk > 0`) may legitimately
+ * produce a well-formed tag, and this function would wrongly flag it.
+ */
+export function hasAnyMediaTag(text: string | null | undefined): boolean {
+  if (!text) return false;
+  const scan = new RegExp(MEDIA_TAG_SCAN_SRC, 'g');
+  return scan.test(stripCodeRegions(text));
 }
 
 /**

@@ -16,6 +16,7 @@ import {
   isPromissory,
   isCompletionClaim,
   isFabricatedMedia,
+  hasAnyMediaTag,
   honestFailureText,
   FABRICATED_MEDIA_MIN_ALT_CHARS,
   isMediaProducingTool,
@@ -262,6 +263,42 @@ test('isFabricatedMedia ignores every REAL delivery shape', () => {
   ]) {
     assert.equal(isFabricatedMedia(ok), false, `must not flag real delivery: ${ok.slice(0, 48)}`);
   }
+});
+
+// 2026-11-18 — demo (litellm -> bumblebee/qwen3.5-9b), toolCalls: 0 (confirmed
+// via runs.step_count). Verbatim shape: a COMPLETE, well-formed tag under the
+// same real domain used above, with zero tool calls backing it. isFabricatedMedia
+// correctly stays false here (see its PLAUSIBLE_MEDIA_TARGET_RE comment) — the
+// catch for this shape is hasAnyMediaTag, gated by the caller on toolCalls===0,
+// NOT a change to isFabricatedMedia itself.
+test('hasAnyMediaTag catches the well-formed-but-zero-tool-calls shape isFabricatedMedia must not', () => {
+  const demoText =
+    "Here's your redhead anime girl! The image should display inline above.\n\n" +
+    '![sexy redhead anime girl, beautiful, detailed, high quality](https://imgen.x.ai/xai-imgen/xai-tmp-imgen-7f2e3a1b.jpeg)';
+  assert.equal(isFabricatedMedia(demoText), false, 'well-formed tag must stay unflagged by the structural check alone');
+  assert.equal(hasAnyMediaTag(demoText), true, 'but a complete tag of any shape must still be detected');
+});
+
+// 2026-11-18, same incident, a SEPARATE transcript: demo also fabricated the
+// relative-path shape (`/uploads/chat/<session>/...png`) that real delivery
+// code actually emits — the exact shape PLAUSIBLE_MEDIA_TARGET_RE exists to
+// keep accepting (see its comment), confirming the gap is shape-independent:
+// hasAnyMediaTag must catch ANY well-formed tag on a toolCalls:0 turn, a
+// relative path included, not just the https CDN shape above.
+test('hasAnyMediaTag catches a fabricated RELATIVE-PATH tag too, not just https', () => {
+  const demoText =
+    "Here you go!\n\n" +
+    '![generated image](/uploads/chat/9001ae1f-0000-0000-0000-000000000000/' +
+    '1794966123456-abcdef12-3456-7890-abcd-ef1234567890.png)';
+  assert.equal(isFabricatedMedia(demoText), false, 'real delivery paths are relative — must stay unflagged by shape alone');
+  assert.equal(hasAnyMediaTag(demoText), true, 'but any complete tag, relative path included, must still be caught by the zero-tool-calls fallback');
+});
+
+test('hasAnyMediaTag ignores plain text with no media tag at all', () => {
+  assert.equal(hasAnyMediaTag('Sure, here is the plan for tomorrow.'), false);
+  assert.equal(hasAnyMediaTag(''), false);
+  assert.equal(hasAnyMediaTag(null), false);
+  assert.equal(hasAnyMediaTag(undefined), false);
 });
 
 test('isMediaProducingTool spans the real registry without an allowlist', () => {

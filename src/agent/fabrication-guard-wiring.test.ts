@@ -117,12 +117,27 @@ test('the media arm is gated on MEDIA success, not generic work success', () => 
   // image tags across seven consecutive Discord messages with the enforcement
   // block never entered — `isFabricatedMedia` was computed and thrown away.
   assert.match(
-    backbone, /const fakedMedia\s*=\s*okMediaToolCalls === 0 && isFabricatedMedia\(/,
+    backbone, /const fakedMedia\s*=\s*okMediaToolCalls === 0 &&\s*\(?\s*isFabricatedMedia\(/,
     'backbone: fakedMedia must be gated on okMediaToolCalls, not okWorkToolCalls',
   );
   assert.doesNotMatch(
     backbone, /const fakedMedia\s*=\s*okWorkToolCalls/,
     'backbone: fakedMedia must NOT ride the generic work-success counter',
+  );
+  // 2026-11-18 regression guard. demo (litellm -> bumblebee/qwen3.5-9b) fabricated
+  // a WELL-FORMED `/uploads/chat/...` and `https://imgen.x.ai/...` media tag on a
+  // toolCalls:0 turn — a shape `isFabricatedMedia` must NOT flag (it is
+  // structurally identical to a real passthrough). The catch is `hasAnyMediaTag`,
+  // wired here behind the strictly-stronger `toolCalls === 0` raw-count signal.
+  // Assert the WIRING, not just that promissory.ts exports the function — this
+  // repo has shipped correct-but-unwired detectors before (see file header).
+  assert.match(
+    backbone, /import \{[^}]*hasAnyMediaTag[^}]*\}\s*from\s*'\.\/promissory'/,
+    'backbone: hasAnyMediaTag must be imported from promissory',
+  );
+  assert.match(
+    backbone, /toolCalls === 0 && hasAnyMediaTag\(final\)/,
+    'backbone: the zero-tool-calls ANY-media-tag fallback must be wired into fakedMedia',
   );
   // A gate on a counter nothing increments is permanently open. Assert the feed,
   // not just the read — this repo has shipped ten correct-but-unwired features.
