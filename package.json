@@ -91,6 +91,7 @@
     "test:litellm-gate": "tsx --test src/agent/litellm-gate.test.ts",
     "test:vision-local": "tsx --test src/vision/local-lane.test.ts",
     "test:vision-drawn": "tsx --test src/vision/drawn-deescalation.test.ts",
+    "test:vision-config": "tsx --test src/vision/vision-config-inert.test.ts",
     "test:mem-payload": "tsx --test src/memory/memory-payload.test.ts",
     "test:mem-extract-diag": "tsx --test src/memory/memory-extractor.diag.test.ts",
     "test:mem-type-guide": "tsx --test src/memory/memory-type-guide.test.ts",
