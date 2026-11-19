@@ -68,7 +68,7 @@ import { config } from '../config';
 import { logger } from '../utils/logger';
 
 /** Bump when CRITERIA or the signal set changes — thresholds are tied to it. */
-export const GATE_CALIBRATION = 'v1-2026-11-04';
+export const GATE_CALIBRATION = 'v2-2026-11-19';
 
 export interface GateSignals {
   /** YuNet face count at/above faceMinConf. null = signal unavailable (a veto). */
@@ -80,9 +80,28 @@ export interface GateSignals {
   d1Prob:       number | null;
   /** PII pattern KINDS only — never the matched values. */
   piiKinds:     string[];
+  /** WD14 'realistic' confidence. null = signal unavailable (keeps the face veto). */
+  realism:      number | null;
+  /** WD14 tag count — the positive-evidence half of the drawn test. */
+  realismTags:  number | null;
+  /** True when a face WAS found but judged drawn, so tier 1 did not short-circuit. */
+  faceDeescalated?: boolean;
+  /**
+   * Why the realism signal did not answer, if it did not.
+   *
+   * Deliberately NOT in `errors`. That array drives a blanket veto, which is
+   * correct for face and ocr because those signals PRODUCE vetoes and a silent
+   * failure would read as "nothing sensitive here". Realism is the opposite: it
+   * can only RELAX the face veto, so its failure already makes the gate more
+   * conservative. Folding it into `errors` would mean an /anime_tags outage
+   * vetoed every image on the box, including images with no face at all —
+   * strictly worse than the behaviour this change replaces.
+   */
+  realismError?: string;
   /** Per-signal failure reasons, for diagnosing a stuck-closed gate. */
   errors:       string[];
   faceMs?:      number;
+  realismMs?:   number;
   ocrMs?:       number;
   d1Ms?:        number;
 }
@@ -226,6 +245,66 @@ async function ocrSignal(bytes: Buffer): Promise<{ kinds: string[]; ms: number }
   return { kinds: scanPII(text), ms: Date.now() - t0 };
 }
 
+/**
+ * Is this image PHOTOGRAPHIC or DRAWN?
+ *
+ * Needed because YuNet answers "is there a face" and nothing else, while the
+ * privacy question is "is there a PERSON". A drawn character is not a private
+ * individual, and on this corpus 81.4% of uploads are face-positive almost
+ * entirely from anime avatars.
+ *
+ * WD14's `realistic` tag is the only signal measured to separate the two
+ * (drawn 23/24 exactly 0.000 vs photographs 0.732-0.990). The tag COUNT is
+ * returned alongside it because `realistic == 0` is ambiguous on its own: it
+ * means "drawn" for a richly-tagged illustration and "no opinion" for an image
+ * the tagger barely recognised — and the one photograph this missed had just 8
+ * tags against a drawn minimum of 17. Requiring both turns absence of evidence
+ * into evidence.
+ *
+ * Throwing is the SAFE outcome: the caller keeps the face veto.
+ */
+async function realismSignal(bytes: Buffer): Promise<{ realism: number; tags: number; ms: number }> {
+  const g = config.vision.privacyGate;
+  const t0 = Date.now();
+  const r = await postFile(`${g.classifiersUrl}/anime_tags`, await jpegAt(bytes, g.realismEdge), g.signalTimeoutMs);
+  const list: Array<{ tag?: string; confidence?: number }> = Array.isArray(r?.tags) ? r.tags : [];
+  if (!Array.isArray(r?.tags)) throw new Error('unrecognised /anime_tags response shape');
+  // Highest confidence across the medium-describing tags. `realistic` is the
+  // one measured to work; the others are included because they are strictly
+  // more photographic-leaning and a hit on any of them should preserve the veto.
+  const MEDIUM = new Set(['realistic', 'photorealistic', 'photo']);
+  let realism = 0;
+  for (const t of list) {
+    if (t.tag && MEDIUM.has(t.tag)) realism = Math.max(realism, t.confidence ?? 0);
+  }
+  return { realism, tags: list.length, ms: Date.now() - t0 };
+}
+
+/**
+ * May the face veto be DE-ESCALATED (not lifted) for this image?
+ *
+ * Returns true only when every condition holds, and each one is load-bearing:
+ *   - the feature is enabled;
+ *   - semanticMode is 'require', because de-escalation hands the decision to
+ *     the d1 tier. Under 'advisory' or 'off' there IS no second evaluator, so
+ *     not short-circuiting would RELEASE the image on tier 1 alone — turning a
+ *     conservative default into a leak. This is the one condition that cannot
+ *     be relaxed by configuration;
+ *   - the realism signal actually ANSWERED (null = unavailable = keep veto);
+ *   - realism is below the photographic threshold;
+ *   - the tag count proves a drawn composition rather than merely failing to
+ *     disprove one.
+ */
+function mayDeescalateFace(sig: GateSignals): boolean {
+  const g = config.vision.privacyGate;
+  if (!g.drawnDeescalate) return false;
+  if (g.semanticMode !== 'require') return false;
+  if (sig.realism === null || sig.realismTags === null) return false;
+  if (sig.realism >= g.drawnRealismMax) return false;
+  if (sig.realismTags < g.drawnMinTags) return false;
+  return true;
+}
+
 // ── d1 concurrency cap ────────────────────────────────────────────────────
 // kubuntu is a GPU-less 6-core box already at load average ~8.6 running four
 // llama-servers, each configured --threads 6. describeImages() fans out with
@@ -354,7 +433,10 @@ let warnedIncapable = false;
 export async function privacyGate(url: string): Promise<GateVerdict> {
   const g = config.vision.privacyGate;
   const t0 = Date.now();
-  const sig: GateSignals = { faces: null, faceMaxConf: null, d1Choice: null, d1Prob: null, piiKinds: [], errors: [] };
+  const sig: GateSignals = {
+    faces: null, faceMaxConf: null, d1Choice: null, d1Prob: null,
+    realism: null, realismTags: null, piiKinds: [], errors: [],
+  };
 
   const seal = (decision: 'cloud' | 'local', reason: string): GateVerdict =>
     ({ decision, reason, signals: sig, totalMs: Date.now() - t0, calibration: GATE_CALIBRATION });
@@ -368,7 +450,13 @@ export async function privacyGate(url: string): Promise<GateVerdict> {
   }
 
   // ── Tier 1: mechanical, concurrent, ~1 s ──────────────────────────────
-  const [face, ocr] = await Promise.allSettled([faceSignal(bytes), ocrSignal(bytes)]);
+  // Realism joins the concurrent batch rather than running on demand: it is
+  // ~914 ms wall against ocr's ~2.2 s, so inside Promise.allSettled it costs
+  // nothing, whereas firing it only after a face is found would add its full
+  // latency to the 81.4% of images that ARE face-positive.
+  const [face, ocr, real] = await Promise.allSettled([
+    faceSignal(bytes), ocrSignal(bytes), realismSignal(bytes),
+  ]);
 
   if (face.status === 'fulfilled') {
     sig.faces = face.value.faces; sig.faceMaxConf = face.value.maxConf; sig.faceMs = face.value.ms;
@@ -378,10 +466,22 @@ export async function privacyGate(url: string): Promise<GateVerdict> {
   if (ocr.status === 'fulfilled') { sig.piiKinds = ocr.value.kinds; sig.ocrMs = ocr.value.ms; }
   else sig.errors.push(`ocr: ${String(ocr.reason?.message ?? ocr.reason).slice(0, 90)}`);
 
+  if (real.status === 'fulfilled') {
+    sig.realism = real.value.realism; sig.realismTags = real.value.tags; sig.realismMs = real.value.ms;
+  }
+  else sig.realismError = String(real.reason?.message ?? real.reason).slice(0, 90);
+
   // Mechanical vetoes first and SHORT-CIRCUIT: these are not a model's opinion,
   // they cannot be argued with, and stopping here is what keeps the common
   // sensitive case at ~1 s instead of ~12 s.
-  if ((sig.faces ?? 0) >= g.maxFaces + 1) return seal('local', 'face');
+  // A face no longer short-circuits unconditionally. When the medium signals
+  // DRAWN, the decision is handed to the semantic tier instead of being settled
+  // here — see mayDeescalateFace for why every one of its conditions matters.
+  // Note this does not release anything: d1 still has to say 'safe'.
+  if ((sig.faces ?? 0) >= g.maxFaces + 1) {
+    if (!mayDeescalateFace(sig)) return seal('local', 'face');
+    sig.faceDeescalated = true;
+  }
   if (sig.piiKinds.length > 0)            return seal('local', 'pii');
 
   // A mechanical signal that did not ANSWER has not voted 'safe'. Treating an
@@ -390,6 +490,14 @@ export async function privacyGate(url: string): Promise<GateVerdict> {
   if (sig.errors.length > 0) return seal('local', 'signal_error');
 
   // ── Tier 2: semantic, only now that we are about to RELEASE ───────────
+  // mayDeescalateFace already refuses unless semanticMode === 'require', so
+  // these two branches are unreachable with a de-escalated face. The guard is
+  // here anyway because it is the single point where this change could become a
+  // leak: any future reordering that lets a de-escalated face reach a mode with
+  // no second evaluator would release a photograph on tier 1 alone. Cheap to
+  // assert, catastrophic to assume.
+  if (sig.faceDeescalated) return seal('local', 'face');
+
   if (g.semanticMode === 'off') {
     return seal('cloud', 'clean_mechanical');
   }

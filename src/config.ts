@@ -1941,6 +1941,56 @@ export const config = {
         // number is wording-dependent: adding a clause about photographs to the
         // frozen criteria moved it to 0.534 on its own. See GATE_CALIBRATION.
         probMax: parseFloat(process.env.VISION_GATE_PROB_MAX ?? '0.25'),
+        // ── Drawn-vs-photographic de-escalation of the FACE veto ───────────
+        // YuNet reports a face; it cannot say whether that face is a PERSON or
+        // a DRAWING. On this corpus that distinction is almost the whole story:
+        // measured over 204 real uploads on 2026-11-19, 81.4% were
+        // face-positive, and the confidence distributions OVERLAP so badly that
+        // faceMinConf cannot separate them:
+        //     drawn avatars (n=166) 0.506 - 0.871   p50 0.729
+        //     real photographs (n=11) 0.577 - 0.909  p50 0.890
+        // A dial set to free the drawn p50 would also free a real portrait.
+        //
+        // Two candidate discriminators were measured and BOTH FAILED:
+        //   CLIP zero-shot (illustration prompts vs photo prompts) — margins
+        //     +-0.03 and fully overlapping; the top 'drawn' score belonged to a
+        //     NON-anime image. No usable separation.
+        //   anime character markers (1girl/1boy/solo) — fire at 0.95-1.00 on
+        //     REAL PHOTOGRAPHS (one real portrait scored 1girl = 1.00). All
+        //     11/11 photographs misread as drawn at every threshold 0.50-0.95.
+        //     WD14 tags the SUBJECT, not the MEDIUM.
+        //
+        // What works is the one tag that IS about medium, conjoined with a tag
+        // COUNT floor. Measured:
+        //     'realistic'  drawn 23/24 == 0.000 exactly   photos 0.732 - 0.990
+        //     tag count    drawn min 17 (p50 29)          photos max 21
+        // The single photograph the 'realistic' tag missed scored 0.000 with
+        // only 8 tags, and every drawn image had >=17 — so the floor turns
+        // "no realism evidence" into "positive evidence of a rich drawn
+        // composition", which is the difference between absence and proof.
+        // Conjoined at (realism < 0.10 AND tags >= 12): 0/11 photographs
+        // de-escalated, 23/24 drawn de-escalated.
+        //
+        // CRITICALLY, de-escalation does NOT release the image. It only stops
+        // the face veto SHORT-CIRCUITING, so the image proceeds to the
+        // calibrated d1 tier — which measured 11/11 photographs vetoed
+        // (P=0.392-0.888) and 16/16 drawn avatars released (P=0.040-0.224).
+        // The leak therefore requires BOTH models to fail, and it is refused
+        // outright unless semanticMode === 'require', because in 'advisory' or
+        // 'off' there is no second evaluator and lifting the veto WOULD release.
+        drawnDeescalate: (process.env.VISION_GATE_DRAWN_DEESCALATE ?? 'true').toLowerCase() !== 'false',
+        // 'realistic' at/above this means PHOTOGRAPHIC -> face veto stands.
+        // The sweep is FLAT from 0.05 to 0.70 (identical confusion matrix), so
+        // this is a near-binary signal rather than a tuned threshold. Set at
+        // the conservative end of that plateau: 7x below the lowest photograph
+        // observed (0.732), at zero measured cost in drawn images released.
+        drawnRealismMax: parseFloat(process.env.VISION_GATE_DRAWN_REALISM_MAX ?? '0.10'),
+        // Minimum WD14 tag count to accept "drawn" as PROVEN rather than merely
+        // unrefuted. 12 sits in the measured gap between the only photographic
+        // false negative (8 tags) and the least-tagged drawn image (17).
+        drawnMinTags: parseInt(process.env.VISION_GATE_DRAWN_MIN_TAGS ?? '12', 10),
+        // Longest edge for the /anime_tags call. WD14 runs at 448px internally.
+        realismEdge: parseInt(process.env.VISION_GATE_REALISM_EDGE ?? '640', 10),
         // Longest-edge caps per signal. d1 MUST stay <=384: above ~768 the
         // vision encoder goes multi-tile and the same image measured 27.3 s
         // instead of 1.9 s, with an identical verdict.

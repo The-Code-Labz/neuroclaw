@@ -115,6 +115,16 @@ function recordGate(v: GateVerdict | null, outcome: string, opts: DescribeOption
       // Recorded so faceMinConf can be tuned from REAL traffic instead of the
       // 3-photo synthetic set. Corpus p50 was 0.712 and known photos 0.877-0.885.
       faceMaxConf: v.signals.faceMaxConf,
+      // The drawn-vs-photographic pair. Recorded so drawnRealismMax and
+      // drawnMinTags are tuned from REAL traffic rather than from the 11-photo /
+      // 24-avatar measurement set they were derived on — and so a rise in
+      // faceDeescalated with no matching rise in 'clean' is visible as the d1
+      // tier shedding slots rather than as the feature working.
+      realism:      v.signals.realism,
+      realismTags:  v.signals.realismTags,
+      realismMs:    v.signals.realismMs ?? null,
+      realismError: v.signals.realismError ?? null,
+      faceDeescalated: v.signals.faceDeescalated ?? false,
       d1Choice:    v.signals.d1Choice,
       d1Prob:      v.signals.d1Prob,
       piiKinds:    v.signals.piiKinds,      // kinds only — never values
