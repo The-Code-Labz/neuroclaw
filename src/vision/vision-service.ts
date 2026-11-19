@@ -296,12 +296,24 @@ export async function describeImage(att: ImageAttachment, opts: DescribeOptions 
     let permit: AcquiredPermit | null = null;
 
     if (isLocalDest(provider)) {
-      // Asymmetric on purpose, and it is the same asymmetry as reroutedTo vs
-      // privacyLocked: a triage reroute is an OPTIMISATION, so waiting behind
-      // another image is strictly worse than just paying Gemini — shed fast. A
-      // privacy redirect is a CONSTRAINT, so it waits, and on timeout the image
-      // is withheld rather than released to a third party.
-      const waitMs = privacyLocked ? localCfg.privacyWaitMs : localCfg.shedAfterMs;
+      // THREE cases, not two. An earlier binary split (privacyLocked vs
+      // everything else) was wrong and was caught end-to-end: a three-image
+      // fan-out logged "keeping cloud describer" twice and then described all
+      // three LOCALLY in 34 s, because the shed branch only reverts when
+      // reroutedTo is set. Without a cloud alternative it fell through and
+      // called local WITHOUT A PERMIT — so the cap it exists to enforce was
+      // bypassed, and the log asserted something false.
+      //
+      //   privacyLocked  CONSTRAINT  — wait, then WITHHOLD. Never cloud.
+      //   reroutedTo     OPTIMISATION — shed fast, revert to the cloud provider
+      //                  we came from; queueing is worse than paying Gemini.
+      //   pinned local   NO ALTERNATIVE — agents.vision_provider (dashboard-
+      //                  editable, read at alfred.ts:2046) or VISION_PROVIDER
+      //                  names a local describer directly. There is nowhere to
+      //                  shed to, so it WAITS like the gate. Proceeding
+      //                  permit-less would be the silent-cap-bypass above.
+      const hasCloudAlternative = !privacyLocked && !!reroutedTo;
+      const waitMs = hasCloudAlternative ? localCfg.shedAfterMs : localCfg.privacyWaitMs;
       permit = await acquireLocalSlot(waitMs);
       if (!permit) {
         if (privacyLocked) {
@@ -310,16 +322,21 @@ export async function describeImage(att: ImageAttachment, opts: DescribeOptions 
           });
           return '(image withheld: classified privacy-sensitive and the local describer is saturated)';
         }
-        // Abandon the reroute and keep the cloud provider we came from.
-        // reroutedTo is cleared so the error path below does not try to "fall
-        // back" to a provider we are already using.
-        logger.info('vision-service: local slot busy, keeping cloud describer', {
-          localProvider: provider, waitedMs: waitMs,
-        });
         if (reroutedTo) {
+          // Abandon the reroute and keep the cloud provider we came from.
+          // reroutedTo is cleared so the error path below does not try to "fall
+          // back" to a provider we are already using.
+          logger.info('vision-service: local slot busy, keeping cloud describer', {
+            localProvider: provider, revertedTo: reroutedTo.from.provider, waitedMs: waitMs,
+          });
           provider = reroutedTo.from.provider;
           model    = reroutedTo.from.model;
           reroutedTo = null;
+        } else {
+          // Pinned to local with no alternative. Fail loudly rather than
+          // silently ignore the cap — the catch below turns this into a
+          // diagnostic placeholder naming the real cause.
+          throw new Error(`local describer saturated after ${waitMs}ms (provider=${provider}, no cloud alternative configured)`);
         }
       } else {
         callUrl = await shrinkDataUriIfLarge(imageUrl, localCfg.maxEdge);

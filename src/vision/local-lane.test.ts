@@ -242,10 +242,13 @@ describe('empty-content guard', () => {
 describe('local slot acquisition policy', () => {
   it('a privacy redirect WAITS and then withholds; it never sheds to cloud', () => {
     const body = stripComments(describeBody());
+    // The wait BUDGET is pinned by the three-way-taxonomy test below; this one
+    // owns the non-negotiable half: a gated image is never released to a third
+    // party, whatever the budget turns out to be.
     assert.match(
-      body, /privacyLocked\s*\?\s*localCfg\.privacyWaitMs\s*:\s*localCfg\.shedAfterMs/,
-      'the wait budget must depend on privacyLocked — a privacy redirect is a ' +
-      'CONSTRAINT, a triage reroute is an OPTIMISATION, and collapsing them ' +
+      body, /!privacyLocked\s*&&/,
+      'privacyLocked must still gate the shed decision — a privacy redirect is a ' +
+      'CONSTRAINT and a triage reroute an OPTIMISATION, and collapsing them ' +
       'either leaks gated images or pays Gemini latency for nothing',
     );
     assert.match(
@@ -253,6 +256,42 @@ describe('local slot acquisition policy', () => {
       'a gated image that cannot get the local slot must be WITHHELD. Falling ' +
       'back to cloud here would leak exactly the images the gate withheld, and ' +
       'would do it only under load — i.e. when nobody is watching',
+    );
+  });
+
+  it('distinguishes THREE cases, not two — a local pin with no cloud alternative must WAIT', () => {
+    const body = stripComments(describeBody());
+    // Caught end-to-end, not by review: a binary privacyLocked-vs-everything
+    // split let a 3-image fan-out log "keeping cloud describer" twice and then
+    // describe all three LOCALLY in 34s, because the shed branch only reverts
+    // when reroutedTo is set. With no alternative it fell through and called
+    // local WITHOUT A PERMIT — bypassing the very cap it was added to enforce.
+    assert.match(
+      body, /hasCloudAlternative\s*=\s*!privacyLocked\s*&&\s*!!reroutedTo/,
+      'the wait budget must key on whether a CLOUD ALTERNATIVE exists, not merely ' +
+      'on privacyLocked — agents.vision_provider can pin an agent to a local ' +
+      'describer with nothing to shed to',
+    );
+    assert.match(
+      body, /hasCloudAlternative\s*\?\s*localCfg\.shedAfterMs\s*:\s*localCfg\.privacyWaitMs/,
+      'shed fast ONLY when there is somewhere to shed to; otherwise wait',
+    );
+  });
+
+  it('never proceeds to the local describer without a permit', () => {
+    const body = stripComments(describeBody());
+    // The failure mode is a FALL-THROUGH, so the invariant is that the
+    // no-permit branch is exhaustive: every arm either returns or throws.
+    const at = body.search(/if\s*\(\s*!permit\s*\)\s*\{/);
+    assert.ok(at > 0, 'precondition: the !permit branch must exist');
+    const arm = body.slice(at, at + 1600);
+    assert.match(arm, /return '\(image withheld/, 'privacy arm must return');
+    assert.match(arm, /reroutedTo\.from\.provider/, 'reroute arm must revert to cloud');
+    assert.match(
+      arm, /\}\s*else\s*\{[\s\S]{0,400}?throw new Error\([\s\S]{0,120}?saturated/,
+      'the no-alternative arm must THROW. Falling through calls the local ' +
+      'describer with no permit, which defeats maxConcurrent silently and makes ' +
+      'the "keeping cloud describer" log a lie',
     );
   });
 
