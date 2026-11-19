@@ -26,7 +26,7 @@ async function main() {
   const statusOnly = process.argv.includes('--status');
   const limit = parseInt(arg('--limit') ?? '0', 10);
 
-  const { embedTextBatch, EMBED_SOURCE, EMBED_DIM } = await import('../src/memory/embeddings');
+  const { embedTextBatch, EMBED_SOURCE, EMBED_DIM, memoryEmbedSource } = await import('../src/memory/embeddings');
   const { getSupabase } = await import('../src/db/supabase');
   const sb = getSupabase();
 
@@ -58,6 +58,46 @@ async function main() {
   console.log(`target space: ${targetSource}  (lane: ${config.embeddings.local.baseURL})`);
   if (statusOnly) return;
 
+  // ── Warm the lane, and PROVE it before processing a single row.
+  //
+  // WHY (measured 2026-11-19): the local lane is served with `-np 1`, so the
+  // first request of a run can pay a model load and/or queue behind whatever
+  // else holds the single slot. Observed 3.1s warm for a 64-input batch but a
+  // hard timeout on the first one — the batch budget (max(6000, 1500+200n) =
+  // 14.3s at n=64) is smaller than a cold start.
+  //
+  // That timeout trips the local breaker for 60s. The per-batch source guard
+  // below then correctly refuses to write, so nothing is corrupted — but the
+  // run spends a full minute logging skips and advancing nothing, which reads
+  // like the migration is broken rather than merely cold. Worse, on a short
+  // `--limit` canary the breaker window can outlast the whole run, so the
+  // operator sees 0 processed and no obvious cause.
+  //
+  // So: pay the cold start once, on one row, with retries; then clear the
+  // breaker so a warmup stumble is not inherited. If the lane still will not
+  // produce the target space, REFUSE to start — an abort with a reason beats a
+  // run that does nothing for reasons buried in warn lines.
+  const { _resetEmbedBreakers } = await import('../src/memory/embeddings');
+  let warm = false;
+  for (let attempt = 1; attempt <= 3 && !warm; attempt++) {
+    _resetEmbedBreakers();
+    const probe = await embedTextBatch(['Warmup probe for the memory re-embedding migration lane.'], 1);
+    if (probe.source === targetSource && probe.vectors[0]?.length === EMBED_DIM) {
+      warm = true;
+      console.log(`lane warm (attempt ${attempt}): ${probe.source}`);
+    } else {
+      console.warn(`  warmup attempt ${attempt}: got source=${probe.source ?? 'none'} — retrying`);
+    }
+  }
+  _resetEmbedBreakers();
+  if (!warm) {
+    throw new Error(
+      `refusing to run: the local lane did not return ${targetSource} after 3 warmup attempts. ` +
+      `Check ${config.embeddings.local.baseURL} is up and not busy. Starting anyway would skip ` +
+      `every batch for the 60s breaker window and report zero progress.`,
+    );
+  }
+
   let processed = 0, failed = 0;
   const started = Date.now();
 
@@ -77,7 +117,23 @@ async function main() {
       const slice = rows.slice(i, i + BATCH);
       // Embed the SAME text the original pipeline embeds, or the new vectors
       // will not be comparable to new writes even within the same space.
-      const texts = slice.map(r => `${r.title ?? ''}\n${r.summary ?? ''}`.trim());
+      //
+      // Via the SHARED helper, not a local `${title}\n${summary}`.trim().
+      //
+      // This is anti-drift insurance, NOT a bug fix, and the distinction is
+      // worth keeping straight. Measured 2026-11-19 over the newest 12,000
+      // rows: the two forms produce IDENTICAL text on every one (0 divergent).
+      // They only differ when a field carries interior-adjacent whitespace —
+      // title "a " + summary " b" gives "a\nb" from the helper and "a \n b"
+      // inline — and no live row looks like that.
+      //
+      // The reason to share it anyway is that this script and the write paths
+      // must embed the same string FOREVER, not just today; a migration that
+      // builds text differently from the pipeline it feeds produces vectors
+      // that are subtly incomparable within their own space, with nothing to
+      // observe. canonicalEmbedModel was a local copy once, and that drift
+      // blinded the entire skill index with no error at all (2026-11-11).
+      const texts = slice.map(r => memoryEmbedSource(r.title, r.summary));
 
       const res = await embedTextBatch(texts, 1);
       if (res.source !== targetSource) {
