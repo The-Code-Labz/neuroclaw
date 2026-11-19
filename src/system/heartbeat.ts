@@ -17,7 +17,13 @@
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { logHive } from './hive-mind';
-import { getDb, getAllAgents, logAnalytics, type AgentRecord } from '../db';
+import {
+  getDb, getAllAgents, logAnalytics,
+  insertDowntimeEvent, getOpenDowntimeEvent, closeDowntimeEvent,
+  type AgentRecord,
+} from '../db';
+import { sendAlert } from './alert-dispatcher';
+import { randomUUID } from 'node:crypto';
 import { getClient as getOpenAi } from '../agent/openai-client';
 import { getOllamaClient } from '../agent/ollama-client';
 import { getOpenRouterClient } from '../agent/openrouter-client';
@@ -86,11 +92,25 @@ async function pingViaOllama(model: string): Promise<{ ok: true } | { ok: false;
 // and hit Ollama's native /api/chat endpoint directly, where think:false
 // is honored. Keeps heartbeat pings cheap/fast instead of burning tokens
 // on a reasoning preamble for a 1-token liveness check.
+//
+// 2026-10-30 (Oracle): /api/chat is an OLLAMA-NATIVE path. Heartbeat now
+// points at LiteLLM, which does not serve it — a native ping there 404s
+// instantly and reports the whole fleet down. So the native path is gated on
+// the base URL actually being a direct Ollama host. Gateways (LiteLLM and any
+// other OpenAI-compat proxy) always take the SDK path below.
 const OLLAMA_THINKING_MODEL_RE = /(qwen3|deepseek.*r1|-oss-|thinking)/i;
+
+function isDirectOllamaHost(baseURL: string): boolean {
+  try {
+    const host = new URL(baseURL).hostname.toLowerCase();
+    // Only a host that is literally an Ollama endpoint serves /api/chat.
+    return /(^|\.)ollama\./.test(host) || host === 'ollama' || /:11434$/.test(baseURL);
+  } catch { return false; }
+}
 
 async function pingViaHeartbeatOllama(model: string): Promise<{ ok: true } | { ok: false; reason: string }> {
   try {
-    if (OLLAMA_THINKING_MODEL_RE.test(model)) {
+    if (OLLAMA_THINKING_MODEL_RE.test(model) && isDirectOllamaHost(config.heartbeatOllama.baseURL)) {
       const nativeBase = config.heartbeatOllama.baseURL.replace(/\/v1\/?$/, '');
       await withTimeout(
         fetch(`${nativeBase}/api/chat`, {
@@ -613,6 +633,75 @@ async function runWithConcurrency(
   return results;
 }
 
+// ── Fleet-down floor ────────────────────────────────────────────────────────
+//
+// Deterministic total-outage detector. Neither existing mechanism catches one:
+//   - Per-agent FAIL_THRESHOLD only logs to hive_mind, and only on the sweep
+//     where the streak *equals* the threshold. During a sustained outage the
+//     streak never ends, so it goes permanently silent after a few minutes.
+//   - The log-analyzer gap detector only asks "did a sweep arrive". A sweep
+//     that runs on schedule while failing 100% looks identical to full health.
+// Together that let a 36h fleet-wide outage run with zero notifications.
+//
+// Rule: ok === 0 && fail >= 1 for FLEET_DOWN_SWEEPS consecutive sweeps opens
+// ONE downtime incident and fires ONE critical alert. The *open incident* —
+// not the in-process counter — is the dedup key, so a restart mid-outage
+// cannot re-notify. Recovery closes the incident and fires one warn.
+//
+// Deliberately threshold-based, not model-gated: the classifier inputs that
+// would justify a model here (flap history, stall state) have no producer.
+const FLEET_DOWN_SWEEPS = 2;
+let fleetDownStreak = 0;
+
+export type FleetDownOutcome = 'none' | 'pending' | 'opened' | 'suppressed' | 'closed';
+
+// Exported for tests. Returns what it decided so the branch taken is
+// assertable without mocking the alert transport.
+export function checkFleetDown(okCount: number, failCount: number, totalAgents: number): FleetDownOutcome {
+  const open = getOpenDowntimeEvent('heartbeat_fleet_down');
+
+  // Total outage: every non-skipped ping failed.
+  if (okCount === 0 && failCount >= 1) {
+    fleetDownStreak++;
+    if (fleetDownStreak < FLEET_DOWN_SWEEPS) return 'pending';
+    if (open) return 'suppressed'; // already notified for this outage — never storm
+
+    const startedAt = new Date().toISOString();
+    const summary   = `Heartbeat fleet 100% down — ${failCount}/${totalAgents} agents failing across ${fleetDownStreak} consecutive sweeps`;
+    insertDowntimeEvent({
+      id: randomUUID(), type: 'heartbeat_fleet_down',
+      started_at: startedAt, ended_at: null, duration_minutes: null,
+      severity: 'critical', summary, metadata: null,
+    });
+    void sendAlert({
+      severity: 'critical',
+      source:   'heartbeat',
+      title:    'Agent fleet heartbeat 100% down',
+      body:     `${failCount} of ${totalAgents} agents failed their heartbeat ping on ${fleetDownStreak} consecutive sweeps. Zero successes.\n\nThis is almost always one shared dependency — check the heartbeat provider endpoint (HEARTBEAT_* config) before investigating individual agents.`,
+      dedupKey: 'heartbeat_fleet_down',
+    }).catch(err => logger.warn('heartbeat: fleet-down alert failed', { err: (err as Error).message }));
+    return 'opened';
+  }
+
+  // An all-skipped or empty sweep is not evidence of recovery — leave state be.
+  if (okCount === 0) return 'none';
+
+  fleetDownStreak = 0;
+  if (!open) return 'none';
+
+  const endedAt     = new Date().toISOString();
+  const durationMin = Math.round(((Date.parse(endedAt) - Date.parse(open.started_at)) / 60_000) * 10) / 10;
+  closeDowntimeEvent(open.id, endedAt, durationMin);
+  void sendAlert({
+    severity: 'warn',
+    source:   'heartbeat',
+    title:    'Agent fleet heartbeat recovered',
+    body:     `Fleet heartbeat is answering again — ${okCount}/${totalAgents} ok. Outage lasted ${durationMin}m.`,
+    dedupKey: 'heartbeat_fleet_recovered',
+  }).catch(err => logger.warn('heartbeat: fleet-recovery alert failed', { err: (err as Error).message }));
+  return 'closed';
+}
+
 export async function runHeartbeats(): Promise<HeartbeatResult[]> {
   const agents = getAllAgents().filter(a => a.status === 'active' && !a.temporary);
   // Prune failStreaks for agents that are no longer in the active set (deactivated
@@ -641,7 +730,12 @@ export async function runHeartbeats(): Promise<HeartbeatResult[]> {
     avgLatencyMs: Math.round(avgLatency),
     totalDurationMs: totalMs,
   });
-  
+
+  // Deterministic fleet-down floor. Best-effort — a detector fault must never
+  // break the sweep that keeps the fleet warm.
+  try { checkFleetDown(okCount, failCount, agents.length); }
+  catch (err) { logger.warn('heartbeat: fleet-down check failed', { err: (err as Error).message }); }
+
   return results;
 }
 

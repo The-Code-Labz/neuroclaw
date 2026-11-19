@@ -6962,7 +6962,7 @@ export function recoverStuckDoingTasks(): number {
 
 export interface DowntimeEvent {
   id: string;
-  type: 'heartbeat_gap' | 'error_spike' | 'discord_offline' | 'provider_failure';
+  type: 'heartbeat_gap' | 'heartbeat_fleet_down' | 'error_spike' | 'discord_offline' | 'provider_failure';
   started_at: string;
   ended_at: string | null;
   duration_minutes: number | null;
