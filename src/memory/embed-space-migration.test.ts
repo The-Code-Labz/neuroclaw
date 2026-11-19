@@ -32,6 +32,7 @@ const SCRIPTS = join(__dirname, '..', '..', 'scripts');
 const REEMBED  = readFileSync(join(SCRIPTS, 'reembed-memory-corpus.ts'), 'utf8');
 const BACKFILL = readFileSync(join(SCRIPTS, 'backfill-embedding-source.ts'), 'utf8');
 const STORE    = readFileSync(join(__dirname, 'memory-store-supabase.ts'), 'utf8');
+const PROMOTE  = readFileSync(join(__dirname, '..', '..', 'sql', '2026-11-12-embedding-promote.sql'), 'utf8');
 
 // ── the shared text helper ──────────────────────────────────────────────────
 
@@ -318,4 +319,51 @@ test('shrink-and-retry is reserved for size-bound errors only', () => {
 test('the label update still repeats its predicate after the page shrink', () => {
   // Shrinking the page must not have cost the never-overwrite guarantee.
   assert.match(BACKFILL, /\.in\('id', ids\)\.is\('embedding_source', null\)/);
+});
+
+// ── the promote step's lock profile ─────────────────────────────────────────
+
+test('promote refuses a partial migration', () => {
+  assert.match(PROMOTE, /refusing to promote: % embedded rows have no shadow vector yet/);
+  assert.match(PROMOTE, /where embedding is not null\s*\n\s*and embedding_shadow is null/);
+});
+
+test('promote keeps the old vectors recoverable', () => {
+  assert.match(PROMOTE, /add column if not exists embedding_openai_archive vector\(1536\)/);
+  // The copy must happen BEFORE the swap, or it archives the new vectors.
+  const archiveAt = PROMOTE.indexOf('set embedding_openai_archive = embedding');
+  const swapAt    = PROMOTE.indexOf('set embedding        = embedding_shadow');
+  assert.ok(archiveAt > 0 && swapAt > 0 && archiveAt < swapAt, 'archive copy must precede the swap');
+});
+
+test('promote contains NO table-wide reindex', () => {
+  // Measured 2026-11-19: memory_index carries a 677 MB HNSW index, and the
+  // PostgREST role has lock_timeout=8s. A non-CONCURRENT `reindex table` holds
+  // ACCESS EXCLUSIVE for the whole rebuild, so every memory read HARD FAILS
+  // for its duration -- plausibly hours, since maintenance_work_mem is 64 MB
+  // against a graph needing ~600 MB. And it is not needed for correctness: an
+  // UPDATE to a vector column is maintained incrementally by HNSW.
+  //
+  // Strip `--` comments FIRST. The removal is documented in that very file, so
+  // a guard reading the prose trips on the explanation of its own rule — which
+  // is exactly how this failed on its first run. What matters is what postgres
+  // EXECUTES, so that is what gets inspected.
+  const exec = PROMOTE.replace(/--[^\n]*/g, '');
+  assert.ok(
+    !/^\s*reindex\s+table/im.test(exec),
+    'a table-wide reindex here is an hours-long hard outage on memory recall',
+  );
+  // Any reindex that actually RUNS must be concurrent, and index-scoped.
+  for (const m of exec.match(/reindex[^;\n]*/gim) ?? []) {
+    assert.match(m, /reindex index concurrently/i, `non-concurrent reindex: ${m}`);
+  }
+  // Sanity: the stripper must not have eaten the whole file and made this vacuous.
+  assert.match(exec, /update neuroclaw_kb\.memory_index/);
+});
+
+test('promote does not try to run CONCURRENTLY inside its transaction', () => {
+  // CONCURRENTLY is illegal in a transaction block, so a well-meant fix that
+  // simply added the keyword in place would fail at paste time.
+  const body = PROMOTE.slice(PROMOTE.indexOf('begin;'), PROMOTE.indexOf('commit;'));
+  assert.ok(!/concurrently/i.test(body), 'CONCURRENTLY cannot run between begin; and commit;');
 });
