@@ -1,6 +1,7 @@
 import type { ChatCompletionMessageParam, ChatCompletionTool } from 'openai/resources';
 import type Anthropic from '@anthropic-ai/sdk';
 import { createHash } from 'crypto';
+import path from 'path';
 import { RESEARCH_DISCIPLINE, buildImageGenDiscipline, buildNotebookDiscipline, SSH_DISCIPLINE, SKILL_DISCIPLINE } from './prompt-fragments';
 import {
   getAllAgents,
@@ -17,7 +18,7 @@ import { formatAndDrainInbox } from './agent-inbox';
 import { getMemoryProvider } from '../memory/providers';
 import type { MemoryContext } from '../memory/memory-provider';
 import { getContext as getUserContext } from '../system/user-profiler';
-import { resolveWorkspace } from '../system/workspace';
+import { resolveWorkspace, workspaceRoot } from '../system/workspace';
 import { logger } from '../utils/logger';
 import { capHistoryByBytes } from '../utils/token-guard';
 import { logHive } from '../system/hive-mind';
@@ -144,7 +145,7 @@ You have a scoped workspace. Its literal absolute path is printed in the "Your w
 - **Absolute paths still work** for reading and editing existing code (shared-read model). Use them for real repository work — but only under the allowed roots (see below). Never invent conventional-looking paths like \`/workspace\`, \`/app\`, or \`/repo\`; those are container conventions this system does not use.
 - **Never create new project directories inside the app/deploy tree.** That tree is a live git checkout: files written there pollute \`git status\`, and a deploy-time \`git clean\`/\`reset --hard\` will delete your work without warning.
 
-If you need scratch that outlives the session TTL, write under \`"$WORKSPACE_DIR/_shared/<project>"\` — ALWAYS anchored to \`$WORKSPACE_DIR\`. Never a bare relative \`_shared/\`: that resolves against your current directory, so while doing repo work it lands inside the deploy tree — the exact thing this section forbids.`;
+If you need scratch that outlives the session TTL, write it under the **shared bucket** — its literal absolute path is printed in the "Your workspace" block below. Use that literal string, never \`$WORKSPACE_DIR/_shared/...\`: \`$WORKSPACE_DIR\` is NOT set in every shell (the Claude-native Bash tool does not export it), so that form silently expands to \`/_shared/...\` and writes to the filesystem ROOT. And never a bare relative \`_shared/\`: that resolves against your current directory, so while doing repo work it lands inside the deploy tree — the exact thing this section forbids.`;
 
 /**
  * The one piece of workspace guidance that CANNOT live in the cached sections.
@@ -178,7 +179,15 @@ function buildWorkspacePathBlock(
   const rootsLine = roots.length
     ? `\nFilesystem access is limited to these roots: ${roots.join(', ')} — paths outside them are refused.`
     : '';
-  return `\n\n### Your workspace\nLiteral path (usable directly in \`fs_*\` tools): \`${dir}\`\nIt starts EMPTY — clone or create what you need before reading from it.${rootsLine}`;
+  // Advertise the shared bucket as a LITERAL path too. Agents previously got
+  // only `"$WORKSPACE_DIR/_shared/<project>"`, and in any shell that does not
+  // export WORKSPACE_DIR (the Claude-native Bash tool inherits a plain
+  // process.env) that expanded to `/_shared/<project>` at the filesystem root.
+  let sharedLine = '';
+  try {
+    sharedLine = `\nShared scratch that outlives the session TTL (literal path — do NOT build it from \`$WORKSPACE_DIR\`): \`${path.join(workspaceRoot(), '_shared')}/<project>\``;
+  } catch { /* non-fatal: omit the line rather than fail prompt building */ }
+  return `\n\n### Your workspace\nLiteral path (usable directly in \`fs_*\` tools): \`${dir}\`\nIt starts EMPTY — clone or create what you need before reading from it.${sharedLine}${rootsLine}`;
 }
 
 // Token-optimization directives (spec 2026-07-10, Component A). Plain system-
