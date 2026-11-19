@@ -7,6 +7,7 @@ import { getSupabase } from '../db/supabase';
 import { enqueueJob } from '../db';
 import { config } from '../config';
 import { logger } from '../utils/logger';
+import { memoryEmbedSource } from './embeddings';
 import type {
   MemoryIndexRow, MemoryIndexInput, AttachGraphInput, MemoryRelationshipRow,
 } from './memory-service';
@@ -181,7 +182,7 @@ export const supabaseStore: MemoryStore = {
     }
     if (error) throw new Error(`mem insert: ${error.message}`);
     // Lazy embedding via the job queue (target=memory → pinned 1536 vector).
-    const embedSource = (input.summary ?? input.title ?? '').trim();
+    const embedSource = memoryEmbedSource(input.title, input.summary);
     if (embedSource) {
       try { enqueueJob('embedding_generate', { target: 'memory', rowId: id, text: embedSource }, 4); } catch { /* non-fatal */ }
     }
@@ -203,11 +204,12 @@ export const supabaseStore: MemoryStore = {
     // updateMemory never did — so any content rewrite left the vector pointing at
     // the superseded text, and vector recall matched the row by words it no longer
     // contains. Read back rather than trusting the patch: a title-only patch must
-    // still embed the row's existing summary (embed source is summary ?? title).
+    // still embed the row's existing summary (see memoryEmbedSource: the source
+    // is title+summary, so EITHER field changing invalidates the vector).
     // Salience/importance-only updates — the dream-cycle hot path — skip this.
     if (patch.summary === undefined && patch.title === undefined) return;
     const row = await this.getMemoryIndexById(id);
-    const embedSource = (row?.summary ?? row?.title ?? '').trim();
+    const embedSource = memoryEmbedSource(row?.title, row?.summary);
     if (embedSource) {
       try { enqueueJob('embedding_generate', { target: 'memory', rowId: id, text: embedSource }, 4); } catch { /* non-fatal */ }
     }

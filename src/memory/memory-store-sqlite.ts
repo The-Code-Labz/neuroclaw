@@ -4,7 +4,7 @@
 // NOT call back into memory-service (that would recurse).
 import { randomUUID } from 'crypto';
 import { getDb, logAudit, enqueueJob } from '../db';
-import { unpackVector, cosine } from './embeddings';
+import { unpackVector, cosine, memoryEmbedSource } from './embeddings';
 import type {
   MemoryIndexRow, MemoryIndexInput, AttachGraphInput, MemoryRelationshipRow,
 } from './memory-service';
@@ -58,7 +58,7 @@ export const sqliteStore: MemoryStore = {
     );
     logAudit('memory_indexed', 'memory_index', id, { type: input.type, title: input.title });
 
-    const embedSource = (input.summary ?? input.title ?? '').trim();
+    const embedSource = memoryEmbedSource(input.title, input.summary);
     if (embedSource) {
       try { enqueueJob('embedding_generate', { memoryIndexId: id, text: embedSource }, 4); } catch { /* non-fatal */ }
     }
@@ -84,11 +84,12 @@ export const sqliteStore: MemoryStore = {
     // updateMemory never did — so any content rewrite left the vector pointing at
     // the superseded text, and vector recall matched the row by words it no longer
     // contains. Read back rather than trusting the patch: a title-only patch must
-    // still embed the row's existing summary (embed source is summary ?? title).
+    // still embed the row's existing summary (see memoryEmbedSource: the source
+    // is title+summary, so EITHER field changing invalidates the vector).
     // Salience/importance-only updates — the dream-cycle hot path — skip this.
     if (patch.summary === undefined && patch.title === undefined) return;
     const row = await this.getMemoryIndexById(id);
-    const embedSource = (row?.summary ?? row?.title ?? '').trim();
+    const embedSource = memoryEmbedSource(row?.title, row?.summary);
     if (embedSource) {
       try { enqueueJob('embedding_generate', { memoryIndexId: id, text: embedSource }, 4); } catch { /* non-fatal */ }
     }

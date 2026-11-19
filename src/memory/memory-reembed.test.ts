@@ -51,15 +51,30 @@ describe('updateMemory re-embedding', () => {
     assert.match(jobs[0].payload, /second version supersedes the first/);
   });
 
-  it('a title-only patch still embeds the row SUMMARY, not the new title', async () => {
-    // Embed source is `summary ?? title`. Trusting the patch alone would embed
-    // the title and silently change what the vector represents.
+  it('a title-only patch embeds the READ-BACK row, not the patch alone', async () => {
+    // RETARGETED 2026-11-19. The original assertion was `doesNotMatch(/new
+    // title/)`, which encoded the OLD embed rule (`summary ?? title`, i.e.
+    // summary alone). memoryEmbedSource now embeds title+summary — the same
+    // string rerankMemoryPool hands the cross-encoder — so the title appearing
+    // is the CORRECT outcome, not a regression.
+    //
+    // The hazard the original test existed for is unchanged and still pinned:
+    // trusting `patch` alone would embed ONLY the new title and DROP the
+    // summary, leaving the vector representing a fragment of the row. So the
+    // load-bearing assertion is that the summary survives a title-only patch.
     const row = await store.indexMemory({ type: 'insight', title: 'old title', summary: 'the real content' });
     await store.updateMemory(row.id, { title: 'new title' });
     const jobs = embedJobsFor(row.id);
     assert.equal(jobs.length, 2);
-    assert.match(jobs[0].payload, /the real content/);
-    assert.doesNotMatch(jobs[0].payload, /new title/, 'must not embed the title over an existing summary');
+    // THE INVARIANT: the row was read back, so its summary is still embedded.
+    assert.match(jobs[0].payload, /the real content/,
+      'a title-only patch must not drop the summary from the embed source');
+    // And the patched title is picked up, so the vector matches the live row.
+    assert.match(jobs[0].payload, /new title/,
+      'the updated title belongs in the embed source (rerank parity)');
+    // Negative half: the stale title must be gone.
+    assert.doesNotMatch(jobs[0].payload, /old title/,
+      'must embed the patched title, not the superseded one');
   });
 
   it('does NOT re-embed on a salience-only update (dream-cycle hot path)', async () => {
