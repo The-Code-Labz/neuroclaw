@@ -68,8 +68,13 @@ export const sqliteStore: MemoryStore = {
   async updateMemory(id, patch): Promise<void> {
     const fields: string[] = [];
     const args: unknown[] = [];
-    for (const k of ['type', 'title', 'summary', 'salience', 'importance'] as const) {
+    for (const k of ['type', 'title', 'summary', 'salience', 'importance', 'verified_source'] as const) {
       if (patch[k] !== undefined) { fields.push(`${k} = ?`); args.push(patch[k]); }
+    }
+    // Stamp verified_at alongside verified_source — same pairing as indexMemory.
+    if (patch.verified_source !== undefined) {
+      fields.push('verified_at = ?');
+      args.push(new Date().toISOString());
     }
     if (!fields.length) return;
     args.push(id);

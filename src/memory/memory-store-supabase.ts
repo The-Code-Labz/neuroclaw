@@ -190,9 +190,11 @@ export const supabaseStore: MemoryStore = {
 
   async updateMemory(id, patch): Promise<void> {
     const upd: Record<string, unknown> = {};
-    for (const k of ['type', 'title', 'summary', 'salience', 'importance'] as const) {
+    for (const k of ['type', 'title', 'summary', 'salience', 'importance', 'verified_source'] as const) {
       if (patch[k] !== undefined) upd[k] = patch[k];
     }
+    // Stamp verified_at alongside verified_source — same pairing as indexMemory.
+    if (patch.verified_source !== undefined) upd.verified_at = new Date().toISOString();
     if (!Object.keys(upd).length) return;
     const { error } = await getSupabase().from('memory_index').update(upd).eq('id', id);
     if (error) { logger.warn('mem: updateMemory failed', { id, err: error.message }); return; }

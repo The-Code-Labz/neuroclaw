@@ -15,7 +15,7 @@ export interface MemoryStats { total: number; lastHour: number; lastDay: number;
 export interface MemoryStore {
   // ── writes ────────────────────────────────────────────────────────────────
   indexMemory(input: MemoryIndexInput): Promise<MemoryIndexRow>;
-  updateMemory(id: string, patch: Partial<Pick<MemoryIndexRow, 'type' | 'title' | 'summary' | 'salience' | 'importance'>>): Promise<void>;
+  updateMemory(id: string, patch: Partial<Pick<MemoryIndexRow, 'type' | 'title' | 'summary' | 'salience' | 'importance' | 'verified_source'>>): Promise<void>;
   // Returns TRUE only when the delete is CONFIRMED gone. The supabase adapter
   // used to swallow its error into a logger.warn and return void, so callers
   // counted an attempt as a success — a failed delete reported as a deletion.
