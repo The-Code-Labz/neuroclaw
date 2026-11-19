@@ -245,6 +245,27 @@ async function ocrSignal(bytes: Buffer): Promise<{ kinds: string[]; ms: number }
   return { kinds: scanPII(text), ms: Date.now() - t0 };
 }
 
+/** Medium-describing WD14 tags. A hit on any of these preserves the face veto. */
+const MEDIUM_TAGS = new Set(['realistic', 'photorealistic', 'photo']);
+
+/**
+ * Pure shape-parse of a /anime_tags response.
+ *
+ * Throws on an unrecognised shape rather than defaulting to realism 0, because
+ * 0 is the value that AUTHORISES de-escalation: a silently-misparsed response
+ * would read as "confidently drawn" and relax the veto on an image nothing had
+ * actually looked at. Throwing routes it to the caller's fail-closed path.
+ */
+export function parseRealism(r: any): { realism: number; tags: number } {
+  if (!Array.isArray(r?.tags)) throw new Error('unrecognised /anime_tags response shape');
+  const list: Array<{ tag?: string; confidence?: number }> = r.tags;
+  let realism = 0;
+  for (const t of list) {
+    if (t.tag && MEDIUM_TAGS.has(t.tag)) realism = Math.max(realism, t.confidence ?? 0);
+  }
+  return { realism, tags: list.length };
+}
+
 /**
  * Is this image PHOTOGRAPHIC or DRAWN?
  *
@@ -267,17 +288,8 @@ async function realismSignal(bytes: Buffer): Promise<{ realism: number; tags: nu
   const g = config.vision.privacyGate;
   const t0 = Date.now();
   const r = await postFile(`${g.classifiersUrl}/anime_tags`, await jpegAt(bytes, g.realismEdge), g.signalTimeoutMs);
-  const list: Array<{ tag?: string; confidence?: number }> = Array.isArray(r?.tags) ? r.tags : [];
-  if (!Array.isArray(r?.tags)) throw new Error('unrecognised /anime_tags response shape');
-  // Highest confidence across the medium-describing tags. `realistic` is the
-  // one measured to work; the others are included because they are strictly
-  // more photographic-leaning and a hit on any of them should preserve the veto.
-  const MEDIUM = new Set(['realistic', 'photorealistic', 'photo']);
-  let realism = 0;
-  for (const t of list) {
-    if (t.tag && MEDIUM.has(t.tag)) realism = Math.max(realism, t.confidence ?? 0);
-  }
-  return { realism, tags: list.length, ms: Date.now() - t0 };
+  const parsed = parseRealism(r);
+  return { ...parsed, ms: Date.now() - t0 };
 }
 
 /**
@@ -295,7 +307,7 @@ async function realismSignal(bytes: Buffer): Promise<{ realism: number; tags: nu
  *   - the tag count proves a drawn composition rather than merely failing to
  *     disprove one.
  */
-function mayDeescalateFace(sig: GateSignals): boolean {
+export function mayDeescalateFace(sig: GateSignals): boolean {
   const g = config.vision.privacyGate;
   if (!g.drawnDeescalate) return false;
   if (g.semanticMode !== 'require') return false;
