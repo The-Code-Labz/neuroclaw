@@ -67,6 +67,7 @@
     "test:neurolab-ui": "tsx --test src/dashboard/neurolab-ui.test.ts",
     "backfill:avatar-thumbs": "tsx scripts/backfill-avatar-thumbs.ts",
     "test:drift-wiring": "tsx --test src/agent/drift-wiring.test.ts",
+    "test:triage-budgets": "tsx --test src/vision/triage-budgets.test.ts",
     "test:promissory": "tsx --test src/agent/promissory.test.ts",
     "test:fabrication-guard": "tsx --test src/agent/fabrication-guard-wiring.test.ts",
     "test:repetition-guard": "tsx --test src/agent/repetition-guard.test.ts",
