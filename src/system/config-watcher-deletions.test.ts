@@ -116,16 +116,28 @@ test('6. every OS/systemd var the live unit actually boots with is protected', (
   // Measured from /proc/<pid>/environ on the running service: these 11 are the
   // entire boot environment. If a future edit narrows PROTECTED_ENV_KEYS, this
   // names exactly what would start getting stripped.
+  //
+  // Checked ONE KEY AT A TIME, deliberately. Passing all 11 at once exceeds
+  // MAX_ENV_DELETIONS_PER_RELOAD (10), so an unprotected run would be REFUSED
+  // as a bulk removal and still report removed:[] — the assertion would pass
+  // vacuously and this test would be theater. Caught by mutation M2.
   const bootEnv = [
     'HOME', 'INVOCATION_ID', 'JOURNAL_STREAM', 'LANG', 'LOGNAME',
     'MEMORY_PRESSURE_WATCH', 'MEMORY_PRESSURE_WRITE', 'PATH',
     'SHELL', 'SYSTEMD_EXEC_PID', 'USER',
   ];
-  const env: NodeJS.ProcessEnv = {};
-  for (const k of bootEnv) env[k] = 'v';
-  const r = applyEnvDeletions(new Set(bootEnv), set(), env);
-  assert.deepEqual(r.removed, [], `unprotected boot vars: ${r.removed.join(', ')}`);
-  for (const k of bootEnv) assert.equal(env[k], 'v', `${k} was stripped`);
+  assert.ok(bootEnv.length > MAX_ENV_DELETIONS_PER_RELOAD,
+    'if this stops exceeding the ceiling, a batched assertion would be safe ' +
+    'again — but keep it per-key so the test cannot silently go vacuous');
+
+  for (const k of bootEnv) {
+    const env: NodeJS.ProcessEnv = { [k]: 'v' };
+    const r = applyEnvDeletions(set(k), set(), env);
+    assert.deepEqual(r.removed, [], `${k} is not protected`);
+    assert.deepEqual(r.refused, [], `${k} was refused, not protected — ` +
+      'the ceiling is masking a missing PROTECTED_ENV_KEYS entry');
+    assert.equal(env[k], 'v', `${k} was stripped`);
+  }
 });
 
 // ── Safety: partial-write blast radius ────────────────────────────────────
