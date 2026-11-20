@@ -119,7 +119,8 @@
     "test:skill-forge-gate": "tsx --test src/system/skill-forge-gate.test.ts",
     "test:embed-space-migration": "tsx --test src/memory/embed-space-migration.test.ts",
     "test:kev-memtype": "tsx --test src/memory/kev-type-classifier.test.ts src/memory/cognition/judge-probability.test.ts",
-    "test:embed-size-budget": "tsx --test src/memory/embed-size-budget.test.ts"
+    "test:embed-size-budget": "tsx --test src/memory/embed-size-budget.test.ts",
+    "test:env-deletions": "tsx --test src/system/config-watcher-deletions.test.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.2.123",
