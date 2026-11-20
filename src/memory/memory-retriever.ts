@@ -330,6 +330,27 @@ export async function rerankMemoryPool(
   );
   if (!reranked) return;
 
+  // Raw-logit shape, measured over EVERY returned item (not just survivors) so
+  // it stays defined in the abstain case, where `kept` is empty and the normal
+  // `span` is 0 for the uninformative reason. `rawBand` separates the two very
+  // different reasons a pool can fail the floor:
+  //   - collapsed band  → the model produced NO signal (terse/ambiguous query,
+  //     or no genuinely matching row in the pool). Abstaining is correct.
+  //   - wide band, low top1 → the model has a clear negative opinion.
+  // Live measurement 2026-11-20 (/shared/rerank-guard/probe.sh, 14 probes
+  // against the production service and corpus): the two were perfectly
+  // separated — every zero-survivor pool had band <= 3.4, and every pool
+  // containing a genuine match had band >= 6.3 AND at least one survivor,
+  // including a 1-of-9 case (band 14.4, top1 +3.06) where the single survivor
+  // was the one correct row. That is WHY `survivors.length === 0` is a
+  // sufficient abstain trigger and a minimum-survivor floor is NOT wanted: a
+  // min-3 rule would have abstained on that 1-of-9 pool and re-admitted the 8
+  // irrelevant rows the reranker had correctly rejected. Logging the band lets
+  // production confirm that invariant on real traffic, or show the exception.
+  const rawScores = items.map(it => it.score).filter(s => Number.isFinite(s));
+  const rawTop1 = rawScores.length ? Math.max(...rawScores) : NaN;
+  const rawBand = rawScores.length ? rawTop1 - Math.min(...rawScores) : NaN;
+
   const kept = items.filter(it => Number.isFinite(it.score) && it.score >= minScore);
   const lo = kept.length ? Math.min(...kept.map(it => it.score)) : 0;
   const span = kept.length ? Math.max(...kept.map(it => it.score)) - lo : 0;
@@ -355,12 +376,34 @@ export async function rerankMemoryPool(
   if (survivors.length === 0) {
     logger.warn('memory: rerank floor emptied the pool — abstaining, keeping composite order', {
       pool: pool.length, minScore,
+      rawTop1: round2(rawTop1), rawBand: round2(rawBand),
+      // Expected signature of a correct abstention is a COLLAPSED band. A wide
+      // band here means the model had real signal and still rejected
+      // everything — read that as a floor-calibration question, not a wipe.
+      shape: rawBand <= COLLAPSED_BAND_LOGITS ? 'no-signal' : 'clear-negative',
     });
     return;
   }
   // Replace the whole pool: floor survivors in rerank order, beyond-cap tail
   // dropped (it was never rescored).
+  // Observability for the HEALTHY path. Without this, a working reranker and a
+  // silently-degraded one are indistinguishable from outside the process: the
+  // stage ran for 7 days in production emitting nothing at all, which is why
+  // the pool-annihilation bug above survived that long. `dropped` is the
+  // recall the floor removed on this turn — the number to watch.
+  logger.debug('memory: rerank tightened the pool', {
+    pool: pool.length, kept: survivors.length, dropped: pool.length - survivors.length,
+    minScore, rawTop1: round2(rawTop1), rawBand: round2(rawBand),
+  });
   ranked.splice(0, ranked.length, ...survivors);
+}
+
+/** Band (logits) at or below which the cross-encoder is treated as having produced no signal. */
+const COLLAPSED_BAND_LOGITS = 3.4;
+
+/** NaN-safe 2dp round for log payloads — JSON.stringify turns NaN into null, which reads as "absent". */
+function round2(n: number): number | null {
+  return Number.isFinite(n) ? Math.round(n * 100) / 100 : null;
 }
 
 /* ─────────────── relevance-term admission floor (dilution P0, change 2) ───── */

@@ -34,6 +34,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { rerankMemoryPool, type RetrievalHit } from './memory-retriever';
+import { logger } from '../utils/logger';
 
 const ENV_KEYS = ['RAG_RERANK_ENABLED', 'RAG_RERANK_URL', 'RAG_RERANK_TIMEOUT_MS'];
 let savedEnv: Record<string, string | undefined>;
@@ -172,4 +173,94 @@ test('preinject floor pin: reranked hits bypass the composite floor, and the unk
     src.includes('h.reranked === true || (h.score ?? 0) >= minScore'),
     'preinject filter must let reranked (logit-gated) hits through and must not fail open on a missing score',
   );
+});
+
+/* ───────── observability (Oracle, 2026-11-20) ─────────
+ * The stage ran for 7 days in production emitting NOTHING: no log on the
+ * healthy path, none on the annihilation path. A working reranker and one
+ * silently deleting an agent's whole recall were indistinguishable from
+ * outside the process, which is the only reason the pool-wipe survived that
+ * long. These tests pin the two diagnostics that make it visible again.
+ */
+
+/** Captures logger.warn/.debug payloads; returns a restore fn. */
+function captureLogs(sink: Array<{ level: string; msg: string; meta: any }>) {
+  const real = { warn: logger.warn, debug: logger.debug };
+  (logger as any).warn  = (msg: string, meta?: any) => { sink.push({ level: 'warn',  msg, meta }); };
+  (logger as any).debug = (msg: string, meta?: any) => { sink.push({ level: 'debug', msg, meta }); };
+  return () => { (logger as any).warn = real.warn; (logger as any).debug = real.debug; };
+}
+
+test('abstention logs the RAW band over ALL items, and classifies a collapsed band as no-signal', async () => {
+  // The band MUST be computed over every returned item, not over survivors:
+  // in the abstain case survivors is empty, so a band derived from it is
+  // undefined and the log loses the one field that distinguishes "the model
+  // had no opinion" (correct abstention) from "the model had a clear negative
+  // opinion" (a floor-calibration question). Measured live 2026-11-20: all
+  // 7 zero-survivor pools had band <= 3.4; all genuine-match pools >= 6.3.
+  const logs: Array<{ level: string; msg: string; meta: any }> = [];
+  const restore = captureLogs(logs);
+  try {
+    // Collapsed band: every logit below the -8 floor, spread 0.3.
+    stubReranker(t => (t.startsWith('a\n') ? -11.0 : -11.3));
+    const ranked = [hit('a', 0.9), hit('b', 0.8)];
+    const before = ranked.map(h => ({ ...h }));
+    await rerankMemoryPool('anything', ranked, -8);
+    assert.deepEqual(ranked, before, 'abstention still leaves the composite pool untouched');
+
+    const warn = logs.find(l => l.level === 'warn' && l.msg.includes('emptied the pool'));
+    assert.ok(warn, 'total disagreement must WARN — a silent wipe is what hid this for a week');
+    assert.equal(typeof warn!.meta.rawBand, 'number',
+      'rawBand must be a number in the abstain case: derived from survivors it would be null');
+    assert.equal(warn!.meta.rawBand, 0.3, 'band is max-min over ALL items (-11.0 - -11.3), 2dp');
+    assert.equal(warn!.meta.rawTop1, -11, 'rawTop1 is the best raw logit, not the normalised score');
+    assert.equal(warn!.meta.shape, 'no-signal');
+  } finally { restore(); }
+});
+
+test('abstention on a WIDE band is classified clear-negative, not no-signal', async () => {
+  // Same outcome (abstain), different diagnosis. If production ever shows
+  // this shape it means the cross-encoder had real signal and still rejected
+  // every row — read it as a floor question, not as a recall wipe.
+  const logs: Array<{ level: string; msg: string; meta: any }> = [];
+  const restore = captureLogs(logs);
+  try {
+    stubReranker(t => (t.startsWith('a\n') ? -8.5 : -30.0)); // band 21.5, all below floor
+    const ranked = [hit('a', 0.9), hit('b', 0.8)];
+    await rerankMemoryPool('anything', ranked, -8);
+    const warn = logs.find(l => l.level === 'warn' && l.msg.includes('emptied the pool'));
+    assert.ok(warn, 'warn still emitted');
+    assert.equal(warn!.meta.shape, 'clear-negative', 'a 21.5-logit band is signal, not silence');
+  } finally { restore(); }
+});
+
+test('healthy tightening is observable: logs kept/dropped so degradation is visible', async () => {
+  const logs: Array<{ level: string; msg: string; meta: any }> = [];
+  const restore = captureLogs(logs);
+  try {
+    stubReranker(t => (t.startsWith('a\n') ? 5 : -11)); // 1 survivor of 3
+    const ranked = [hit('a', 0.9), hit('b', 0.8), hit('c', 0.7)];
+    await rerankMemoryPool('anything', ranked, -8);
+    assert.equal(ranked.length, 1, 'partial disagreement still TIGHTENS — no minimum-survivor floor');
+
+    const dbg = logs.find(l => l.level === 'debug' && l.msg.includes('tightened the pool'));
+    assert.ok(dbg, 'the healthy path must emit telemetry too, or working and degraded look identical');
+    assert.equal(dbg!.meta.kept, 1);
+    assert.equal(dbg!.meta.dropped, 2, 'dropped is the recall the floor removed — the number to watch');
+    assert.ok(dbg!.meta.rawBand > 6, 'wide band accompanies a genuine single survivor');
+  } finally { restore(); }
+});
+
+test('no minimum-survivor floor: a 1-of-9 pool keeps the single correct row', async () => {
+  // Pins the measurement that rejected the min-3 recommendation. Live probe
+  // 2026-11-20: query "how is the compaction trigger calculated" against 1
+  // relevant + 8 irrelevant rows scored top1 +3.06 with band 14.4 and exactly
+  // ONE survivor — the right row. A min-3 abstention would have thrown that
+  // away and re-admitted all 8 rejects, trading precision for nothing.
+  stubReranker(t => (t.startsWith('relevant\n') ? 3.06 : -11.36));
+  const ranked = [hit('relevant', 0.5), ...Array.from({ length: 8 }, (_, i) => hit(`junk${i}`, 0.9))];
+  await rerankMemoryPool('anything', ranked, -8);
+  assert.equal(ranked.length, 1, 'one genuine match must survive, however few');
+  assert.equal(ranked[0].title, 'relevant', 'and it must be the right row, not the top composite row');
+  assert.equal(ranked[0].score, 1, 'single survivor normalises to 1');
 });
