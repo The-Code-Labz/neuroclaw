@@ -158,26 +158,42 @@ export async function askChoice(
   state: string,
   instructions: string,
   criteria: Record<string, string>,
-  opts: { label?: string } = {},
+  opts: {
+    label?: string;
+    /**
+     * Called with a REASON CLASS whenever this function returns null.
+     *
+     * Added because a caller could not tell "the box timed out" from "Kev
+     * agreed": both collapse to the same quiet path, and the per-skip logs below
+     * are at debug, which is off in production. A shadow corpus you cannot
+     * distinguish from a dead lane is not evidence, so the reason is handed to
+     * the caller to log at whatever level that caller's decision warrants.
+     */
+    onSkip?: (reason: string, detail?: Record<string, unknown>) => void;
+  } = {},
 ): Promise<Kev4bChoice | null> {
-  if (!isKev4bEnabled()) return null;
+  const skip = (reason: string, detail?: Record<string, unknown>): null => {
+    opts.onSkip?.(reason, detail);
+    return null;
+  };
+  if (!isKev4bEnabled()) return skip('disabled');
 
   const label = opts.label ?? 'choice';
   const keys = Object.keys(criteria);
 
   // Two options is the minimum for a margin to exist. One (or zero) is not a
   // decision — short-circuit rather than ask and then discard the answer.
-  if (keys.length < 2) return null;
+  if (keys.length < 2) return skip('too-few-options', { count: keys.length });
 
   if (keys.length > KEV4B_MAX_OPTIONS) {
     logger.debug('kev4b: option set over count cap, skipping', { label, count: keys.length, cap: KEV4B_MAX_OPTIONS });
-    return null;
+    return skip('over-option-cap', { count: keys.length, cap: KEV4B_MAX_OPTIONS });
   }
 
   const optionsTokens = optionsTokenCost(state, instructions, criteria);
   if (optionsTokens > KEV4B_MAX_OPTIONS_TOKENS) {
     logger.debug('kev4b: option text over token budget, skipping', { label, optionsTokens, budget: KEV4B_MAX_OPTIONS_TOKENS });
-    return null;
+    return skip('over-token-budget', { optionsTokens, budget: KEV4B_MAX_OPTIONS_TOKENS });
   }
 
   const controller = new AbortController();
@@ -203,7 +219,7 @@ export async function askChoice(
 
     if (!res.ok) {
       logger.debug('kev4b: non-ok response, falling through', { label, status: res.status });
-      return null;
+      return skip('http-error', { status: res.status });
     }
 
     const body = await res.json() as {
@@ -212,7 +228,7 @@ export async function askChoice(
     const answer = body.answers?.[label.toUpperCase()];
     if (!answer || answer.type !== 'choice' || typeof answer.choice !== 'string' || !answer.probabilities) {
       logger.debug('kev4b: malformed answer, falling through', { label });
-      return null;
+      return skip('malformed-answer');
     }
 
     // Hard validation: the pick must be one of the options WE offered. A model
@@ -222,13 +238,13 @@ export async function askChoice(
     // before (see "Fix agent selection logic and routing issues").
     if (!Object.prototype.hasOwnProperty.call(criteria, answer.choice)) {
       logger.debug('kev4b: choice not in offered options, falling through', { label, choice: answer.choice });
-      return null;
+      return skip('off-menu', { choice: answer.choice });
     }
 
     const margin = computeMargin(answer.probabilities);
     if (margin === null) {
       logger.debug('kev4b: probability vector too small for a margin, falling through', { label });
-      return null;
+      return skip('no-margin');
     }
 
     const result: Kev4bChoice = {
@@ -260,7 +276,14 @@ export async function askChoice(
       error:      err instanceof Error ? err.message : String(err),
       durationMs: Date.now() - started,
     });
-    return null;
+    // AbortError (our own timeout) is separated from everything else: a
+    // consistently-timing-out lane and a consistently-erroring one call for
+    // completely different operator action, and "fell through" hides both.
+    const aborted = err instanceof Error && err.name === 'AbortError';
+    return skip(aborted ? 'timeout' : 'transport-error', {
+      error: err instanceof Error ? err.message : String(err),
+      durationMs: Date.now() - started,
+    });
   } finally {
     clearTimeout(timer);
   }

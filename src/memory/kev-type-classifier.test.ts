@@ -242,6 +242,7 @@ test('13. armed applies the cgroup-incident demotion that motivated this work', 
     assert.equal(v.outcome, 'applied');
     assert.equal(v.type, 'episodic');
     assert.equal(decayClassFor(v.type), 'full', 'the applied type must actually decay');
+    assert.equal(v.effect, 'accelerated', 'a genuine exempt -> full demotion must report as accelerated');
   } finally { clearKevTypeDeps(); }
 });
 
@@ -258,6 +259,76 @@ test('14. flags are read per call, so the config-watcher can arm without a resta
     process.env.MEMORY_KEV_TYPE_ARMED = '1';
     assert.equal(isKevTypeArmed(), false, 'only the literal "true" may arm a mutating path');
   });
+});
+
+// ── 16-19. Observability: a dead lane must be distinguishable from agreement ─
+// Review condition (Shinobu, 2026-11-19). Without these, the "gather a shadow
+// corpus on live traffic before arming" plan is unfalsifiable: timeout, HTTP
+// error, malformed body and unanimous agreement all looked identical.
+
+test('16. askChoice reports a REASON CLASS on every skip path', async () => {
+  const { askChoice } = await import('../system/kev4b-client');
+  const seen: string[] = [];
+  const onSkip = (r: string) => { seen.push(r); };
+
+  await withEnv({ KEV4B_ENABLED: 'false', KEV4B_URL: 'http://127.0.0.1:8190/kev' },
+    () => askChoice('s', 'i', KEV_TYPE_CRITERIA, { onSkip }));
+  await withEnv({ KEV4B_ENABLED: 'true', KEV4B_URL: 'http://127.0.0.1:8190/kev' },
+    () => askChoice('s', 'i', { only: 'one option' }, { onSkip }));
+  await withEnv({ KEV4B_ENABLED: 'true', KEV4B_URL: 'http://127.0.0.1:8190/kev' },
+    () => askChoice('X'.repeat(8000), 'i', KEV_TYPE_CRITERIA, { onSkip }));
+  // Unroutable port: a transport failure, not a silent agreement.
+  await withEnv({ KEV4B_ENABLED: 'true', KEV4B_URL: 'http://127.0.0.1:1/nope', KEV4B_TIMEOUT_MS: '2000' },
+    () => askChoice('s', 'i', KEV_TYPE_CRITERIA, { onSkip }));
+
+  assert.deepEqual(seen, ['disabled', 'too-few-options', 'over-token-budget', 'transport-error'],
+    'a skip reason is missing or misclassified — operators cannot tell these apart');
+});
+
+test('17. the classifier actually WIRES the reason channel into askChoice', async () => {
+  // The claim is not "a reason exists" (test 16) but "this caller asks for it".
+  // Dropping the onSkip argument here would compile, pass every other test, and
+  // silently restore the indistinguishable-failure state.
+  let gotOnSkip = false;
+  let label: string | undefined;
+  setKevTypeDeps({
+    askChoice: (async (_s: string, _i: string, _c: unknown, o?: { label?: string; onSkip?: (r: string) => void }) => {
+      gotOnSkip = typeof o?.onSkip === 'function';
+      label = o?.label;
+      o?.onSkip?.('timeout');
+      return null;
+    }) as never,
+  });
+  try {
+    const v = await withEnv(ON, () => classifyMemoryType('procedural', 't', 's'));
+    assert.equal(v.outcome, 'no-opinion');
+    assert.equal(v.type, 'procedural', 'a failed call must leave the extractor type alone');
+  } finally { clearKevTypeDeps(); }
+  assert.equal(gotOnSkip, true,
+    'classifyMemoryType did not pass onSkip — no-opinion is indistinguishable from agreement again');
+  assert.equal(label, 'memtype', 'the label is what makes these calls findable in the logs');
+});
+
+test('18. a lateral same-tier change is not reported as accelerated decay', async () => {
+  // procedural -> preference: both exempt, so retention is unchanged. Counting
+  // it as an acceleration would inflate the measured impact of the feature.
+  setKevTypeDeps({ askChoice: fakeAsk('preference', 0.9) as never });
+  try {
+    const v = await withEnv({ ...ON, MEMORY_KEV_TYPE_ARMED: 'true' },
+      () => classifyMemoryType('procedural', 't', 's'));
+    assert.equal(v.outcome, 'applied');
+    assert.equal(permanenceRank(v.type), permanenceRank('procedural'),
+      'a lateral swap must not change the permanence tier');
+    assert.equal(v.effect, 'lateral',
+      'a same-tier swap reported as accelerated — this is the number that would ' +
+      'inflate the measured impact of the feature');
+  } finally { clearKevTypeDeps(); }
+});
+
+test('19. the onSkip callback is optional — omitting it must not throw', async () => {
+  const { askChoice } = await import('../system/kev4b-client');
+  const r = await withEnv({ KEV4B_ENABLED: 'false' }, () => askChoice('s', 'i', KEV_TYPE_CRITERIA));
+  assert.equal(r, null, 'the existing single-arg call site must keep working');
 });
 
 // ── 15. The margin arithmetic is not re-derived here ────────────────────────

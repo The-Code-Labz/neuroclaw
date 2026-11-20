@@ -44,6 +44,22 @@
 // second-opinion model that can only reduce permanence cannot create the failure
 // class it was built to reduce, no matter how badly it is calibrated.
 //
+// ── THE INVARIANT IS LOCAL, AND THAT IS A REAL LIMIT ────────────────────────
+//
+// Review finding (Rossweisse, 2026-11-19), and it qualifies the paragraph above
+// rather than agreeing with it. The 25-pair proof covers THIS function. It does
+// not cover the system: dream-cycle.ts promotes episodic -> procedural at three
+// same-signature occurrences, that path is default-on, and it does not tag or
+// check provenance. So a row this classifier demotes can be silently
+// re-promoted to the immortal tier by repetition alone, and no amount of
+// calibration here prevents it.
+//
+// That path is currently dormant (`memoriesPromoted` is zero across all nine
+// logged runs), which is why this ships rather than being blocked on it. But it
+// means the honest claim is "this cannot itself mint a permanent row", NOT "a
+// demotion is durable". Arming is gated on resolving that interaction — see the
+// flags below, which are off.
+//
 // SHADOW BY DEFAULT, TWO FLAGS. MEMORY_KEV_TYPE_ENABLED=true starts asking and
 // logging; MEMORY_KEV_TYPE_ARMED=true starts applying. Enabling alone changes no
 // stored row, so the corpus comparison can be gathered on live traffic before
@@ -145,6 +161,16 @@ export interface KevTypeVerdict {
   kevChoice?: string;
   margin?: number;
   decisive?: boolean;
+  /**
+   * Whether an applied/shadowed change actually reduces retention
+   * ('accelerated') or merely moves within the same decay tier ('lateral').
+   *
+   * Returned rather than only logged: a negative control proved that a
+   * log-only field carries no assertable claim, so "always report accelerated"
+   * was a mutation no test could catch — which is exactly how an inflated
+   * impact number reaches a decision. Absent unless a disagreement was decisive.
+   */
+  effect?: 'accelerated' | 'lateral';
 }
 
 /**
@@ -216,8 +242,28 @@ export async function classifyMemoryType(
 
   const state = buildTypeState(title, summary);
   const ask = deps.askChoice ?? askChoice;
-  const answer = await ask(state, KEV_TYPE_INSTRUCTIONS, KEV_TYPE_CRITERIA, { label: 'memtype' });
-  if (!answer) return { type: extractorType, outcome: 'no-opinion' };
+
+  // The reason class is captured rather than discarded. Review finding
+  // (Shinobu, 2026-11-19): every failure mode — timeout, HTTP error, malformed
+  // body, over-budget — collapsed into the same silent null as "Kev agreed",
+  // and askChoice's own per-skip logs are at debug, which is off in production.
+  // So the stated plan of "read the disagreement rate off live traffic before
+  // arming" did not work as written: a dead lane and unanimous agreement were
+  // indistinguishable. That is the measurement-theater failure this codebase
+  // keeps paying for, so the reason is logged at INFO here.
+  let skipReason: string | undefined;
+  let skipDetail: Record<string, unknown> | undefined;
+  const answer = await ask(state, KEV_TYPE_INSTRUCTIONS, KEV_TYPE_CRITERIA, {
+    label:  'memtype',
+    onSkip: (reason, detail) => { skipReason = reason; skipDetail = detail; },
+  });
+  if (!answer) {
+    logger.info('kev-memtype: no opinion', {
+      reason: skipReason ?? 'unknown', ...(skipDetail ?? {}),
+      type: extractorType, agent_id: meta.agent_id ?? undefined,
+    });
+    return { type: extractorType, outcome: 'no-opinion' };
+  }
 
   const base = { kevChoice: answer.choice, margin: answer.margin, decisive: answer.decisive };
 
@@ -226,7 +272,13 @@ export async function classifyMemoryType(
   // field: that figure is top minus the MEAN of the rest, which overstates
   // separation exactly when the runner-up is concentrated — the case that
   // matters. kev4b-client.ts carries the cross-validation for that choice.
-  if (!answer.decisive) return { type: extractorType, outcome: 'indecisive', ...base };
+  if (!answer.decisive) {
+    logger.info('kev-memtype: indecisive, deferring to the extractor', {
+      kevChoice: answer.choice, type: extractorType,
+      margin: Number(answer.margin.toFixed(4)), agent_id: meta.agent_id ?? undefined,
+    });
+    return { type: extractorType, outcome: 'indecisive', ...base };
+  }
 
   // askChoice already refuses an off-menu pick, so this cannot normally fire.
   // It is here because the unvalidated-cast bug this whole module descends from
@@ -236,7 +288,16 @@ export async function classifyMemoryType(
   }
   const kevType = answer.choice as ExtractedMemoryType;
 
-  if (kevType === extractorType) return { type: extractorType, outcome: 'agree', ...base };
+  if (kevType === extractorType) {
+    // Logged, not silent. Without an `agree` count there is no denominator, so
+    // a disagreement rate cannot be computed and a lane that is answering
+    // "agree" unanimously looks exactly like a lane that is not answering.
+    logger.info('kev-memtype: agrees with the extractor', {
+      type: extractorType, margin: Number(answer.margin.toFixed(4)),
+      agent_id: meta.agent_id ?? undefined,
+    });
+    return { type: extractorType, outcome: 'agree', ...base };
+  }
 
   // THE INVARIANT. Refuse anything that retains the claim longer.
   if (permanenceRank(kevType) > permanenceRank(extractorType)) {
@@ -247,19 +308,26 @@ export async function classifyMemoryType(
     return { type: extractorType, outcome: 'would-promote', ...base };
   }
 
+  // 'accelerated' vs 'lateral' is recorded honestly rather than calling every
+  // applied change an acceleration. Review finding (Shinobu, 2026-11-19): a
+  // same-tier swap — procedural -> preference, or episodic -> insight — changes
+  // retention by exactly nothing, and logging it as "accelerated decay" would
+  // inflate the apparent impact of this feature in the one place anyone would
+  // look to judge whether it was worth arming.
+  const effect = permanenceRank(kevType) < permanenceRank(extractorType) ? 'accelerated' : 'lateral';
+  const detail = {
+    from: extractorType, to: kevType, effect,
+    margin: Number(answer.margin.toFixed(4)),
+    title: String(title ?? '').slice(0, 80), agent_id: meta.agent_id ?? undefined,
+  };
+
   if (!isKevTypeArmed()) {
     // The shadow corpus. Logged at info with both types so the disagreement rate
     // can be read off live traffic before anything is armed.
-    logger.info('kev-memtype: shadow disagreement (not applied)', {
-      from: extractorType, to: kevType, margin: Number(answer.margin.toFixed(4)),
-      title: String(title ?? '').slice(0, 80), agent_id: meta.agent_id ?? undefined,
-    });
-    return { type: extractorType, outcome: 'shadow', ...base };
+    logger.info('kev-memtype: shadow disagreement (not applied)', detail);
+    return { type: extractorType, outcome: 'shadow', effect, ...base };
   }
 
-  logger.info('kev-memtype: accelerated decay on a decisive disagreement', {
-    from: extractorType, to: kevType, margin: Number(answer.margin.toFixed(4)),
-    title: String(title ?? '').slice(0, 80), agent_id: meta.agent_id ?? undefined,
-  });
-  return { type: kevType, outcome: 'applied', ...base };
+  logger.info('kev-memtype: applied a decisive disagreement', detail);
+  return { type: kevType, outcome: 'applied', effect, ...base };
 }

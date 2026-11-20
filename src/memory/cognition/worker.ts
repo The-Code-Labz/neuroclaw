@@ -486,7 +486,13 @@ async function applyArmedVerdict(
   verdict: JudgeResult,
 ): Promise<void> {
   const cog = config.memoryCognition;
-  const thr = cog.confidenceThreshold;
+  // Named for what it now GATES on, not for the config key it reads. The key is
+  // still MEMORY_COGNITION_CONFIDENCE_THRESHOLD for compatibility (nothing sets
+  // it today), but `probAtLeast` compares it against MARGIN, and a 0.8 margin is
+  // a far stricter bar than a 0.8 confidence. Review nit (Shinobu, 2026-11-19):
+  // whoever tunes this number must not think it still means the old statistic.
+  const marginThreshold = cog.confidenceThreshold;
+  const thr = marginThreshold;
   const store = deps.store ?? await getMemoryStore();
   const agentId = (payload.agent_id as string) ?? null;
 
