@@ -121,10 +121,16 @@ const Overview = () => {
         right={<button className="nc-btn" onClick={() => window.NC_LIVE.refresh()}><Icon name="refresh" size={12}/> Refresh</button>}
       />
 
-      {/* ── Core status strip — one line, not a hero. ── */}
+      {/* ── Signal-path signature: one trace, cyan at rest, lights amber/red
+             only when the attention panel below actually has something. ── */}
+      <div className="ov-signal-wrap">
       <div className="ov-strip">
+        <span className="ov-signal-trace" aria-hidden="true" style={{
+          '--trace-c': worstTone === 'red' ? 'var(--danger)' : worstTone === 'amber' ? 'var(--amber)' : 'var(--accent)',
+          '--trace-o': worstTone === 'green' ? 0.12 : 0.6,
+        }} />
         <div className="ov-strip__state">
-          <span className={`dot ${checkDotClass(coreState === 'awake' || coreState === 'online' ? 'ok' : coreState === 'degraded' ? 'warn' : coreState === 'offline' ? 'fail' : 'off')} pulse`} />
+          <span className={`dot ${checkDotClass(coreState === 'awake' || coreState === 'online' ? 'ok' : coreState === 'degraded' ? 'warn' : coreState === 'offline' ? 'fail' : 'off')}`} />
           <span style={{ color: stateTone(coreState) }}>{coreState}</span>
         </div>
         <div className="ov-strip__meta">
@@ -133,7 +139,7 @@ const Overview = () => {
         </div>
         <div className="ov-strip__subsystems">
           {subsystems.map(([k, check, page]) => {
-            const dot = <span className={`dot ${checkDotClass(check?.state)} ${check?.state === 'ok' ? 'pulse' : ''}`} />;
+            const dot = <span className={`dot ${checkDotClass(check?.state)}`} />;
             return page ? (
               <button key={k} className="ov-subsystem" title={check?.detail || ''} onClick={() => goto(page)}>
                 {dot}<span className="mono">{k}</span>
@@ -158,21 +164,21 @@ const Overview = () => {
       <div className="ov-attention">
         {attentionCount === 0 ? (
           <div className="ov-attention--clear">
-            <span className="dot green pulse" />
+            <span className="dot green" />
             <span className="mono muted" style={{ fontSize: 11 }}>// all clear — no alerts, nothing blocked or failed</span>
           </div>
         ) : (
           <div className="ov-block ov-block--flush">
             <div className="ov-block__head" style={{ padding: '12px 18px', borderBottom: '1px solid var(--line-soft)', marginBottom: 0 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span className={`dot ${worstTone} pulse`} />
+                <span className={`dot ${worstTone}`} />
                 <div className="ov-block__title">Needs attention · {attentionCount}</div>
               </div>
             </div>
             {analystAlerts.slice(0, 3).map((al) => (
               <div key={al.id} className="ov-attention-row" role="button" tabIndex={0}
                    onClick={() => goto('sentinel')} onKeyDown={gotoKey('sentinel')}>
-                <span className={`dot ${sevTone(al.severity)} pulse`} style={{ marginTop: 4, flexShrink: 0 }} />
+                <span className={`dot ${sevTone(al.severity)}`} style={{ marginTop: 4, flexShrink: 0 }} />
                 <div>
                   <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 3 }}>
                     <span className={`tag ${sevTone(al.severity)}`} style={{ fontSize: 9 }}>{al.type}</span>
@@ -187,7 +193,7 @@ const Overview = () => {
               return (
                 <div key={t.id} className="ov-attention-row" role="button" tabIndex={0}
                      onClick={() => goto('tasks')} onKeyDown={gotoKey('tasks')}>
-                  <span className={`dot ${failed ? 'red' : 'amber'} pulse`} style={{ marginTop: 4, flexShrink: 0 }} />
+                  <span className={`dot ${failed ? 'red' : 'amber'}`} style={{ marginTop: 4, flexShrink: 0 }} />
                   <div>
                     <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 3 }}>
                       <span className={`tag ${failed ? 'red' : 'amber'}`} style={{ fontSize: 9 }}>{rawStatus(t).toUpperCase()}</span>
@@ -200,6 +206,7 @@ const Overview = () => {
             })}
           </div>
         )}
+      </div>
       </div>
 
       {/* ── Metrics strip — borderless, hairline dividers, real counts, clickable ── */}
@@ -219,7 +226,7 @@ const Overview = () => {
             <div className="ov-block__title">Agent activity · 24h</div>
             <div className="mono muted" style={{ fontSize: 10 }}>peak {max} msg · click a bar for detail</div>
           </div>
-          <div className="grid-bg" style={{ height: 160, position: 'relative', padding: '10px 4px 4px', display: 'flex', alignItems: 'flex-end', gap: 3, borderRadius: 'var(--radius-inline)', border: '1px solid var(--line-soft)' }}>
+          <div style={{ height: 160, position: 'relative', padding: '10px 4px 4px', display: 'flex', alignItems: 'flex-end', gap: 3, borderRadius: 'var(--radius-inline)', border: '1px solid var(--line-soft)', background: 'var(--surface-1, var(--panel))' }}>
             {sparkline.map((v, i) => {
               const bucket = sparkBuckets[i];
               const label = bucket
@@ -293,7 +300,7 @@ const Overview = () => {
           <div className="ov-block__title" style={{ marginBottom: 12 }}>Provider backends</div>
           {(window.NC_DATA.PROVIDERS || []).map((p, i, arr) => (
             <div key={p.id} className="ov-list-row" style={{ borderBottom: i < arr.length - 1 ? '1px solid var(--line-soft)' : 'none' }}>
-              <span className={`dot ${p.status === 'online' ? 'green' : p.status === 'warn' ? 'amber' : 'red'} pulse`} />
+              <span className={`dot ${p.status === 'online' ? 'green' : p.status === 'warn' ? 'amber' : 'red'} ${p.status === 'online' ? 'pulse' : ''}`} />
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div className="mono" style={{ fontSize: 12, color: 'var(--text)' }}>{p.name}</div>
                 <div className="mono muted" style={{ fontSize: 10 }}>{p.backend} · {p.model}</div>

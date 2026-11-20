@@ -44,7 +44,7 @@ export interface ThemeDef {
   tokens: Record<string, string>;
 }
 
-export const DEFAULT_THEME_ID = 'neon-grid';
+export const DEFAULT_THEME_ID = 'neural-instrument';
 
 // ── Neon Grid — current live v2 look ("v3") ─────────────────────────────────
 // Verbatim port of the :root block that used to live inline in
@@ -691,7 +691,103 @@ const AGENTIC: ThemeDef = {
   },
 };
 
-export const THEMES: ThemeDef[] = [NEON_GRID, ODYSSEY, SANCTUARY, PHOSPHOR, GLACIER, AIOS, MONITOR, AGENTIC];
+// ── Neural Instrument — Asia's current visual thesis ───────────────────────
+// Token values from the "NeuroClaw Neural Instrument — Design Thesis" note
+// (Asia, 2026-11-20). Dual-accent system: --accent (cyan, interaction) and
+// --accent-2 (bioelectric teal, live/transmitting signal) are unequal roles,
+// never combined as a gradient. Evolves ODYSSEY's "quiet competence" token
+// surface into a sharper neurolab instrument language — same scaffold, new
+// palette — so every existing v2 consumer renders unchanged.
+// Values not given verbatim in the note (accent-hover/active, selected-fill
+// %, icon ramp, shadows, focus ring) are inferred from the adjacent locked
+// tokens and this registry's existing theme conventions; flagged here rather
+// than guessed silently.
+const NEURAL_INSTRUMENT: ThemeDef = {
+  id: 'neural-instrument',
+  label: 'Neural Instrument',
+  description: 'Neurolab signal-path language — restrained circuitry, dual-accent cyan/teal. Asia’s current visual thesis.',
+  mode: 'dark',
+  preview: { bg: '#070B10', surface: '#101821', accent: '#32C8F4', text: '#EAF2F7' },
+  tokens: {
+    // Backgrounds
+    '--bg-canvas': '#070B10',
+    '--bg-base': '#0B1118',
+    '--surface-1': '#101821',
+    '--surface-2': '#14212C',
+    '--surface-elevated': '#1A2B37',
+    // Text
+    '--text-primary': '#EAF2F7',
+    '--text-secondary': '#A8BAC7',
+    '--text-tertiary': '#788D9B',
+    '--text-disabled': '#4D5E6A', // inferred — dimmer than tertiary, above surface
+    '--text-inverted': '#061016',
+    // Borders — one cool neutral, per spec
+    '--border-subtle': 'rgba(160, 205, 224, 0.08)',
+    '--border-default': 'rgba(160, 205, 224, 0.16)',
+    '--border-strong': 'rgba(160, 205, 224, 0.28)',
+    // Accent — primary cyan-blue (interaction/navigation/focus)
+    '--accent': '#32C8F4',
+    '--accent-hover': '#5BD6F7', // inferred tint step
+    '--accent-active': '#1FA8CE', // inferred shade step
+    '--accent-soft': 'rgba(50, 200, 244, 0.06)', // hover fill, per spec
+    '--accent-soft-strong': 'rgba(50, 200, 244, 0.12)', // selected fill, inferred (note truncated after "Selected: 1")
+    // Semantic
+    '--success': '#62D69B',
+    '--warning': '#F2BF5B',
+    '--error': '#FF7182',
+    '--info': 'var(--accent)',
+    // Icon ramp
+    '--icon-default': 'var(--text-secondary)',
+    '--icon-hover': 'var(--text-primary)',
+    '--icon-active': 'var(--accent)',
+    '--icon-disabled': 'var(--text-disabled)',
+    '--icon-on-accent': '#061016',
+    // Interaction states
+    '--state-hover-bg': 'rgba(234, 242, 247, 0.05)', // neutral ghost hover, not accent-tinted
+    '--state-active-bg': 'rgba(234, 242, 247, 0.09)',
+    '--focus-ring': '0 0 0 2px rgba(50, 200, 244, 0.40)',
+    // Functional signal glow — max per spec, for live/transmitting/freshly-
+    // changed/newly-arrived-critical elements ONLY. Never on healthy dots,
+    // ordinary hover, buttons, headings, idle agents, or card borders.
+    '--glow-signal': '0 0 12px rgba(50, 200, 244, 0.18)',
+    '--signal-live': '#48DEC0', // bioelectric teal — same value as --accent-2 below
+    // Legacy aliases — keep every existing v2 var name resolvable
+    '--accent-2': '#48DEC0', // bioelectric teal: live transmission, streaming, fresh data
+    '--accent-muted-bg': 'var(--accent-soft)',
+    '--green': 'var(--success)',
+    '--amber': 'var(--warning)',
+    '--danger': 'var(--error)',
+    '--violet': 'var(--accent)', // dual-accent only — no third hue
+    '--boundary': 'var(--warning)',
+    '--text': 'var(--text-primary)',
+    '--text-soft': 'var(--text-secondary)',
+    '--text-muted': 'var(--text-tertiary)',
+    '--muted': 'var(--text-tertiary)',
+    '--muted-2': 'var(--text-disabled)',
+    '--bg-void': 'var(--bg-canvas)',
+    '--bg-0': 'var(--bg-canvas)',
+    '--bg-1': 'var(--bg-base)',
+    '--bg-hover': 'var(--state-hover-bg)',
+    '--bg-elevated': 'var(--surface-2)',
+    '--panel': 'var(--surface-1)',
+    '--line': 'var(--border-default)',
+    '--line-soft': 'var(--border-subtle)',
+    '--line-hard': 'var(--border-strong)',
+    '--border': 'var(--border-default)',
+    // Elevation — restrained, no glow by default (spec: glow is functional-only)
+    '--shadow-sm': '0 1px 2px rgba(2, 5, 8, 0.32), 0 1px 4px rgba(16, 24, 33, 0.14)',
+    '--shadow-md': '0 4px 12px rgba(2, 5, 8, 0.40), 0 2px 8px rgba(16, 24, 33, 0.18)',
+    '--shadow-lg': '0 12px 32px rgba(2, 5, 8, 0.50), 0 4px 14px rgba(16, 24, 33, 0.22)',
+    '--glow-soft': 'none',
+    '--glow-neon': 'inset 0 0 0 1px var(--border-strong)',
+    // Type — JetBrains Mono locked for data per spec; display kept from
+    // Odyssey's evolution baseline (spec names no replacement display face).
+    '--mono': "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+    '--display': "'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+  },
+};
+
+export const THEMES: ThemeDef[] = [NEURAL_INSTRUMENT, NEON_GRID, ODYSSEY, SANCTUARY, PHOSPHOR, GLACIER, AIOS, MONITOR, AGENTIC];
 
 export function findTheme(id: string | null | undefined): ThemeDef {
   return THEMES.find(t => t.id === id) ?? THEMES.find(t => t.id === DEFAULT_THEME_ID) ?? THEMES[0];

@@ -193,18 +193,21 @@
     color: var(--muted);
   }
 
-  /* Status dot */
+  /* Status dot — flat by default. Per Neural Instrument spec: glow/pulse is
+     reserved for things actually transmitting/changing, never a blanket
+     "healthy dot" affordance. Only a dot carrying .pulse (live/streaming)
+     gets the functional glow, via currentColor matching its own tone. */
   .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; }
-  .dot.green { background: var(--green); box-shadow: 0 0 8px var(--green); }
-  .dot.cyan  { background: var(--accent-2); box-shadow: 0 0 8px var(--accent-2); }
-  .dot.blue  { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
-  .dot.amber { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
-  .dot.red   { background: var(--danger); box-shadow: 0 0 8px var(--danger); }
-  .dot.boundary { background: var(--boundary); box-shadow: 0 0 8px var(--boundary); }
-  .dot.violet{ background: var(--violet); box-shadow: 0 0 8px var(--violet); }
-  .dot.muted { background: #334155; box-shadow: none; }
+  .dot.green { background: var(--green); color: var(--green); }
+  .dot.cyan  { background: var(--accent-2); color: var(--accent-2); }
+  .dot.blue  { background: var(--accent); color: var(--accent); }
+  .dot.amber { background: var(--amber); color: var(--amber); }
+  .dot.red   { background: var(--danger); color: var(--danger); }
+  .dot.boundary { background: var(--boundary); color: var(--boundary); }
+  .dot.violet{ background: var(--violet); color: var(--violet); }
+  .dot.muted { background: #334155; }
 
-  .pulse { animation: pulse 1.6s ease-in-out infinite; }
+  .pulse { animation: pulse 1.6s ease-in-out infinite; box-shadow: var(--glow-signal, 0 0 10px currentColor); }
   @keyframes pulse {
     0%, 100% { opacity: 1; transform: scale(1); }
     50% { opacity: 0.45; transform: scale(0.85); }
@@ -1046,6 +1049,29 @@
     border-radius: var(--radius-panel, 6px);
     padding: 10px 16px;
     margin-bottom: 20px;
+    position: relative;
+  }
+
+  /* Signal-path signature — the ONE circuitry trace Overview gets per the
+     Neural Instrument spec. A 1px line + two small nodes connecting the
+     status strip to the needs-attention panel below: rests dim cyan when
+     clear, lights amber/red only when something actually needs attention.
+     Static (no draw-in/pulse) — this is a standing relationship, not a
+     live transmission. Disappears before 480px so mobile stays clean. */
+  .ov-signal-wrap { position: relative; }
+  .ov-signal-trace {
+    position: absolute; left: 20px; top: 100%; width: 1px; height: 20px;
+    background: var(--trace-c, var(--accent));
+    opacity: var(--trace-o, 0.12);
+  }
+  .ov-signal-trace::before, .ov-signal-trace::after {
+    content: ''; position: absolute; left: -2.5px; width: 6px; height: 6px;
+    border-radius: 50%; background: var(--trace-c, var(--accent));
+  }
+  .ov-signal-trace::before { top: -3px; }
+  .ov-signal-trace::after { bottom: -3px; }
+  @media (max-width: 480px) {
+    .ov-signal-trace { display: none; }
   }
   .ov-eyebrow {
     font-family: var(--mono); font-size: 10px; font-weight: 500;
@@ -1766,6 +1792,7 @@
   .lib-msg.is-err { border-left: 3px solid var(--danger); color: var(--danger); }
   @media (prefers-reduced-motion: reduce) {
     .lib-skel-row { animation: none !important; }
+    .pulse { animation: none !important; box-shadow: none !important; }
   }
 
   /* ============================================================
