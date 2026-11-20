@@ -134,6 +134,14 @@ export function acquireResource(key: string, timeoutMs: number): Promise<Resourc
       resolve(null);
     }, timeoutMs);
     const grant = () => {
+      // DEFENSIVE, AND CURRENTLY UNREACHABLE — see resource-registry.test.ts T5.
+      // The timeout handler and this function are both fully synchronous and the
+      // handler DE-QUEUES before resolving, so they are atomic with respect to
+      // each other: either the timer won (this grant is never called) or release
+      // won (settled is still false). No interleaving reaches this line today.
+      // It is retained because the moment anyone puts an await on the timeout
+      // path before the splice, this is the only thing between that change and a
+      // permanently leaked slot. Do NOT delete it as dead code.
       if (settled) { releaseSlot(key); return; }  // timed out first — hand the slot back
       settled = true;
       clearTimeout(timer);
