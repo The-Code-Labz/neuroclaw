@@ -9,20 +9,47 @@
 // Kev-4B returns a probability vector, so it can say "I am not sure" in a way
 // the extractor structurally cannot. That — not raw accuracy — is what this buys.
 //
-// MEASURED 2026-11-19 against the live /kev/ pool (22 fixtures x 3 trials):
-//   exact type match                 90% / 92% (two fixture sets)
-//   stability across trials          22/22 identical
-//   false promotion to exempt        0/66
-//   margin >= 0.5  -> correct         5/5
-//   margin <  0.5  -> correct         6/7   (the single miss sat at margin 0.008)
-//   latency                          0.65 s median
-// So the existing cross-validated margin gate yields full precision on roughly
-// 40% of cases and a clean abstain on the rest.
+// ── WHY THIS ASKS A BINARY AND NOT "WHICH OF THE FIVE TYPES" ────────────────
 //
-// THE FIXTURES AND LABELS WERE WRITTEN BY THE SAME AGENT. 22 is a small set and
-// that is grading your own homework, so the design does NOT rely on the accuracy
-// figure being right. It relies on the DIRECTION being safe — see the invariant
-// below, which holds even if every number above is optimistic.
+// The first cut of this module offered Kev the extractor's whole five-type union
+// and gated the answer on KEV4B_MARGIN_GATE (0.5). Measured against 40 real
+// `memory_index` rows it produced ZERO actionable disagreements: 31 indecisive, 9
+// decisive, and all 9 decisive ones were AGREEMENTS. Median margin 0.264.
+//
+// That is structural, not bad luck. `margin` is top minus runner-up, so on a
+// 5-way menu clearing 0.5 needs the winner above ~0.6 with the runner-up under
+// ~0.1 — which only happens when the claim is unambiguous, and unambiguous
+// claims are exactly the ones the extractor already types correctly. The gate
+// therefore SELECTS FOR AGREEMENT: it is anti-correlated with the value of a
+// second opinion. Armed at 0.5 the five-way lane would have logged confident
+// verdicts forever and changed nothing. (It also retires the 22-fixture accuracy
+// figures this file used to quote: those were self-authored, were flagged as
+// such in this very comment, and did not survive contact with real rows.)
+//
+// On a BINARY the same 0.5 gate means the winner must hold >= 0.75 of the mass —
+// a sane bar that is actually reachable. And the binary asks the only question
+// whose answer can produce an irreversible mistake: is this claim a standing rule
+// (keep it permanent) or a record of a past event (let it decay)?
+//
+// MEASURED 2026-11-19, live /kev/ pool, 48 real rows drawn from memory_index —
+// production data rather than fixtures, labelled by the rows' own stored types:
+//   median margin, 30 procedural rows   5-way 0.157  ->  binary 0.593
+//   decisive at the 0.5 gate            5-way 3/30   ->  binary 18/30
+//   decisive DEMOTE, 30 procedural      1  ("Merge approved with strict gating",
+//                                          margin 0.805 — one of the three
+//                                          narration rows logged as immortal)
+//   decisive KEEP, 30 procedural        17, none of them a misread rule
+//   control: 10 episodic rows           9/10 decisive, 9/9 said past_event
+//   control: 8 preference rows          3/8 decisive, 3/3 said standing_rule
+//   decisive answers judged WRONG       0 of 30
+//   latency                             0.37-0.60 s
+//
+// SO EXPECT A LOW-FIRING, HIGH-PRECISION GATE: roughly 1 in 30 procedural writes,
+// about one row a day at current extraction volume. Worth having — the last
+// cleanup of this exact failure was a hand-written backfill over ten rows and a
+// human decision — but nobody should read it as a sweep.
+//
+// The design still does not rest on those numbers. It rests on the invariant.
 //
 // ── THE INVARIANT: KEV MAY ONLY ACCELERATE DECAY ────────────────────────────
 //
@@ -76,30 +103,46 @@ import { logger } from '../utils/logger';
 // would have typechecked perfectly and taken memory extraction down at boot.
 import type { ExtractedMemoryType } from './memory-extractor';
 
+export const KEV_STANDING_RULE = 'standing_rule';
+export const KEV_PAST_EVENT = 'past_event';
+
 /**
- * The option menu. One line per type, mutually exclusive.
+ * The option menu: two mutually exclusive options, so the probability vector has
+ * something to separate.
  *
- * The KEYS are literals here rather than derived from EXTRACTED_MEMORY_TYPES
- * because that would be the value import the cycle above forbids. That makes
- * this a second copy of a value, so the key set is asserted equal to the
- * extractor's union by a test in a third module that can import both at runtime.
- *
- * The three-way review the cognition worker asks ("correct / should-decay /
- * should-be-procedural") is NOT used: those options overlap, so a row that is
- * already procedural AND a genuine standing rule makes two of them true at once.
+ * Mutual exclusivity is the point. The three-way review the cognition worker asks
+ * ("correct / should-decay / should-be-procedural") OVERLAPS: a row that is
+ * already procedural AND a genuine standing rule makes two options true at once.
  * Fed exactly that, the endpoint picked `should-be-procedural` at 0.74 — which in
  * armed mode writes MORE permanence into a system whose problem is permanence.
- * Mutually exclusive options are what makes the probability vector meaningful.
+ *
+ * The wording of `past_event` is deliberately wider than "an incident": the
+ * production failure shape is narration in the agent's own voice — "the agent
+ * conditionally approved the merge", "an exhaustive test confirmed" — which is a
+ * report, not a rule, and was being typed `procedural` and thereby made immortal.
  */
-export const KEV_TYPE_CRITERIA: Record<string, string> = {
-  episodic:   'something that happened: an incident, a fix performed, an event, anything in past tense',
-  semantic:   'a durable fact about the world or the system that is simply true',
-  procedural: 'a standing rule or repeatable procedure you would follow again next week',
-  preference: 'a durable stated preference of the user',
-  insight:    'a conclusion or lesson drawn from evidence',
+export const KEV_PERMANENCE_CRITERIA: Record<string, string> = {
+  [KEV_STANDING_RULE]: 'a standing rule, repeatable procedure, or durable preference you would follow again next week',
+  [KEV_PAST_EVENT]:    'a record of something that already happened, or a one-off observation about a specific past situation',
 };
 
-export const KEV_TYPE_INSTRUCTIONS = 'Pick the single best memory type for this claim.';
+export const KEV_PERMANENCE_INSTRUCTIONS = 'Is this claim a standing rule, or a record of a past event?';
+
+/**
+ * Where a decisive `past_event` sends the claim.
+ *
+ * `episodic` rather than `insight` even though some demoted rows read as
+ * conclusions, because the two share the `full` decay class — so the choice
+ * between them changes retention by exactly nothing and is not worth a second
+ * GPU call on a shared box. This gate's job is retention, not taxonomy. The
+ * accepted cost is that a demoted insight carries a slightly wrong label; the
+ * benefit is that it stops being permanent.
+ *
+ * Asserted at runtime-import by the test module to be a member of the
+ * extractor's union AND in the fastest-decaying class — the drift guard that
+ * used to pin the five-key menu, retargeted at the one literal that remains.
+ */
+export const KEV_DEMOTION_TARGET = 'episodic' as ExtractedMemoryType;
 
 /**
  * Permanence rank. Higher = retained longer. Derived from `decayClassFor`, never
@@ -111,6 +154,32 @@ const PERMANENCE_RANK: Record<DecayClass, number> = { full: 0, slow: 1, exempt: 
 
 export function permanenceRank(type: string): number {
   return PERMANENCE_RANK[decayClassFor(type)] ?? 0;
+}
+
+/**
+ * Is this type in the never-decays tier — i.e. is a mistake here permanent?
+ *
+ * Derived from `decayClassFor` rather than compared against a literal
+ * ['procedural','preference'], for the reason given above PERMANENCE_RANK: the
+ * scorer marks five types exempt and three sit outside the extractor's union, so
+ * every hand-written copy of that list drifts toward missing a permanent one.
+ */
+export function isExemptTier(type: string): boolean {
+  return decayClassFor(type) === 'exempt';
+}
+
+/**
+ * The invariant, as a pure predicate so it can be proven over the WHOLE domain.
+ *
+ * Exported and exhaustively tested across all 25 (from, to) pairs rather than
+ * only exercised through `classifyMemoryType`, because production now passes a
+ * single fixed target — so the guard in the flow below is a backstop that cannot
+ * fire today, and a guard whose claim is never asserted is the kind that quietly
+ * stops being true. The predicate is where the claim lives; the call site is
+ * where it is enforced.
+ */
+export function wouldRaisePermanence(from: string, to: string): boolean {
+  return permanenceRank(to) > permanenceRank(from);
 }
 
 /** Enabled = ask and log. Still does not change any stored type on its own. */
@@ -145,10 +214,11 @@ export function clearKevTypeDeps(): void {
 
 export type KevTypeOutcome =
   | 'disabled'       // flag off, or Kev itself not configured
+  | 'not-exempt'     // extractor type already decays — nothing to accelerate, no call made
   | 'no-opinion'     // askChoice returned null: over budget, transport failure, malformed
   | 'indecisive'     // answered, but margin below the cross-validated gate
-  | 'off-menu'       // answered a string outside the extractor's union
-  | 'agree'          // same type the extractor chose
+  | 'off-menu'       // answered a string outside the two-option menu
+  | 'agree'          // decisive: it IS a standing rule, keep the exempt type
   | 'would-promote'  // decisive disagreement, but it would RAISE permanence — refused
   | 'shadow'         // decisive accelerating change, not applied because not armed
   | 'applied';       // decisive accelerating change, applied
@@ -157,7 +227,11 @@ export interface KevTypeVerdict {
   /** The type to use. Equals the extractor's type unless outcome is 'applied'. */
   type: ExtractedMemoryType;
   outcome: KevTypeOutcome;
-  /** Kev's pick, when it answered at all. */
+  /**
+   * Kev's pick, when it answered at all: KEV_STANDING_RULE or KEV_PAST_EVENT.
+   * NOT a memory type — the menu is a permanence judgement, and the type that
+   * follows from `past_event` is KEV_DEMOTION_TARGET.
+   */
   kevChoice?: string;
   margin?: number;
   decisive?: boolean;
@@ -199,12 +273,12 @@ export function buildTypeState(
   // The real way this budget gets breached is the RUBRIC growing: a sixth type,
   // or a wordier description, raises the 107-token floor for every call at once.
   // So the guard is parameterised on the thing that can actually move.
-  criteria: Record<string, string> = KEV_TYPE_CRITERIA,
+  criteria: Record<string, string> = KEV_PERMANENCE_CRITERIA,
 ): string {
   const t = String(title ?? '').slice(0, 120);
   let s = String(summary ?? '').slice(0, 600);
   const fits = (state: string) =>
-    optionsTokenCost(state, KEV_TYPE_INSTRUCTIONS, criteria) <= KEV4B_MAX_OPTIONS_TOKENS;
+    optionsTokenCost(state, KEV_PERMANENCE_INSTRUCTIONS, criteria) <= KEV4B_MAX_OPTIONS_TOKENS;
 
   let state = `${t}\n${s}`;
   while (s.length > 0 && !fits(state)) {
@@ -240,6 +314,20 @@ export async function classifyMemoryType(
     return { type: extractorType, outcome: 'disabled' };
   }
 
+  // Only exempt-tier claims are asked about. Not an optimisation — a scope
+  // decision, and it is the honest one: the binary question was measured on
+  // exempt rows, and the irreversible failure class is exactly "a decaying claim
+  // was typed permanent". A `semantic` row over-typed from `insight` costs 90
+  // days instead of 14, which the dream cycle and a user restatement both heal.
+  //
+  // It also means the GPU is not asked about the ~60% of writes where the answer
+  // could not change anything, which on a single-seat shared box is the
+  // difference between this lane being free and it contending with the
+  // injection gate.
+  if (!isExemptTier(extractorType)) {
+    return { type: extractorType, outcome: 'not-exempt' };
+  }
+
   const state = buildTypeState(title, summary);
   const ask = deps.askChoice ?? askChoice;
 
@@ -253,7 +341,7 @@ export async function classifyMemoryType(
   // keeps paying for, so the reason is logged at INFO here.
   let skipReason: string | undefined;
   let skipDetail: Record<string, unknown> | undefined;
-  const answer = await ask(state, KEV_TYPE_INSTRUCTIONS, KEV_TYPE_CRITERIA, {
+  const answer = await ask(state, KEV_PERMANENCE_INSTRUCTIONS, KEV_PERMANENCE_CRITERIA, {
     label:  'memtype',
     onSkip: (reason, detail) => { skipReason = reason; skipDetail = detail; },
   });
@@ -283,24 +371,31 @@ export async function classifyMemoryType(
   // askChoice already refuses an off-menu pick, so this cannot normally fire.
   // It is here because the unvalidated-cast bug this whole module descends from
   // was exactly an assumption that an upstream validator had already run.
-  if (!Object.prototype.hasOwnProperty.call(KEV_TYPE_CRITERIA, answer.choice)) {
+  if (!Object.prototype.hasOwnProperty.call(KEV_PERMANENCE_CRITERIA, answer.choice)) {
     return { type: extractorType, outcome: 'off-menu', ...base };
   }
-  const kevType = answer.choice as ExtractedMemoryType;
 
-  if (kevType === extractorType) {
+  if (answer.choice === KEV_STANDING_RULE) {
     // Logged, not silent. Without an `agree` count there is no denominator, so
     // a disagreement rate cannot be computed and a lane that is answering
     // "agree" unanimously looks exactly like a lane that is not answering.
-    logger.info('kev-memtype: agrees with the extractor', {
+    logger.info('kev-memtype: agrees the claim is a standing rule', {
       type: extractorType, margin: Number(answer.margin.toFixed(4)),
       agent_id: meta.agent_id ?? undefined,
     });
     return { type: extractorType, outcome: 'agree', ...base };
   }
 
-  // THE INVARIANT. Refuse anything that retains the claim longer.
-  if (permanenceRank(kevType) > permanenceRank(extractorType)) {
+  const kevType = KEV_DEMOTION_TARGET;
+
+  // THE INVARIANT, enforced. With a fixed `episodic` target reached only from the
+  // exempt tier this cannot fire today — the early return above guarantees
+  // rank(from)=2 and rank(episodic)=0. It stays because the whole design rests on
+  // the claim, both of its operands are derived from `decayClassFor` rather than
+  // written down here, and a future target change must hit a guard rather than a
+  // code review. The claim itself is proven exhaustively over all 25 pairs
+  // against `wouldRaisePermanence`, which is why that predicate is exported.
+  if (wouldRaisePermanence(extractorType, kevType)) {
     logger.info('kev-memtype: refused a permanence-raising change', {
       from: extractorType, to: kevType, margin: Number(answer.margin.toFixed(4)),
       title: String(title ?? '').slice(0, 80), agent_id: meta.agent_id ?? undefined,
@@ -310,10 +405,13 @@ export async function classifyMemoryType(
 
   // 'accelerated' vs 'lateral' is recorded honestly rather than calling every
   // applied change an acceleration. Review finding (Shinobu, 2026-11-19): a
-  // same-tier swap — procedural -> preference, or episodic -> insight — changes
-  // retention by exactly nothing, and logging it as "accelerated decay" would
-  // inflate the apparent impact of this feature in the one place anyone would
-  // look to judge whether it was worth arming.
+  // same-tier swap changes retention by exactly nothing, and logging it as
+  // "accelerated decay" would inflate the apparent impact of this feature in the
+  // one place anyone would look to judge whether it was worth arming. Computed
+  // rather than hardcoded to 'accelerated' for the same reason: that hardcode was
+  // a mutation no test could catch. With today's exempt -> episodic path it
+  // always resolves to 'accelerated', so a 'lateral' count of zero in the logs is
+  // the expected reading, not a finding.
   const effect = permanenceRank(kevType) < permanenceRank(extractorType) ? 'accelerated' : 'lateral';
   const detail = {
     from: extractorType, to: kevType, effect,

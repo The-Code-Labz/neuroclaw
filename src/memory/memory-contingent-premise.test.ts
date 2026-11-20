@@ -297,11 +297,22 @@ test('premise source: the bare unvalidated cast is gone', () => {
   // refusal itself, because this file is where the "nothing reaches the store
   // unvalidated" property is kept and a second opinion that can raise permanence
   // would reopen the hole the row quoted at the top of this file came through.
+  //
+  // The refusal used to be an inline rank comparison and is now the named
+  // predicate `wouldRaisePermanence`, so this guard pins BOTH halves. Pinning
+  // only the call site would pass against a predicate gutted to `return false`;
+  // pinning only the definition would pass against a flow that never calls it.
+  const classifierSrc = readFileSync(join(SRC_DIR, 'kev-type-classifier.ts'), 'utf8');
   assert.ok(
-    /permanenceRank\(kevType\)\s*>\s*permanenceRank\(extractorType\)/
-      .test(readFileSync(join(SRC_DIR, 'kev-type-classifier.ts'), 'utf8')),
-    'the permanence-raising refusal is gone from the classifier — the second ' +
-    'opinion could now mint a decay-exempt row the extractor never chose',
+    /if\s*\(\s*wouldRaisePermanence\(\s*extractorType\s*,\s*kevType\s*\)\s*\)/.test(classifierSrc),
+    'the permanence-raising refusal is no longer enforced in the classifier flow — ' +
+    'the second opinion could now mint a decay-exempt row the extractor never chose',
+  );
+  assert.ok(
+    /export function wouldRaisePermanence[^{]*\{\s*return\s+permanenceRank\(to\)\s*>\s*permanenceRank\(from\);/
+      .test(classifierSrc),
+    'wouldRaisePermanence no longer compares permanence ranks — the refusal is ' +
+    'still called but can no longer refuse anything',
   );
 });
 
