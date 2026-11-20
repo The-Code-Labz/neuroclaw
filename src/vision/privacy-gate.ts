@@ -66,6 +66,15 @@
 import Jimp from 'jimp';
 import { config } from '../config';
 import { logger } from '../utils/logger';
+import { withResource, resourceStats } from '../utils/resource-registry';
+
+/**
+ * Physical-resource key for the box serving /face, /ocr, /anime_tags AND d1.
+ * ONE key for all four on purpose — they contend for the same 6 cores, and
+ * keying per endpoint is what produced the "d1 capped at 2 while the other
+ * three ran unbounded" split this replaces.
+ */
+const KUBUNTU = 'kubuntu-classifiers';
 
 /** Bump when CRITERIA or the signal set changes — thresholds are tied to it. */
 export const GATE_CALIBRATION = 'v2-2026-11-19';
@@ -203,8 +212,26 @@ async function jpegAt(bytes: Buffer, edge: number, quality = 86): Promise<Buffer
   return img.getBufferAsync(Jimp.MIME_JPEG);
 }
 
-/** POST multipart/form-data with a `file` part. Both kubuntu services use this. */
+/**
+ * POST multipart/form-data with a `file` part. Both kubuntu services use this.
+ *
+ * ADMISSION-CONTROLLED (2026-11-19). This is the chokepoint every /face, /ocr
+ * and /anime_tags call converges on, and it was previously UNCAPPED while the
+ * d1 path next door was carefully limited to 2 — on the same physical box. A
+ * 10-attachment message therefore fired ~30 concurrent calls at a 6-core host
+ * already at load ~8.6. Measured: 7 signal errors / 30 under a 3-gate fan-out.
+ *
+ * The slot is drawn from the SAME budget as d1 (key 'kubuntu-classifiers'),
+ * because the thing that saturates is the host, not the endpoint.
+ *
+ * A shed throws, which the signal callers already treat as a signal error —
+ * i.e. a VETO. So shedding makes the gate MORE conservative, never less.
+ */
 async function postFile(url: string, jpeg: Buffer, timeoutMs: number): Promise<any> {
+  return withResource(KUBUNTU, config.resources.acquireTimeoutMs, () => postFileInner(url, jpeg, timeoutMs));
+}
+
+async function postFileInner(url: string, jpeg: Buffer, timeoutMs: number): Promise<any> {
   const form = new FormData();
   // new Uint8Array(...) not `jpeg` directly: Buffer's backing store is typed
   // ArrayBufferLike (it may be a SharedArrayBuffer), which is not a BlobPart.
@@ -318,54 +345,43 @@ export function mayDeescalateFace(sig: GateSignals): boolean {
 }
 
 // ── d1 concurrency cap ────────────────────────────────────────────────────
-// kubuntu is a GPU-less 6-core box already at load average ~8.6 running four
-// llama-servers, each configured --threads 6. describeImages() fans out with
-// Promise.all, so a single 10-attachment message would fire 10 concurrent
-// vision prefills at it — which would not just make the gate slow, it would
-// degrade the OCR, embedding and reranker services sharing that machine.
+// RETIRED 2026-11-19 in favour of utils/resource-registry.
 //
-// A rejected acquire is NOT silently permissive: the caller treats the failure
-// as 'semantic_unavailable', which is a veto. Shedding load here makes the gate
-// more conservative, never less.
-let d1Active = 0;
-const d1Waiters: Array<() => void> = [];
-
-function d1Release(): void {
-  d1Active--;
-  const next = d1Waiters.shift();
-  if (next) { d1Active++; next(); }
-}
-
-function d1Acquire(timeoutMs: number): Promise<boolean> {
-  const cap = config.vision.privacyGate.d1MaxConcurrent;
-  if (d1Active < cap) { d1Active++; return Promise.resolve(true); }
-  return new Promise(resolve => {
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      const i = d1Waiters.indexOf(grant);
-      if (i >= 0) d1Waiters.splice(i, 1);   // de-queue so release cannot double-grant
-      resolve(false);
-    }, timeoutMs);
-    const grant = () => {
-      if (settled) { d1Release(); return; }  // timed out first — hand the slot back
-      settled = true;
-      clearTimeout(timer);
-      resolve(true);
-    };
-    d1Waiters.push(grant);
-  });
-}
+// The original bespoke counter here was CORRECT — timeout-aware de-queue, slot
+// handoff on grant-after-timeout, the lot. Its diagnosis was correct too:
+// "kubuntu is a GPU-less 6-core box already at load average ~8.6 running four
+// llama-servers... a single 10-attachment message would fire 10 concurrent
+// vision prefills at it — which would not just make the gate slow, it would
+// degrade the OCR, embedding and reranker services sharing that machine."
+//
+// What it got wrong was SCOPE, not mechanism. It capped d1 and nothing else,
+// while /face, /ocr and /anime_tags went through postFile() unbounded — at the
+// same box, for exactly the reason that comment states. The cap guarded one
+// door and left three open. Measured: 7 signal errors / 30 on a 3-gate fan-out.
+//
+// So the cap now lives in a shared registry keyed by the physical host, and d1
+// draws from the SAME budget as the three multipart signals. The disposition is
+// unchanged: a shed is read as 'semantic_unavailable', which is a VETO, so
+// shedding still makes the gate more conservative, never less.
+//
+// NOTE on the knob: VISION_GATE_D1_MAX_CONCURRENT no longer caps d1 on its own
+// (RESOURCE_LIMIT_KUBUNTU_CLASSIFIERS governs the host budget). It is retained
+// only as the per-key ceiling documented in config.resources.
 
 async function d1Signal(bytes: Buffer): Promise<{ choice: string; prob: number; ms: number }> {
   const g = config.vision.privacyGate;
   const t0 = Date.now();
-  if (!await d1Acquire(g.d1TimeoutMs)) throw new Error('d1 busy: no slot');
+  // d1TimeoutMs stays the d1-specific QUEUE WAIT (it is already separate from
+  // the request deadline inside d1Call), so d1's admission patience is
+  // unchanged from the retired gate rather than inheriting the shared default.
   try {
-    return await d1Call(bytes, t0);
-  } finally {
-    d1Release();
+    return await withResource(KUBUNTU, g.d1TimeoutMs, () => d1Call(bytes, t0));
+  } catch (err) {
+    if (err instanceof Error && err.name === 'ResourceShedError') {
+      // Preserve the exact message the caller's classifier already keys on.
+      throw new Error('d1 busy: no slot');
+    }
+    throw err;
   }
 }
 

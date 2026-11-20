@@ -2082,6 +2082,45 @@ export const config = {
       },
     };
   },
+  /**
+   * Admission limits keyed by PHYSICAL resource (see utils/resource-registry.ts).
+   *
+   * Keys name hardware, not call sites. 'kubuntu-classifiers' is ONE budget
+   * covering /face + /ocr + /anime_tags + /d1 because they contend for the same
+   * 6 cores on that box — keying per endpoint is precisely the blindness that
+   * let a 10-attachment message fire ~30 uncapped calls at a host already at
+   * load ~8.6 while the d1 calls were carefully limited to 2.
+   *
+   * DEFAULT OF 3 IS NOT ARBITRARY. The gate fires exactly 3 signals per image
+   * (face, ocr, anime_tags) and single-image gates were MEASURED clean — ~5s,
+   * zero signal errors. 3 therefore preserves measured-good single-image
+   * behaviour byte for byte, and constrains only the burst case that was
+   * measured failing (7 signal errors / 30 under a 3-gate fan-out). Raise it
+   * only on measured evidence from a wider fan-out, never to "go faster".
+   *
+   * An UNKNOWN key admits UNLIMITED and warns once — silently throttling
+   * previously-uncapped work on a typo is worse than not protecting it.
+   */
+  get resources() {
+    return {
+      limits: {
+        'kubuntu-classifiers': parseInt(process.env.RESOURCE_LIMIT_KUBUNTU_CLASSIFIERS ?? '3', 10),
+      } as Record<string, number>,
+      // DELIBERATELY SEPARATE from any call timeout. Earlier today the OCR
+      // triage knob governed BOTH the queue wait and the request kill ceiling,
+      // so raising the ceiling to fit a large image also lengthened every queue
+      // wait behind it. One knob, two unrelated budgets, is the same bug. This
+      // is the QUEUE WAIT only; the request's own deadline stays with the caller.
+      //
+      // 20s from the measured arithmetic: 3 slots, 3 signals per image, signals
+      // measured ~1s (face/tags) to ~7s (ocr on avatar-sized input). So image N
+      // in a burst waits roughly (N-1) x ~2.5s — 20s covers a realistic
+      // 10-attachment message. An expired wait is FAIL-SAFE: the caller reads it
+      // as a signal error, which is a VETO, so the image routes local rather
+      // than reaching the cloud unexamined.
+      acquireTimeoutMs: parseInt(process.env.RESOURCE_ACQUIRE_TIMEOUT_MS ?? '20000', 10),
+    };
+  },
   get embeddings() {
     const openAiKey = process.env.OPENAI_API_KEY?.trim();
     return {
