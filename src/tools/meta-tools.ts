@@ -18,6 +18,7 @@ import { dispatchComposioTool, getCachedComposioToolSummaries } from './adapters
 import type { ToolContext } from './context';
 import { logToolCall } from '../system/hive-mind';
 import { invokeTool, type ToolCategory } from './tool-middleware';
+import { rerankSearchResults } from './kev4b-tool-rerank';
 
 // ── schemas ────────────────────────────────────────────────────────────────
 
@@ -187,8 +188,13 @@ export async function handleSearchTools(
       results.push({ name: t.name, description: t.description, score });
     }
   }
-  return results
-    .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))
+  const sorted = results.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+  // Kev-4B tool-shortlist assist (v3 spec, Feature 2): pre-constrains this
+  // already-deterministic lexical order by promoting a decisive pick to the
+  // front. Never introduces a candidate the lexical scorer didn't surface,
+  // and never drops one to fit — see kev4b-tool-rerank.ts.
+  const reranked = await rerankSearchResults(query, sorted);
+  return reranked
     .slice(0, limit)
     .map(({ name, description }) => ({ name, description }));
 }
