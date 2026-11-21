@@ -125,6 +125,130 @@ function normalizeSearchText(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 }
 
+// ── tool-discovery stopwords / stemming / overlap scoring ───────────────────
+//
+// Port of router-shortlist.ts's STOPWORDS/stem/overlap pattern (its lines
+// 62-103, 140-152), replacing the old qTokens.every(...) AND-gate — one
+// missing filler word (e.g. "get" in "get the rendered text content of a web
+// page") used to veto an otherwise near-perfect match (browserless_fetch),
+// which measured 18/31 real queries down to zero candidates (Felicity/Oracle,
+// note cbae9954, 2026-11-21).
+//
+// This is a DELIBERATELY SEPARATE stopword list, not router-shortlist's
+// STOPWORDS imported verbatim. That list drops get/run/use/check/fix/look/
+// see/task/project — correctly, for agent-routing noise — but those words are
+// load-bearing TOOL-NAME vocabulary here (bash_run/ssh_run, get_upload,
+// claim_next_task, call_tool's "use"). Oracle measured that importing it
+// verbatim strips "run a task", "fix the task", "see what I can use" to zero
+// terms each, reintroducing the exact empty-candidate failure this file
+// exists to fix. Once scoring is overlap-based (below), a filler word like
+// "get" contributing 0 to browserless_fetch and +4 to get_upload is correct
+// behavior, not a bug — so there is no need to stopword it here.
+const SEARCH_STOPWORDS: ReadonlySet<string> = new Set([
+  'the', 'a', 'an', 'and', 'or', 'but', 'if', 'then', 'this', 'that', 'these', 'those',
+  'i', 'me', 'my', 'we', 'our', 'you', 'your', 'it', 'its', 'is', 'are', 'was', 'were',
+  'be', 'been', 'being', 'do', 'does', 'did', 'can', 'could', 'will', 'would', 'should',
+  'to', 'of', 'in', 'on', 'at', 'for', 'with', 'from', 'by', 'about', 'into', 'up',
+  'please', 'want', 'need', 'let', 'have', 'has', 'had',
+  'what', 'when', 'where', 'who', 'how', 'why', 'which', 'some', 'any', 'all',
+  'now', 'just', 'also', 'not', 'no', 'yes', 'here', 'there', 'thing', 'things',
+]);
+
+// Crude singular-isation — same 6-line body as router-shortlist.ts's `stem`,
+// copied rather than imported so the two independently-reviewed scorers can
+// diverge safely without any shared-function drift risk.
+function stemSearchTerm(t: string): string {
+  if (t.length <= 3) return t;
+  if (t.endsWith('ies')) return `${t.slice(0, -3)}y`;
+  if (t.endsWith('es'))  return t.slice(0, -2);
+  if (t.endsWith('s'))   return t.slice(0, -1);
+  return t;
+}
+
+// Stopword-filtered, stemmed terms used for overlap gating/scoring. Distinct
+// from `qTokens` below (plain split, no stopwords/stemming), which is kept
+// as-is to drive the pre-existing exact-all-tokens bonus terms in the score.
+function searchTerms(input: string): string[] {
+  return normalizeSearchText(input)
+    .split(/\s+/)
+    .filter(Boolean)
+    .filter(t => !SEARCH_STOPWORDS.has(t))
+    .map(stemSearchTerm);
+}
+
+/**
+ * Score + dedupe + sort a raw candidate list against a query. Extracted from
+ * handleSearchTools so it can be unit-tested against fixture tool lists
+ * without depending on the live tool registry.
+ *
+ * Inclusion gate: `directMatch` (unchanged) OR `overlapCount > 0` — at least
+ * one stopword-filtered, stemmed query term appears in the candidate's name
+ * or description. Replaces the old `qTokens.every(...)` AND-gate.
+ *
+ * Score: the original six weighted terms are kept untouched (exact match /
+ * exact-phrase / all-tokens bonuses), PLUS the overlap count folded directly
+ * into the score (+4 per query term matched in the name, +1 per query term
+ * matched in the description). This is required, not cosmetic: the six
+ * original terms' nameTokenMatch/descriptionTokenMatch booleans are computed
+ * from the same all-tokens-match logic the AND-gate used, so on a multi-word
+ * query every newly-admitted candidate would score 0 on all six and the sort
+ * would collapse to alphabetical — which measured `message_agent` landing at
+ * rank 25 of 38 for "send a direct message to a teammate", cut by
+ * `slice(0, 10)` (Oracle, note cbae9954).
+ */
+export function rankToolCandidates(
+  query: string,
+  candidates: Array<{ name: string; description: string }>,
+): Array<{ name: string; description: string; score: number }> {
+  const q = query.toLowerCase().trim();
+  const qNorm = normalizeSearchText(query);
+  const qTokens = qNorm.split(/\s+/).filter(Boolean);
+  const qTerms = new Set(searchTerms(query));
+
+  const seen = new Set<string>();
+  const results: Array<{ name: string; description: string; score: number }> = [];
+  for (const t of candidates) {
+    if (seen.has(t.name)) continue;
+    seen.add(t.name);
+    const rawName = t.name.toLowerCase();
+    const rawDescription = t.description.toLowerCase();
+    const normalizedName = normalizeSearchText(t.name);
+    const normalizedDescription = normalizeSearchText(t.description);
+    const normalizedHaystack = `${normalizedName} ${normalizedDescription}`;
+    const directMatch = rawName.includes(q)
+      || rawDescription.includes(q)
+      || (qNorm.length > 0 && normalizedHaystack.includes(qNorm));
+
+    const nameTermSet = new Set(searchTerms(t.name));
+    const descriptionTermSet = new Set(searchTerms(t.description));
+    let overlapScore = 0;
+    let overlapCount = 0;
+    for (const term of qTerms) {
+      const inName = nameTermSet.has(term);
+      const inDescription = descriptionTermSet.has(term);
+      if (inName) overlapScore += 4;
+      if (inDescription) overlapScore += 1;
+      if (inName || inDescription) overlapCount++;
+    }
+    const overlapMatch = overlapCount > 0;
+
+    if (directMatch || overlapMatch) {
+      const nameTokenMatch = qTokens.length > 0 && qTokens.every(token => normalizedName.includes(token));
+      const descriptionTokenMatch = qTokens.length > 0 && qTokens.every(token => normalizedDescription.includes(token));
+      const score =
+        (rawName.includes(q) ? 100 : 0)
+        + (qNorm.length > 0 && normalizedName.includes(qNorm) ? 90 : 0)
+        + (nameTokenMatch ? 70 : 0)
+        + (rawDescription.includes(q) ? 40 : 0)
+        + (qNorm.length > 0 && normalizedDescription.includes(qNorm) ? 30 : 0)
+        + (descriptionTokenMatch ? 10 : 0)
+        + overlapScore;
+      results.push({ name: t.name, description: t.description, score });
+    }
+  }
+  return results.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+}
+
 // ── handlers ───────────────────────────────────────────────────────────────
 
 export async function handleSearchTools(
@@ -145,9 +269,6 @@ export async function handleSearchTools(
   // the dispatcher would silently miss every claude-cli agent.
   logToolCall('search_tools', { query, limit }, ctx);
 
-  const q = query.toLowerCase().trim();
-  const qNorm = normalizeSearchText(query);
-  const qTokens = qNorm.split(/\s+/).filter(Boolean);
   // Gather candidates from all three sources before applying the limit so that
   // agent__ and Composio tools are never starved by a large static-registry match set.
   // Respect each static tool's gate so we never surface a tool the calling agent
@@ -161,34 +282,7 @@ export async function handleSearchTools(
     ...getMcpBackedAgentTools().map(t => ({ name: t.name, description: t.description })),
     ...getCachedComposioToolSummaries(),
   ];
-  const seen = new Set<string>();
-  const results: Array<{ name: string; description: string; score: number }> = [];
-  for (const t of candidates) {
-    if (seen.has(t.name)) continue;
-    seen.add(t.name);
-    const rawName = t.name.toLowerCase();
-    const rawDescription = t.description.toLowerCase();
-    const normalizedName = normalizeSearchText(t.name);
-    const normalizedDescription = normalizeSearchText(t.description);
-    const normalizedHaystack = `${normalizedName} ${normalizedDescription}`;
-    const directMatch = rawName.includes(q)
-      || rawDescription.includes(q)
-      || (qNorm.length > 0 && normalizedHaystack.includes(qNorm));
-    const tokenMatch = qTokens.length > 0 && qTokens.every(token => normalizedHaystack.includes(token));
-    if (directMatch || tokenMatch) {
-      const nameTokenMatch = qTokens.length > 0 && qTokens.every(token => normalizedName.includes(token));
-      const descriptionTokenMatch = qTokens.length > 0 && qTokens.every(token => normalizedDescription.includes(token));
-      const score =
-        (rawName.includes(q) ? 100 : 0)
-        + (qNorm.length > 0 && normalizedName.includes(qNorm) ? 90 : 0)
-        + (nameTokenMatch ? 70 : 0)
-        + (rawDescription.includes(q) ? 40 : 0)
-        + (qNorm.length > 0 && normalizedDescription.includes(qNorm) ? 30 : 0)
-        + (descriptionTokenMatch ? 10 : 0);
-      results.push({ name: t.name, description: t.description, score });
-    }
-  }
-  const sorted = results.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+  const sorted = rankToolCandidates(query, candidates);
   // Kev-4B tool-shortlist assist (v3 spec, Feature 2): pre-constrains this
   // already-deterministic lexical order by promoting a decisive pick to the
   // front. Never introduces a candidate the lexical scorer didn't surface,
