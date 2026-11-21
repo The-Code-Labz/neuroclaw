@@ -192,8 +192,11 @@ export async function handleSearchTools(
   // Kev-4B tool-shortlist assist (v3 spec, Feature 2): pre-constrains this
   // already-deterministic lexical order by promoting a decisive pick to the
   // front. Never introduces a candidate the lexical scorer didn't surface,
-  // and never drops one to fit — see kev4b-tool-rerank.ts.
-  const reranked = await rerankSearchResults(query, sorted);
+  // and never drops one to fit — see kev4b-tool-rerank.ts. `limit` is passed
+  // through so the rerank window can never exceed what the caller is about
+  // to slice to (2026-11-20 review: promoting from outside that window would
+  // silently change which tools the agent sees, not just their order).
+  const reranked = await rerankSearchResults(query, sorted, limit);
   return reranked
     .slice(0, limit)
     .map(({ name, description }) => ({ name, description }));
