@@ -471,9 +471,14 @@ async function* runQuery(opts: ClaudeCliOptions, attempt = 0): AsyncGenerator<st
             //     truncated (…[truncated, N bytes]) — the model correctly noticed
             //     the data is malformed and is retrying a parse strategy, not
             //     stuck on a real bug (see project_honoka_bash_truncation_json)
+            //   • unresolved tool name ("No such tool available: …") — the SDK
+            //     refused the call before dispatch, so the tool never ran either;
+            //     same class as malformed input, not a real failure (Aiba
+            //     crawl4ai give-up-corpus incident, 2026-11-21 Oracle review)
             const isSelfCorrecting = typeof txt === 'string' && (
               /has not been read yet|Read it first before|has been modified since read|Read it again/i.test(txt) ||
               /could not be parsed as JSON|InputValidationError|InputValidation/i.test(txt) ||
+              /No such tool available/i.test(txt) ||
               (/…\[truncated, \d+ bytes\]/.test(txt) && /JSONDecodeError|Invalid control character|Unterminated string|Expecting|json\.decoder/i.test(txt))
             );
             failedToolCalls++;                                 // cumulative (reporting)
