@@ -186,14 +186,39 @@ function searchTerms(input: string): string[] {
  * or description. Replaces the old `qTokens.every(...)` AND-gate.
  *
  * Score: the original six weighted terms are kept untouched (exact match /
- * exact-phrase / all-tokens bonuses), PLUS the overlap count folded directly
- * into the score (+4 per query term matched in the name, +1 per query term
- * matched in the description). This is required, not cosmetic: the six
- * original terms' nameTokenMatch/descriptionTokenMatch booleans are computed
- * from the same all-tokens-match logic the AND-gate used, so on a multi-word
- * query every newly-admitted candidate would score 0 on all six and the sort
- * would collapse to alphabetical — which measured `message_agent` landing at
- * rank 25 of 38 for "send a direct message to a teammate", cut by
+ * exact-phrase / all-tokens bonuses) — the directMatch path is never the
+ * defect and stays as-is. The overlap component, however, is NOT the flat
+ * `+4 per name hit / +1 per description hit` accumulation this file shipped
+ * with in commit 1a2317d1. That flat sum is unbounded in aggregate, so a
+ * candidate with a long description containing many separate, individually
+ * weak query terms can out-accumulate a candidate matching MOST of the
+ * query — measured as `browserless_fetch` landing at rank 14 of 337 for
+ * "get the rendered text content of a web page" (Oracle, note
+ * c21ee1be, 2026-11-22), outside the default `limit=10` window.
+ *
+ * Replacement: coverage-normalized overlap, three bounded terms —
+ *   20 * coverage  — PRIMARY. matched / qTerms.length, capped at 1. Fraction
+ *                    of DISTINCT query terms the candidate matches. This is
+ *                    what fixes the tail case: coverage cannot exceed 1, so
+ *                    partial-but-repeated matches can no longer outrank a
+ *                    candidate covering most of the query.
+ *   6 * idfScore   — SECONDARY tie-breaker. IDF-weighted match (rarer, more
+ *                    discriminating terms count for more), normalized to
+ *                    [0,1] against the query's own max-IDF term so it stays
+ *                    bounded. Root cause is NOT term/document frequency — an
+ *                    IDF-only fix was considered and rejected because it
+ *                    still accumulates without bound — so IDF is demoted to
+ *                    a tie-breaker here, not the primary signal.
+ *   4 * fieldScore — bounded third term. weighted / (4 * qTerms.length),
+ *                    where `weighted` is the old +4 name / +1 description
+ *                    accumulation. Retains "name hits beat description hits"
+ *                    at equal coverage without reintroducing the unbounded
+ *                    accumulation the fix removes.
+ * The original six directMatch-path terms' nameTokenMatch/descriptionTokenMatch
+ * booleans are untouched for the same reason as before: on a multi-word query
+ * every overlap-admitted candidate would otherwise score 0 on all six and the
+ * sort would collapse to alphabetical — which measured `message_agent`
+ * landing at rank 25 of 38 for "send a direct message to a teammate", cut by
  * `slice(0, 10)` (Oracle, note cbae9954).
  */
 export function rankToolCandidates(
@@ -203,11 +228,32 @@ export function rankToolCandidates(
   const q = query.toLowerCase().trim();
   const qNorm = normalizeSearchText(query);
   const qTokens = qNorm.split(/\s+/).filter(Boolean);
-  const qTerms = new Set(searchTerms(query));
+  const qTerms = [...new Set(searchTerms(query))];
+
+  // Secondary IDF term: document frequency of each query term over the
+  // candidate pool actually passed in for this call (not the whole registry
+  // in the abstract) — a term is "rare" relative to what the agent is
+  // choosing among right now.
+  const pool = candidates.map(t => ({
+    t,
+    nameTermSet: new Set(searchTerms(t.name)),
+    descriptionTermSet: new Set(searchTerms(t.description)),
+  }));
+  const df = new Map<string, number>();
+  for (const term of qTerms) {
+    let count = 0;
+    for (const { nameTermSet, descriptionTermSet } of pool) {
+      if (nameTermSet.has(term) || descriptionTermSet.has(term)) count++;
+    }
+    df.set(term, count);
+  }
+  const N = Math.max(1, candidates.length);
+  const idf = (term: string) => Math.log(1 + N / (1 + (df.get(term) ?? 0)));
+  const maxIdf = Math.max(1e-9, ...qTerms.map(idf));
 
   const seen = new Set<string>();
   const results: Array<{ name: string; description: string; score: number }> = [];
-  for (const t of candidates) {
+  for (const { t, nameTermSet, descriptionTermSet } of pool) {
     if (seen.has(t.name)) continue;
     seen.add(t.name);
     const rawName = t.name.toLowerCase();
@@ -219,22 +265,32 @@ export function rankToolCandidates(
       || rawDescription.includes(q)
       || (qNorm.length > 0 && normalizedHaystack.includes(qNorm));
 
-    const nameTermSet = new Set(searchTerms(t.name));
-    const descriptionTermSet = new Set(searchTerms(t.description));
-    let overlapScore = 0;
-    let overlapCount = 0;
+    let matched = 0;
+    let weighted = 0;
+    let idfWeighted = 0;
     for (const term of qTerms) {
       const inName = nameTermSet.has(term);
       const inDescription = descriptionTermSet.has(term);
-      if (inName) overlapScore += 4;
-      if (inDescription) overlapScore += 1;
-      if (inName || inDescription) overlapCount++;
+      if (inName) weighted += 4;
+      else if (inDescription) weighted += 1;
+      if (inName || inDescription) {
+        matched++;
+        idfWeighted += idf(term) / maxIdf;
+      }
     }
-    const overlapMatch = overlapCount > 0;
+    const overlapMatch = matched > 0;
 
     if (directMatch || overlapMatch) {
       const nameTokenMatch = qTokens.length > 0 && qTokens.every(token => normalizedName.includes(token));
       const descriptionTokenMatch = qTokens.length > 0 && qTokens.every(token => normalizedDescription.includes(token));
+      // PRIMARY: fraction of distinct query terms matched, capped at 1 by
+      // construction — see docblock above for why this is the fix.
+      const coverage = qTerms.length === 0 ? 0 : matched / qTerms.length;
+      // SECONDARY: IDF-weighted match, normalized to [0,1].
+      const idfScore = qTerms.length === 0 ? 0 : idfWeighted / qTerms.length;
+      // Bounded third term: retains "name hits beat description hits" at
+      // equal coverage without reintroducing unbounded accumulation.
+      const fieldScore = qTerms.length === 0 ? 0 : weighted / (4 * qTerms.length);
       const score =
         (rawName.includes(q) ? 100 : 0)
         + (qNorm.length > 0 && normalizedName.includes(qNorm) ? 90 : 0)
@@ -242,7 +298,9 @@ export function rankToolCandidates(
         + (rawDescription.includes(q) ? 40 : 0)
         + (qNorm.length > 0 && normalizedDescription.includes(qNorm) ? 30 : 0)
         + (descriptionTokenMatch ? 10 : 0)
-        + overlapScore;
+        + 20 * coverage
+        + 6 * idfScore
+        + 4 * fieldScore;
       results.push({ name: t.name, description: t.description, score });
     }
   }

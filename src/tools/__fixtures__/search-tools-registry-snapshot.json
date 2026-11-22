@@ -1,0 +1,1350 @@
+[
+  {
+    "name": "ask_alfred",
+    "description": "Send a message to the NeuroClaw agent team and get a response. Alfred (the orchestrator) receives the message, routes it to the right specialist if needed, and returns the full response. Use this as the primary way to interact with NeuroClaw from an external client."
+  },
+  {
+    "name": "composio_execute",
+    "description": "Execute ONE Composio tool with structured arguments (e.g. YOUTUBE_LIST_PLAYLIST_ITEMS, GMAIL_SEND_EMAIL). Use this for single Composio tool calls — it passes arguments deterministically and avoids the nested-argument corruption of the multi-execute meta-tool. Only tools within your allowed Composio toolkits are permitted. For genuine parallel fan-out across multiple tools, use COMPOSIO_MULTI_EXECUTE_TOOL instead."
+  },
+  {
+    "name": "search_memory",
+    "description": "Search long-term memory (hybrid vector + lexical). Returns categorized hits ranked by salience, importance, recency. Call this BEFORE answering when the user references prior work or expects continuity."
+  },
+  {
+    "name": "write_vault_note",
+    "description": "Persist a structured memory to long-term storage. Use for standing procedures, lessons, durable facts, or preferences worth keeping. Do NOT save raw chat — write the distilled lesson. Read the `type` field description before choosing: \"procedural\" and \"preference\" are PERMANENT and never age out, so reserve them for instructions you would follow again; a record of something you did is \"episodic\"."
+  },
+  {
+    "name": "save_session_summary",
+    "description": "Save a summary of the current session as a long-term memory. Call before context pressure forces a compaction."
+  },
+  {
+    "name": "compact_context",
+    "description": "Compact a long conversation: provide a summary of prior turns; the system stores it as a session_summary memory."
+  },
+  {
+    "name": "write_note",
+    "description": "Write a Markdown note to the shared Notepad (the dashboard Notes tab). Use this whenever you need to hand the user a LONG or continuous document that would be truncated by Discord's message-length limit — reports, plans, full logs, code dumps. Returns the note id (append to it later with append_note)."
+  },
+  {
+    "name": "loop_run",
+    "description": "Iteratively refine an artifact via an adversarial build → verify → loop-until-gate cycle. A builder drafts the artifact for your goal, a reviewer grades it against the goal + acceptance criteria, and the critique feeds back for a revised attempt until it passes or a bound trips. Returns { ok, passed, rounds, stopReason, artifact, feedback }. Use for a self-contained artifact (spec, doc, function, plan) that benefits from critique-revise. NOT for multi-file builds or anything needing tool execution."
+  },
+  {
+    "name": "append_note",
+    "description": "Append Markdown to an existing shared Notepad note (by note_id, or by title). If a title is given and no such note exists, it is created. Use this to build ONE continuous document across turns instead of sending many capped messages."
+  },
+  {
+    "name": "list_notes",
+    "description": "List the shared Notepad notes (titles, ids, authors, size) — newest first. Use to find a note id before append_note / read_note."
+  },
+  {
+    "name": "read_note",
+    "description": "Read the full Markdown content of a shared Notepad note by note_id or exact title."
+  },
+  {
+    "name": "register_media",
+    "description": "Store a piece of generated media (image, video, or audio) in the Media gallery (dashboard Studio › Media tab) so the user can view/play it. Pass the media as a remote https `url` OR a `base64` payload. Use this after generating an image/video/audio so it is saved and playable instead of lost. Returns the media id."
+  },
+  {
+    "name": "list_media",
+    "description": "List media stored in the Media gallery (newest first) — id, kind, title, prompt, source tool, author. Optionally filter by kind."
+  },
+  {
+    "name": "render_remote",
+    "description": "Render a video composition on the GPU render-node and pull the finished MP4 back, auto-landing it in the Media gallery (Studio › Media). Supports two engines: \"hyperframes\" (an HTML+GSAP folder with index.html — Puppeteer capture → FFmpeg NVENC) and \"remotion\" (a React/TypeScript Remotion project). Author the composition locally; this dispatches the heavy render off the app box. Returns { ok, mediaId, localPath, renderMs, frames }."
+  },
+  {
+    "name": "openmontage_exec",
+    "description": "Run Python or a shell command inside the vendored OpenMontage venv ($HOME/openmontage) on the render-node, with provider secrets injected server-side. OpenMontage has NO single-shot \"render\" call like render_remote — it is an agent-driven, stage-gated pipeline (assets → edit → compose → publish); the driving agent IS the orchestrator, calling `get_next_stage()`/checkpoint APIs and ToolRegistry tools stage by stage (see lib/checkpoint.py, lib/paths.py). Use this to read/advance a project's pipeline state, run a provider tool for a stage, or drive it to the next `awaiting_human` gate — then use the OpenMontage Backlot dashboard (or a future gate tool) for human approval. Same operator-scoped SSH transport as render_remote; no render-node SSH grant needed. Returns stdout/stderr/exitCode (tails truncated)."
+  },
+  {
+    "name": "run_montage",
+    "description": "Start (or resume) an OpenMontage video project and hand it to Sachi Komine — the orchestrator agent who drives the stage-gated pipeline (assets → edit → compose → publish) to its next human-approval gate. This inits the project on the render node, persists the brief, and enqueues a task to Sachi. It does NOT render inline — Sachi loops the stages via openmontage_exec and parks at each awaiting_human gate; approve/reject in the Studio › Backlot tab (approval auto-re-triggers Sachi to advance). Returns the project_id (surfaced in Backlot) and the assigned task id."
+  },
+  {
+    "name": "game_build",
+    "description": "Build a real, playable browser game from a one-sentence description. Produces ONE self-contained HTML5 canvas game (inline JS, keyboard + touch controls, session high-score) that lands in the Studio › Games gallery, playable in-browser. Reuses the Canvas engine with a game-tuned prompt — no external assets, runs in a sandboxed iframe. The more specific the brief (controls, theme, goal), the better the game. Returns the game id + a play URL. Takes ~30s–2 min."
+  },
+  {
+    "name": "webapp_build",
+    "description": "Build a genuinely functional modern web app from a description (\"lovable/bolt\"-style). Produces ONE self-contained HTML app (React + Tailwind via CDN, real state + interactivity) that lands in Studio › WebApps and previews in a sandboxed iframe. Reuses the Canvas engine with a web-app prompt; pick ANY registered agent via agent_name to build it (not every deployment has a \"Jarvis\"). Runs in a sandboxed iframe (no cookies/storage) but may fetch public HTTPS APIs. Returns the app id + a preview URL. Takes ~30s–3 min."
+  },
+  {
+    "name": "deploy_to_github",
+    "description": "Deploy a Studio artifact (design / game / web app) to a GitHub repository via the GitHub REST API — creates or updates a repo and commits the artifact as index.html, optionally enabling GitHub Pages so it is instantly live at a public URL. Uses the shared GitHub token (no local git). The artifact_id must be an HTML artifact from a canvas/game/webapp build. Returns the repo URL (+ Pages URL if enabled)."
+  },
+  {
+    "name": "register_archive",
+    "description": "Store a file in NeuroArchive — the long-term, reusable asset library backed by MinIO. Use for b-roll, reference footage, brand assets, reusable image sets, code snippets/templates, or any file you want to pull back into future workflows. Pass the file as a remote https `url` OR a `base64` payload. Include category + tags so it is findable later. Returns the archive item id."
+  },
+  {
+    "name": "list_archive",
+    "description": "List items stored in NeuroArchive (newest first, or pinned-first). Filter by category and/or exact tag. Soft-deleted items are excluded by default."
+  },
+  {
+    "name": "search_archive",
+    "description": "Search NeuroArchive by substring across title, description, and tags. Useful for finding that b-roll clip or code template again."
+  },
+  {
+    "name": "get_archive_item",
+    "description": "Fetch one NeuroArchive item's metadata + presigned URL by id. Bumps last_used_at."
+  },
+  {
+    "name": "fetch_archive_bytes",
+    "description": "Download a NeuroArchive object to a local path and return the path — for agents/tools that need actual bytes (e.g. video composition pulling a b-roll clip, code-gen pulling a template). Writes to a persistent scratch path so the orphan sweeper does not delete it. Bumps last_used_at."
+  },
+  {
+    "name": "pin_archive_item",
+    "description": "Pin or unpin a NeuroArchive item so it surfaces at the top of list_archive (pinned_first=true)."
+  },
+  {
+    "name": "archive_item_delete",
+    "description": "Soft-delete a NeuroArchive item by default (sets archived=1 so it disappears from normal lists). Pass permanent=true to permanently delete the MinIO object and DB row. Soft-delete is preferred — archive items are meant to be durable."
+  },
+  {
+    "name": "search_knowledge_base",
+    "description": "Semantic search over the crawled documentation knowledge base. Use BEFORE answering questions about external libraries/docs the team has indexed."
+  },
+  {
+    "name": "search_code_examples",
+    "description": "Semantic search over indexed code examples in the knowledge base."
+  },
+  {
+    "name": "list_knowledge_sources",
+    "description": "List the sources currently indexed in the knowledge base (source_id, title, summary)."
+  },
+  {
+    "name": "crawl_and_index",
+    "description": "Crawl a URL with crawl4ai and index it into the knowledge base for future semantic search."
+  },
+  {
+    "name": "index_content",
+    "description": "Index raw text/markdown directly into the knowledge base (no crawl)."
+  },
+  {
+    "name": "glossary_lookup",
+    "description": "Look up the approved translation for a source term in a target locale from the KB glossary (deterministic exact match, case/whitespace-insensitive). Call this BEFORE finalizing a translation for any recurring term (brand names, UI labels, product terms) so the same term always resolves to the same approved wording."
+  },
+  {
+    "name": "glossary_upsert",
+    "description": "Approve (or update) a source term → target locale translation in the KB glossary. Call this once a translation is finalized so future runs reuse it via glossary_lookup instead of re-deriving it."
+  },
+  {
+    "name": "glossary_list",
+    "description": "Browse/audit the KB glossary, optionally filtered by target locale or a source-term substring."
+  },
+  {
+    "name": "estimate_text_fit",
+    "description": "Stateless pre-lock check: does this candidate/translated text fit a fixed text box at a given font size? Estimates wrapped line count from charCount × per-script width multiplier (CJK ≈0.55x, Latin/EN ≈1.0x, FR ≈1.15x, DE ≈1.20x) vs. box pixel dimensions. Call this before finalizing any translation destined for a fixed-size layout (Canva, slide decks, UI labels) to flag overflow before rendering."
+  },
+  {
+    "name": "message_agent",
+    "description": "Send a direct message to another agent and receive their response synchronously."
+  },
+  {
+    "name": "get_agent_message_status",
+    "description": "Poll the outcome of an earlier message_agent call that returned timedOut:true. Looks up the agent_messages row by id — the peer turn is never cancelled on a message_agent timeout, so this reports the real result once it lands (status: pending/delivered = still working, responded = done, failed = errored). Call this instead of re-sending the same message, which would spawn a duplicate overlapping turn."
+  },
+  {
+    "name": "notify_user",
+    "description": "Send a notification message directly to the human user (Oracle). Use this tool when you need to:\n- Request approval before proceeding with a sensitive or irreversible action\n- Ask the user a question that requires their input or decision\n- Alert them to important issues, errors, or blockers that need attention\n- Provide status updates on long-running tasks\n- Reach the user when Discord or other channels are unavailable\n\nThis is the fallback channel to contact the user — use it proactively when you're blocked, need clarification, or require explicit approval. The user will see the notification in their dashboard's Comms → Notifications tab."
+  },
+  {
+    "name": "send_image_to_user",
+    "description": "Display an image inline in the current chat reply to the human user.\n\nUse this tool when:\n- You produced an image via another tool (e.g. browserless_screenshot returned base64) and want the user to actually see it in the chat bubble.\n- You want to reference an existing remote image by URL so it renders inline.\n- A visual is genuinely more useful than describing the image in text.\n\nProvide EXACTLY ONE of `path`, `base64`, or `url`.\n- `path` — STRONGLY PREFERRED whenever the image exists on disk (you generated it, downloaded it, or it came from an upload). The bytes are read server-side and never enter the tool-call argument.\n- `base64` — only for genuinely small images (< ~64KB decoded). Large base64 arguments are generated token-by-token by the model and get TRUNCATED in transit; such payloads are now rejected outright rather than served as a corrupt image. If you find yourself about to paste a long base64 blob, write it to a file and pass `path`.\n- `url` — a remote http(s) image to reference as-is.\nAlways include `alt` for accessibility. The image renders live in the dashboard chat AND chat-mode bubbles, and is persisted as a markdown image tag in the saved message so it survives reload. Returns the public URL of the rendered image."
+  },
+  {
+    "name": "generate_image",
+    "description": "Generate an image using xAI Grok Imagine and display it inline in the chat.\n\nUse this tool when:\n- The user asks you to create, draw, generate, or visualize something.\n- A visual would communicate better than text.\n\nquality \"standard\" (default, ~5-10s): everyday generations. quality \"hd\" (~10-20s): pro tier of the original Grok Imagine — NOT Grok Imagine 2. quality \"v2\": Grok Imagine 2 (grok-imagine-image-2.0), highest fidelity.\n\nUses xAI credentials from ~/.hermes/auth.json (xai-oauth pool) or the XAI_API_KEY env var. No proxy required."
+  },
+  {
+    "name": "generate_image_venice",
+    "description": "Generate an image using the Venice AI API and display it inline in the chat.\n\nUse this tool when:\n- The user asks you to generate, draw, or visualize something and you want to use Venice (no Hermes proxy required).\n- The user explicitly asks for a Venice image.\n\nDefault model is flux-2-pro. Venice returns base64 which is saved to /uploads/chat/ and posted inline — the image appears in the chat bubble AND is delivered to Discord automatically.\n\nRequires VENICE_API_KEY in .env."
+  },
+  {
+    "name": "venice_image_edit",
+    "description": "Edit (inpaint/modify) an existing image using the Venice AI API and display the result inline in chat.\n\nSeparate endpoint from generate_image_venice — Venice's /image/edit takes an input_image plus a short instruction (e.g. \"change the sky to a sunrise\", \"remove the tree\") and returns the modified image. Default model is Venice's built-in default edit model (currently qwen-edit) unless overridden. Venice returns raw image bytes which are saved to /uploads/chat/ and posted inline — the image appears in the chat bubble AND is delivered to Discord automatically.\n\nRequires VENICE_API_KEY in .env."
+  },
+  {
+    "name": "grok_web_generate_image",
+    "description": "Generate an image via grok.com (Aurora) using the logged-in X web session — no xAI API key or API rate limits. Proxies to the grok-web sidecar (port 7113) and displays the image inline in chat.\n\n⚠️ Requires a provisioned grok.com browser session on the sidecar (grok_web_import_cookies). Prefer the direct-API tools (abacus_image, generate_image_venice, generate_image) for everyday generation; use this only when the user specifically wants Grok/Aurora web output."
+  },
+  {
+    "name": "grok_web_generate_image_batch",
+    "description": "Generate a whole BATCH of image candidates via grok.com (Grok Imagine) using the logged-in X web session — no xAI API key.\n\nGrok Imagine's web tier batch-generates several candidates per prompt by design; the batch size is committed server-side and there is no way to ask this surface for exactly one (12 candidates observed live). Use this when you want the full set to choose from.\n\nFor a guaranteed SINGLE image, use the direct-API tools instead — grok_image_edit / grok_image_compose (xAPI sidecar :7112), or generate_image. Those are one-image-per-call.\n\n⚠️ Browser-session backend: proxies to the grok-web sidecar (:7113, mounts /root/.grok cookies + Playwright). Requires a provisioned grok.com session (grok_web_import_cookies / grok_web_load_storage_state). This is a DIFFERENT backend from the xAPI Grok tools — do not treat them as interchangeable."
+  },
+  {
+    "name": "grok_web_edit_image",
+    "description": "Edit an existing image via grok.com's Grok Imagine web UI (whole-image edit through the post-upload \"Precise Edit\" composer), using the logged-in X session instead of the xAI API.\n\nVerified live as a TRUE image-to-image edit — the source image's composition, pose and lighting are preserved and only the requested change is applied.\n\n⚠️ Browser-session backend: proxies to the grok-web sidecar (:7113, mounts /root/.grok cookies + Playwright). You do NOT need to copy or stage the file yourself: image_path accepts a session upload id, an absolute or workspace-relative path, a \"/uploads/...\" path, a data: URI or an https URL, and this tool resolves it and stages it into the one directory the container can read.\n\n⚠️ grok.com applies content moderation to uploads. A refused source is not reported as a refusal — the composer simply clears and no result is ever produced, which surfaces here as a timeout. A timeout on an otherwise healthy session usually means the source or prompt was refused, not that the tool is broken.\n\nThe web tier may return more than one candidate; all of them are delivered. For a guaranteed single edit with no session/browser dependency, use grok_image_edit (direct xAI API, :7112) — a DIFFERENT backend, not interchangeable with this one."
+  },
+  {
+    "name": "generate_speech",
+    "description": "Synthesize text into speech using xAI TTS via the Hermes proxy.\n\nReturns a URL to the generated .mp3 file. The URL is absolute and playable in a browser or Discord client. If DASHBOARD_PUBLIC_URL is not set, the URL defaults to http://localhost:<port> and will only work from the same machine.\n\nRequires: hermes proxy running (hermes proxy start --provider xai)."
+  },
+  {
+    "name": "abacus_image",
+    "description": "PRIMARY image generator — generate, edit, or upscale an image using Abacus AI's media models and display it inline in chat. Prefer this for image requests: it's a direct API (no browser, no proxy, no web-session login), so it works reliably where the browser-driven web tools (ChatGPT/Grok web agents) fail without a live session.\n\noperation: \"generate\" (default, text→image), \"edit\" (transform input_image per the prompt), or \"upscale\" (enhance/re-render input_image at higher fidelity per the prompt). edit/upscale REQUIRE input_image (https URL or base64 data URL).\n\nDefault model per operation: generate→flux_pro, edit→flux_kontext_edit, upscale→flux_kontext_edit (the dedicated magnific upscaler is not invocable via the RouteLLM API). Browse models at GET /api/models?provider=abacus (media_type=image). Images are saved to /uploads/chat/ and posted inline (chat bubble + Discord). Metered in Abacus compute points (returned as compute_points_used) — image gen is not free, so don't loop it.\n\nRequires ABACUS_API_KEY in .env."
+  },
+  {
+    "name": "voidai_image",
+    "description": "Generate or edit an image via VoidAI's direct API using Gemini \"Nano-Banana\" (default model gemini-3.1-flash-image) and display it inline in chat.\n\noperation: \"generate\" (default, text→image) or \"edit\" (transform input_image per the prompt). edit REQUIRES input_image (an https URL or base64 data URL).\n\nDirect API — no browser and no logged-in web session required (unlike Gemini's own web UI, whose image entitlement cookie doesn't survive browser automation). Prefer it (or abacus_image) for Gemini/Nano-Banana output. Params: aspect_ratio (default \"1:1\"), resolution (STANDARD/2K/4K). Images are posted inline (chat bubble + Discord).\n\nRequires VOIDAI_API_KEY in .env."
+  },
+  {
+    "name": "kie_image",
+    "description": "Generate or edit an image via KIE AI's async media job API (default models google/nano-banana / google/nano-banana-edit) and display it inline in chat.\n\nSubmits an async job, polls to completion, downloads the result, and posts it inline (chat bubble + Discord). operation: \"generate\" (default, text→image) or \"edit\" (transform input_image per the prompt — REQUIRES input_image as a public https URL). Params: aspect_ratio (default \"1:1\"), output_format (png/jpeg), model (KIE media model id — e.g. \"google/imagen4-ultra\", \"bytedance/seedream-v4-text-to-image\", or for edit \"bytedance/seedream-v4-edit\"). Access to KIE's premium model catalog at 30-80% below official APIs.\n\nRequires SHARED_KIE_API_KEY in the broker."
+  },
+  {
+    "name": "fal_image",
+    "description": "Generate or edit an image via fal.ai's async media queue (default models fal-ai/flux/schnell / fal-ai/nano-banana/edit) and display it inline in chat.\n\nSubmits a queue job, polls to completion, downloads the result, and posts it inline (chat bubble + Discord). operation: \"generate\" (default, text→image) or \"edit\" (transform input_image per the prompt — REQUIRES input_image as a public https URL). Params: image_size (e.g. \"square_hd\", \"landscape_16_9\", generate only), num_images (default 1), model (fal model id — e.g. \"fal-ai/flux/dev\", \"fal-ai/nano-banana-2\", \"fal-ai/flux-pro/kontext\"), safety_tolerance (Nano-Banana + Pro-FLUX only). Fast, cheap FLUX/Nano-Banana generation and editing.\n\nRequires SHARED_FAL_API_KEY in the broker."
+  },
+  {
+    "name": "fal_video",
+    "description": "Generate a video via fal.ai's async media queue (default fal-ai/kling-video/v2/master/text-to-video) and save it to Studio › Media.\n\nSubmits a queue job, polls to completion, downloads the MP4, and registers it in the video gallery (Studio › Media) — it does NOT post inline (videos are viewed in the gallery). Text→video by default; set input_image to do image-to-video (first-frame → motion) — the model is automatically swapped to its dedicated image-to-video variant. Params: model (fal video endpoint id), duration (seconds), aspect_ratio, resolution — only the fields the resolved model's real schema supports are sent. Video renders take ~1-4 min.\n\nRequires SHARED_FAL_API_KEY in the broker and R2 media storage configured."
+  },
+  {
+    "name": "kie_video",
+    "description": "Generate a video via KIE's unified async job API (default veo3_fast) and save it to Studio › Media.\n\nSubmits createTask, polls to completion, downloads the MP4, and registers it in the video gallery (Studio › Media) — it does NOT post inline. Text→video by default; set input_image for image-to-video. Params: model (KIE video model id), duration (seconds), aspect_ratio. Video renders take ~1-4 min.\n\nRequires SHARED_KIE_API_KEY in the broker and R2 media storage configured. ⚠️ KIE video model IDs are pending live verification — override the default if it fails."
+  },
+  {
+    "name": "fal_audio",
+    "description": "Generate music/audio via fal.ai's async media queue (default cassetteai/music-generator) and save it to Studio › Media.\n\nSubmits a queue job, polls to completion, downloads the audio (mp3/wav), and registers it in the gallery (Studio › Media) — it does NOT post inline (audio is played in the gallery). Text→music by default; pass lyrics for song-generating models (ace-step, diffrhythm). Params: model (fal audio endpoint id), duration (seconds), lyrics — each model's real required fields are mapped automatically. Music renders take ~15-90s. Note: fal-ai/minimax-music requires a reference audio clip this tool cannot supply — unusable, avoid.\n\nRequires SHARED_FAL_API_KEY in the broker and R2 media storage configured."
+  },
+  {
+    "name": "kie_audio",
+    "description": "Generate music/song via KIE's unified async job API (default suno/v5) and save it to Studio › Media.\n\nSubmits createTask, polls to completion, downloads the audio, and registers it in the gallery (Studio › Media) — it does NOT post inline. Text→music by default; pass lyrics for Suno-style song generation. Params: model (KIE music model id), duration (seconds), lyrics. Music renders take ~30-120s.\n\nRequires SHARED_KIE_API_KEY in the broker and R2 media storage configured. ⚠️ KIE music model IDs are pending live verification — override the default if it fails."
+  },
+  {
+    "name": "openart_image",
+    "description": "Generate or edit an image via OpenArt (MCP, OAuth) and display it inline in chat.\n\noperation: \"generate\" (default, text→image) or \"edit\" (image2image — transform/reference input_image per the prompt; REQUIRES input_image). Models (all support both): nano-banana-2, nano-banana-pro, nano-banana-2-lite (default), gpt-image-2, byte-plus-seedream-4-5, byte-plus-seedream-5-lite. Params: aspect_ratio (1:1 default). Subscription-credit provider (no per-call USD). Images are posted inline and archived to the gallery.\n\nRequires SHARED_OPENART_REFRESH_TOKEN in the broker (one-time OAuth sign-in)."
+  },
+  {
+    "name": "openart_video",
+    "description": "Generate a video via OpenArt (MCP, OAuth) and save it to Studio › Media.\n\nmode: \"text2video\" (default, text→video), \"image2video\" (animate input_image as the literal first frame — REQUIRES input_image), or \"element2video\" (use input_image as a subject/identity reference and generate NEW footage in a new scene — REQUIRES input_image; prefer this over image2video when unsure). Not every model supports every mode — checked live against openart_model_list before submission, with a clear error on mismatch. Default model gemini-omni-flash (all 3 modes, synchronized audio). Other video models: grok-imagine-1-5, kling-3-omni, byte-plus-seedance-2 / -2-fast / -2-mini / -2-5, wan2-7, pixverseV6 — call openart_model_list for each model's real supported modes (17 models total, OpenArt-MCP-exposed subset — not full parity with openart.ai's website). Params: aspect_ratio, duration, video_count — only the fields the resolved model+mode's real form declares are sent. Subscription-credit provider (no per-call USD). Video renders take ~1-5 min; does NOT post inline — the finished MP4 lands in Studio › Media.\n\nRequires SHARED_OPENART_REFRESH_TOKEN in the broker (one-time OAuth sign-in) and R2 media storage configured."
+  },
+  {
+    "name": "openart_model_cost",
+    "description": "Estimate OpenArt credit costs. No args: prices every (model, mode) at its default config, cheapest-first — use for \"cheapest model\" / \"how much does X cost\" questions. With model + mode (and optional params matching openart_model_form_get): prices ONE specific configuration before generating. Read-only — never submits a generation. Subscription-credit provider; this returns OpenArt's internal credit cost, not USD.\n\nRequires SHARED_OPENART_REFRESH_TOKEN in the broker."
+  },
+  {
+    "name": "openart_creation_list",
+    "description": "List past OpenArt generations (image/video/audio) in a project — paginated via cursor/nextCursor. Reopen an item's result with openart_creation_show, or get its raw status with openart_creation_get, using its historyId.\n\nRequires SHARED_OPENART_REFRESH_TOKEN in the broker."
+  },
+  {
+    "name": "openart_creation_get",
+    "description": "Get the read-only status of an OpenArt generation by historyId (from openart_video/openart_image or openart_creation_list): PENDING/RUNNING while generating, then terminal COMPLETED/FAILED/CANCELLED. openart_video/openart_image already wait for their own submissions — use this to check on a generation discovered elsewhere (e.g. via openart_creation_list).\n\nRequires SHARED_OPENART_REFRESH_TOKEN in the broker."
+  },
+  {
+    "name": "openart_creation_show",
+    "description": "Reopen an OpenArt generation's result card by historyId — the same widget openart_video/openart_image mount automatically on submit. On this headless MCP transport the \"card\" resolves to the same status/resource payload as openart_creation_get; prefer openart_creation_get if you only need the raw status.\n\nRequires SHARED_OPENART_REFRESH_TOKEN in the broker."
+  },
+  {
+    "name": "openart_project_list",
+    "description": "List the projects in the current OpenArt workspace. Every account has a default project; generations target it unless project_id is passed to openart_video/openart_image. Only a project with canGenerate:true is a valid target.\n\nRequires SHARED_OPENART_REFRESH_TOKEN in the broker."
+  },
+  {
+    "name": "openart_project_create",
+    "description": "Create a new project in the current OpenArt workspace, then pass its returned id as project_id to openart_video/openart_image. Creating more than one project requires an active OpenArt subscription. Call openart_project_list first to avoid duplicates.\n\nRequires SHARED_OPENART_REFRESH_TOKEN in the broker."
+  },
+  {
+    "name": "higgsfield_image",
+    "description": "Generate an image via Higgsfield (MCP, OAuth) and display it inline in chat.\n\nText→image via the Higgsfield creative platform. Default model nano_banana_2 (Google, fast high-quality). Params: aspect_ratio (1:1 default; 16:9/9:16/etc), resolution (1k default / 2k / 4k), count (1-4). Subscription-credit provider (no per-call USD). Images are posted inline and archived to the gallery. Use higgsfield_models to discover other models.\n\nRequires SHARED_HIGGSFIELD_REFRESH_TOKEN in the broker (one-time OAuth sign-in)."
+  },
+  {
+    "name": "higgsfield_video",
+    "description": "Generate a video via Higgsfield (MCP, OAuth) — cinematic text→video — and store it in the Studio › Media gallery.\n\nDefault model cinematic_studio_3_0 (Higgsfield cinema-grade). Params: aspect_ratio ('9:16' for TikTok/Reels/Shorts, '16:9' landscape), resolution (480p / 720p default / 1080p / 4k). Subscription-credit provider (no per-call USD). Video generation takes ~60-180s. The finished MP4 lands in Studio › Media automatically. Use higgsfield_models to discover other video models.\n\nRequires SHARED_HIGGSFIELD_REFRESH_TOKEN in the broker AND R2 media storage configured."
+  },
+  {
+    "name": "higgsfield_models",
+    "description": "Discover Higgsfield generation models (image / video / audio / 3d) — returns model ids, names, and capabilities. Use before higgsfield_image/higgsfield_video to pick a non-default model."
+  },
+  {
+    "name": "voidai_gpt_image",
+    "description": "Generate or edit an image via VoidAI's direct API using OpenAI's gpt-image models (default gpt-image-2) and display it inline in chat.\n\noperation: \"generate\" (default, text→image) or \"edit\" (transform input_image per the prompt). edit REQUIRES input_image (an https URL or base64 data URL) and accepts an optional mask for inpainting.\n\nDirect API (OpenAI Images endpoints) — no browser or logged-in web session. gpt-image-2 has strong prompt adherence and legible text rendering but is slow (often 30-60s per image). Params: size (1024x1024 default, plus 1024x1536 / 1536x1024 / 512x512), model. For Gemini/Nano-Banana output use voidai_image instead. Images are posted inline (chat bubble + Discord).\n\nRequires VOIDAI_API_KEY in .env."
+  },
+  {
+    "name": "voidai_gemini_pro_image",
+    "description": "Generate or edit an image via VoidAI's direct API using Gemini 3 Pro (gemini-3-pro-image) — the higher-fidelity Gemini image model — and display it inline in chat.\n\noperation: \"generate\" (default, text→image) or \"edit\" (transform input_image per the prompt). edit REQUIRES input_image (an https URL or base64 data URL).\n\nDirect API — no browser or logged-in web session. Gemini Pro has stronger prompt adherence and finer detail than Nano-Banana (voidai_image / gemini-3.1-flash-image) but is slower; prefer it for hero art, fine detail, or 2K/4K output, and use voidai_image for fast/general images. Params: aspect_ratio (default \"1:1\"), resolution (STANDARD/2K/4K). Images are posted inline (chat bubble + Discord).\n\nRequires VOIDAI_API_KEY in .env."
+  },
+  {
+    "name": "voidai_nanobanana21_image",
+    "description": "Generate or edit an image via VoidAI's direct API using Nano-Banana 2.1 (gemini-nano-banana-2.1) and display it inline in chat.\n\noperation: \"generate\" (default, text→image) or \"edit\" (transform input_image per the prompt). edit REQUIRES input_image (an https URL or base64 data URL).\n\nDirect API — no browser or logged-in web session. This is a newer Gemini image model distinct from the default voidai_image (gemini-3.1-flash-image, \"Nano-Banana 2\") and from voidai_gemini_pro_image (gemini-3-pro-image) — use this one specifically when you want Nano-Banana 2.1. Params: aspect_ratio (default \"1:1\"), resolution (STANDARD/2K/4K). Images are posted inline (chat bubble + Discord).\n\nRequires VOIDAI_API_KEY in .env."
+  },
+  {
+    "name": "gpt_image_generate",
+    "description": "Generate an image from a text prompt via ChatGPT (GPT image). Proxies to the gpt_image MCP server. Requires a provisioned ChatGPT browser session."
+  },
+  {
+    "name": "gpt_image_edit",
+    "description": "Edit an existing image with a prompt via ChatGPT (GPT image). Proxies to the gpt_image MCP server. Requires a provisioned ChatGPT browser session."
+  },
+  {
+    "name": "grok_image_edit",
+    "description": "Edit an image using a natural-language prompt via Grok's direct image-edit endpoint (true image-to-image: your actual source image is sent, not a text description of it).\n\nUses the xAI DIRECT API (credentials from ~/.hermes/auth.json xai-oauth pool, or XAI_API_KEY) — NOT a browser session. Proxies to the grok-image-agent sidecar on port 7112, which mounts ~/.hermes read-only and runs no browser at all.\n\nFor the browser-session Grok instead, use grok_web_generate_image (grok.com via the logged-in X cookie jar). These are two separate backends; do not treat them as interchangeable.\n\nquality \"standard\" (default) = grok-imagine-image, \"hd\" = grok-imagine-image-quality (pro tier of Grok Imagine 1), \"v2\" = grok-imagine-image-2.0 (Grok Imagine 2 — a different model family, not a tier of the first)."
+  },
+  {
+    "name": "grok_image_compose",
+    "description": "Composite or blend multiple images guided by a prompt via Grok.\n\nUses the xAI DIRECT API (credentials from ~/.hermes/auth.json xai-oauth pool, or XAI_API_KEY) — NOT a browser session. Proxies to the grok-image-agent sidecar on port 7112, which mounts ~/.hermes read-only and runs no browser at all.\n\nFor the browser-session Grok instead, use grok_web_generate_image (grok.com via the logged-in X cookie jar). These are two separate backends; do not treat them as interchangeable.\n\nquality \"standard\" (default) = grok-imagine-image, \"hd\" = grok-imagine-image-quality (pro tier of Grok Imagine 1), \"v2\" = grok-imagine-image-2.0 (Grok Imagine 2 — a different model family, not a tier of the first)."
+  },
+  {
+    "name": "abacus_speech",
+    "description": "Synthesize speech (text-to-speech) using Abacus AI's audio models and return a playable .mp3/.wav URL.\n\nDefault model is gemini-2.5-flash-preview-tts (verified). Others: gpt-audio-mini, gemini-2.5-pro-preview-tts. (Note: not every id in the model list is invocable — e.g. openai_tts/elevenlabs are rejected by the API.) voice is model-specific (omit for default). Returns an absolute audio URL playable in a browser or Discord. Metered in Abacus compute points (returned as compute_points_used).\n\nRequires ABACUS_API_KEY in .env."
+  },
+  {
+    "name": "assign_task_to_agent",
+    "description": "Create a task and assign it to a specific agent; optionally execute it immediately."
+  },
+  {
+    "name": "autonomous_mode",
+    "description": "Start, stop, or check the autonomous Mission Control loop — it keeps pulling the next todo task off the board, runs each through the agent_task pipeline, and reports back when the board is empty or its budget is hit. Bounded by max tasks / time / failure-streak. Completed tasks are parked at \"review\"."
+  },
+  {
+    "name": "list_agents",
+    "description": "List all agents in the registry. Use to discover who you can message or delegate to."
+  },
+  {
+    "name": "spawn_agent",
+    "description": "Create a temporary specialized sub-agent. Honors cascade-depth, spawn budget, SPAWN_AGENTS_ENABLED. Prefer message_agent / assign_task_to_agent on existing agents first."
+  },
+  {
+    "name": "list_temp_agents",
+    "description": "List all currently active temporary (spawned) agents with their parent, depth, model, expiry. Use to see what is running before spawning more."
+  },
+  {
+    "name": "bash_run",
+    "description": "Run a shell command on the host. Returns stdout, stderr, exit code, duration. Output is byte-capped; some destructive patterns are hard-blocked. When called from an nclaw-cli session, this runs LOCALLY on the client machine, not the server."
+  },
+  {
+    "name": "secrets_list",
+    "description": "List the broker secrets you are scoped to — names and metadata only, never values. To use one, pass its name in the `secrets` argument of bash_run or run_skill_script; credential-aware tools resolve them for you automatically. You never see or handle the secret value. Optionally filter by service."
+  },
+  {
+    "name": "fs_read",
+    "description": "Read the contents of a file on the host. Output is byte-capped; truncated if too large. When called from an nclaw-cli session, this reads LOCALLY from the client machine, not the server."
+  },
+  {
+    "name": "fs_write",
+    "description": "Write to a file on the host. mode=overwrite (default), append, or create (fails if exists). Creates parent dirs. When called from an nclaw-cli session, this writes LOCALLY on the client machine, not the server."
+  },
+  {
+    "name": "fs_edit",
+    "description": "Replace an exact, unique substring in a file (must occur exactly once). Prefer this over fs_write for small changes to existing files. When called from an nclaw-cli session, this edits LOCALLY on the client machine, not the server."
+  },
+  {
+    "name": "fs_list",
+    "description": "List the contents of a directory. When called from an nclaw-cli session, this lists LOCALLY on the client machine, not the server."
+  },
+  {
+    "name": "glob",
+    "description": "Find files by glob pattern (e.g. 'src/**/*.ts'). When called from an nclaw-cli session, this searches LOCALLY on the client machine, not the server."
+  },
+  {
+    "name": "fs_search",
+    "description": "Recursively search for a regex/pattern across files (uses ripgrep when available, else grep -rn). When called from an nclaw-cli session, this searches LOCALLY on the client machine, not the server."
+  },
+  {
+    "name": "list_uploads",
+    "description": "List every file the user uploaded in this session (documents, images, audio, video, or other) — id, name, type, size, on-disk path, and any processing already done (parsed/transcribed/described). Use get_upload to open one, analyze_image to look at a picture, or get_attachment_parsed for a pre-parsed document."
+  },
+  {
+    "name": "get_upload",
+    "description": "Get one uploaded file by its id (from list_uploads). Returns its on-disk path inside your workspace plus metadata — read it with fs_read or bash_run. Large/binary files are returned by path only (never inlined)."
+  },
+  {
+    "name": "analyze_image",
+    "description": "Look at an uploaded image and describe it. Pass an image upload id from list_uploads and an optional question to focus on. Returns a text description from the vision model and caches it on the upload."
+  },
+  {
+    "name": "discord_register_bot",
+    "description": "Register a new Discord bot. Creates a row in discord_bots which the bot manager picks up within 30s and connects to the Discord gateway. The user must have already created the bot in the Discord Developer Portal and copied its token. Returns the bot id; pair with discord_add_channel_route to scope which agent handles which channel."
+  },
+  {
+    "name": "discord_add_channel_route",
+    "description": "Map a Discord channel id to a NeuroClaw agent for a specific bot. When a user @-mentions the bot in that channel, the named agent handles the message. Without a route, mentions fall back to the bot's default_agent. Channel ids are 18-19 digit Discord snowflakes (right-click channel → Copy ID with Developer Mode enabled)."
+  },
+  {
+    "name": "discord_list_bots",
+    "description": "List all Discord bots configured in NeuroClaw, with their connection status and channel routes. Token values are masked."
+  },
+  {
+    "name": "discord_remove_bot",
+    "description": "Permanently delete a Discord bot configuration (and all its channel routes). The bot disconnects from the Discord gateway within 30 seconds. Use disable=true on PATCH instead if you just want to pause it temporarily."
+  },
+  {
+    "name": "discord_list_guilds",
+    "description": "List the Discord servers (guilds) a bot is currently a member of, including which ones have auto-reply enabled. Useful for telling the user what their options are before calling discord_set_auto_reply_guilds. Returns an error if the bot is not currently connected to the Discord gateway."
+  },
+  {
+    "name": "discord_react",
+    "description": "Add an emoji reaction to a Discord message. Use to acknowledge, agree, react playfully, etc., without sending a full reply. Pass either message_id (specific message to react to) OR last_user_message=true (the most recent non-bot message in the channel). Emoji can be unicode (\"👍\" \"🔥\" \"❤️\") or a custom guild emoji as <:name:id>."
+  },
+  {
+    "name": "discord_set_auto_reply_guilds",
+    "description": "Configure which Discord servers a bot replies in WITHOUT requiring an @mention. Pass an array of guild ids — only those guilds get auto-reply, all others still require @mention. Pass an empty array to disable auto-reply everywhere. Useful for private \"agent servers\" where it's just the user and the bot. Use discord_list_guilds first to see what guilds the bot is in."
+  },
+  {
+    "name": "discord_list_guild_channels",
+    "description": "Read a Discord server's channel structure — categories, their channels, and any uncategorized channels, all with ids and positions. ALWAYS call this before reorganizing so you move real channel ids rather than guessing. Requires the bot to be in the guild with Manage Channels (or Administrator)."
+  },
+  {
+    "name": "discord_create_category",
+    "description": "Create a category (channel group) in a Discord server. Returns the new category id — feed it into discord_move_channels as parent_id. Emoji in the name are fine and render correctly."
+  },
+  {
+    "name": "discord_move_channels",
+    "description": "Move one or more channels into categories (or out to the top level with parent_id=null). Pass the WHOLE batch in a single call: Discord rejects bulk reparenting (error 40009 — \"only one channel can have a parent_id modified at a time\"), so this tool issues the moves one at a time internally with rate-limit spacing. Existing per-channel permission overwrites are preserved — the tool never syncs permissions to the new category, so a private channel stays private. Individual failures do not abort the batch; check the per-channel results."
+  },
+  {
+    "name": "discord_delete_empty_category",
+    "description": "Retire an EMPTY category left behind by a reorganize. Deliberately restricted: it refuses anything that is not a category, and refuses categories that still contain channels (move them out first). Deleting a content-bearing channel destroys its message history irreversibly and is not supported by this tool."
+  },
+  {
+    "name": "audio_list_voices",
+    "description": "List available TTS voices. VoidAI returns the standard six (alloy/echo/fable/onyx/nova/shimmer). ElevenLabs returns the user's entire voice library (premade + cloned) when ELEVENLABS_API_KEY is set; empty otherwise. Pair with audio_configure_agent to save a choice."
+  },
+  {
+    "name": "audio_status",
+    "description": "Inspect current voice configuration. With no args, returns every agent that has TTS enabled plus the voice toggle status for each Discord bot. With agent=<name|id>, returns just that agent's voice fields."
+  },
+  {
+    "name": "audio_configure_agent",
+    "description": "Set an agent's TTS configuration. Use this AFTER audio_list_voices so you can pass a real voice id. Pass enabled=false to turn voice off (provider/voice are ignored). When enabling for the first time, you can pass provider+voice in one call. Voice=\"\" clears the voice and falls back to env defaults."
+  },
+  {
+    "name": "audio_configure_discord_bot",
+    "description": "Flip a Discord bot's voice_enabled toggle. When ON, the bot attaches a synthesized .mp3 to every reply where the responding agent has TTS enabled. When OFF, replies stay text-only (transcription of inbound voice notes still works either way). Pair with audio_configure_agent to enable per-agent voice."
+  },
+  {
+    "name": "discord_set_user_voice",
+    "description": "Per-user voice override for a Discord bot. Call this when the user explicitly asks you to stop (or start) sending .mp3 audio attachments. Pass enabled=false to mute audio replies for THIS user only — bot-wide and agent-wide voice toggles stay untouched and other users are unaffected. The bot reads this preference on every reply, so the change takes effect on the very next message (and the current one if the agent calls this mid-turn). Read bot_id and user_id (the Discord author id) from your Discord context block."
+  },
+  {
+    "name": "find_projects",
+    "description": "List, search, or fetch projects. Use project_id to get a single project (full record). Otherwise returns a paginated list, optionally filtered by query (case-insensitive on title + description). archived projects are hidden by default."
+  },
+  {
+    "name": "manage_project",
+    "description": "Create, update, or delete a project. action=\"delete\" archives by default — pass hard=true to permanently remove (tasks reassigned to the default NeuroClaw project, which itself cannot be hard-deleted)."
+  },
+  {
+    "name": "find_tasks",
+    "description": "List, search, or fetch tasks. Use task_id for a single task. Otherwise returns paginated/filtered list. filter_by=\"status\"|\"project\"|\"assignee\"|\"parent\" with filter_value. project_id can be combined with filter_by=status to get one project's todo tasks. include_closed defaults to true."
+  },
+  {
+    "name": "manage_task",
+    "description": "Create, update, or delete a task. assignee is free text — agent names, \"User\", \"AI IDE Agent\", anything. priority_level is \"low\"|\"medium\"|\"high\"|\"critical\". sources/code_examples are JSON arrays for RAG attachment. action=\"delete\" archives by default; hard=true permanently removes."
+  },
+  {
+    "name": "claim_next_task",
+    "description": "Claim the next available task from the board for yourself: atomically pulls the highest-priority unclaimed (or already-yours) \"todo\" task, marks it \"doing\", and assigns it to you. Optional project_id / feature filters. Returns the task to work on, or {claimed:false} if the board is empty. When you finish, set the task to \"review\" via manage_task so it goes through review."
+  },
+  {
+    "name": "list_skills",
+    "description": "Search the skill library (project-local, user-global, skill packs, plugins, marketplaces). ALWAYS pass `query` — there are thousands of skills and an unfiltered listing is truncated to the first page. Returns name, description, triggers and the scripts each skill exposes; feed `scripts[0]` straight into run_skill_script. e.g. list_skills({query:\"novel sanctuary\"})."
+  },
+  {
+    "name": "run_skill_script",
+    "description": "Execute a script bundled with a skill (under that skill's scripts/<file> folder). Interpreter is chosen by extension: .py → python3, .sh → bash, .js/.mjs/.cjs → node, .ts → tsx, otherwise the file itself (must be +x with a shebang). Stdin and timeout are capped. Sensitive env vars (API keys, tokens) are scrubbed before spawn. Use list_skills to discover what's available; use manage_skill_script to author new project-local scripts. Requires exec_enabled on the calling agent."
+  },
+  {
+    "name": "manage_skill",
+    "description": "Create, update, or delete a skill end-to-end. action=\"create\" requires name + body; description, triggers, tools, and scripts are optional. The skill is written to .claude/skills/<name>/SKILL.md (project-local) and is immediately available to every agent. Bundle scripts on create with scripts: [{filename, content}]. action=\"update\" replaces only the fields you pass. action=\"delete\" removes the entire folder. User-global skills (~/.claude/skills/) are read-only — only project skills can be edited or deleted. Requires exec_enabled on the calling agent."
+  },
+  {
+    "name": "manage_skill_script",
+    "description": "Add, update, or delete a single script inside an existing skill's scripts/ folder. action=\"create\" and \"update\" both call writeSkillScript (which overwrites if present) — the SKILL.md frontmatter's scripts: [...] list is updated automatically so the new file appears in every agent's prompt. Filename must be a single segment (no slashes), e.g. \"extract.py\". Requires exec_enabled on the calling agent."
+  },
+  {
+    "name": "web_search",
+    "description": "Search the live web via the NeuroClaw SearXNG metasearch instance (aggregates Google, Bing, Brave, DuckDuckGo, Wikipedia, arXiv, GitHub, and more). Returns result list with {title, url, snippet, engine} plus instant answers when available. Use category=\"general\" (default) for everything including programming/dev queries, \"science\" for academic papers, \"news\" with time_range=\"day\" for current events. category=\"it\" is retired and auto-routes to general. If the response carries `quality_warning: true`, the results are weak (single-engine and/or low query-term coverage) — treat with suspicion and consider escalating to perplexity_search or browserless_fetch on a known source. To read the full rendered content of a specific URL, use browserless_fetch instead."
+  },
+  {
+    "name": "browserless_fetch",
+    "description": "Render a web page through a hosted Chromium (Browserless) and return the post-JS HTML. Use this — NOT web_search — when you need the actual rendered page content, article text, or a screenshot of a specific URL. Works for SPAs. Set include_main_text=true for article extraction via @mozilla/readability. Set include_screenshot=true for a base64 JPEG of the full page. NOTE: some sites (Cloudflare-protected wikis, aggressive bot-walls) block datacenter IPs and return a challenge/near-empty page — if the result looks like \"Just a moment\" or is suspiciously tiny, fall back to web_search snippets or perplexity_search for the data."
+  },
+  {
+    "name": "browserless_screenshot",
+    "description": "Capture a screenshot of any URL using hosted Chromium (Browserless). Returns {base64, bytes, mime} — feed base64 to a vision model or save it. Use this to visually inspect a page, verify UI state, or archive a web page as an image. Defaults to full-page PNG; pass full_page=false for viewport only, format=\"jpeg\" for smaller files."
+  },
+  {
+    "name": "browserless_pdf",
+    "description": "Render any URL to a PDF using hosted Chromium (Browserless). Returns {base64, bytes, mime:\"application/pdf\"}. Use for archiving articles, generating printable reports from web pages, or saving dashboards as PDFs. Defaults to A4 portrait with backgrounds."
+  },
+  {
+    "name": "browserless_run_js",
+    "description": "Run an arbitrary async Puppeteer script against a loaded page via Browserless. The page is navigated to `url` (waitUntil domcontentloaded), then `script` runs with `page` and `context` in scope. For content that loads late, `await page.waitForSelector(...)` inside your script. Use `await page.$eval(selector, el => el.innerText)` to extract DOM data, `return ...` to return JSON. Use when browserless_fetch + readability is not enough for complex site-specific scraping."
+  },
+  {
+    "name": "schedule_job",
+    "description": "Create a scheduled automation job. Supports: agent_message (run an agent on a cron), outbound_webhook (POST to a URL), shell_command (run a shell command), n8n_workflow (trigger an n8n workflow), kestra_flow (trigger a Kestra flow). Logs to Hive Mind."
+  },
+  {
+    "name": "list_jobs",
+    "description": "List all scheduled automation jobs, optionally filtered by type or enabled status."
+  },
+  {
+    "name": "update_job",
+    "description": "Update fields on an existing scheduled job. Changes take effect immediately (scheduler is resynced)."
+  },
+  {
+    "name": "delete_job",
+    "description": "Delete a scheduled automation job. The job is immediately unregistered from the scheduler."
+  },
+  {
+    "name": "get_job_runs",
+    "description": "Retrieve run history for a specific automation job, including output, status, and duration."
+  },
+  {
+    "name": "get_recent_errors",
+    "description": "Get recent errors and warnings from NeuroClaw analytics. Returns up to 100 events."
+  },
+  {
+    "name": "get_downtime_windows",
+    "description": "Get detected downtime windows (heartbeat gaps, error spikes, discord offline, provider failures)."
+  },
+  {
+    "name": "search_log_lines",
+    "description": "Search log lines by substring. Returns matching lines from logs/neuroclaw.log."
+  },
+  {
+    "name": "get_error_timeline",
+    "description": "Get hourly error counts for the past N hours."
+  },
+  {
+    "name": "run_workflow",
+    "description": "Run a named YAML workflow. Returns the final run status and per-node outputs. If status is \"paused\", the workflow is awaiting approval — check run_id and action_required for resume instructions."
+  },
+  {
+    "name": "list_workflows",
+    "description": "List all available YAML workflows with their names and descriptions."
+  },
+  {
+    "name": "create_n8n_workflow",
+    "description": "Create and activate a new n8n workflow from a JSON definition. Returns the created workflow id. Use list_n8n_workflows first to avoid duplicates."
+  },
+  {
+    "name": "list_n8n_workflows",
+    "description": "List all workflows in n8n — returns id, name, active status. Use before creating to avoid duplicates."
+  },
+  {
+    "name": "get_n8n_workflow",
+    "description": "Get the full JSON definition of an n8n workflow by id. Useful for inspecting or modifying an existing workflow."
+  },
+  {
+    "name": "run_subtask",
+    "description": "Spawn a sub-agent for a discrete, independent task. CALL THIS in parallel (multiple times per turn) when your task has independent components across different domains. Sub-agents return structured output (JSON, diffs, summaries) — not prose. Only the primary agent may call this; sub-agents cannot spawn further sub-agents. NEVER use this for SSH/remote-host work, even with agent_name set to a real ssh_enabled specialist — sub-agents spawn at a depth where ssh_run is hard-blocked regardless of persona, so the credential-holding agent's own permissions never carry over; use assign_task_to_agent or message_agent to that agent directly instead. AUTO-CONTINUATION: when the sub-agent(s) finish you are brought back automatically with the results (unless notify_policy is \"never\") — so end your turn telling the user you will report back, and never ask them to reply or check in to get the result."
+  },
+  {
+    "name": "get_subtask_result",
+    "description": "Retrieve the output of a previously spawned run_subtask call. You normally do NOT need to call this — when a sub-agent finishes you are brought back automatically with its result. Use this only to check a specific taskId on a later turn (never poll in a loop). Returns status: running | done | failed. If you have lost the taskId (e.g. after a restart), call list_my_subtasks first to recover it."
+  },
+  {
+    "name": "list_my_subtasks",
+    "description": "List background subtasks spawned by run_subtask in this session. Use this when you have lost a task ID across turns or after a restart — it returns the taskId needed for get_subtask_result."
+  },
+  {
+    "name": "get_attachment",
+    "description": "Retrieve a document the user uploaded in this chat session. Returns base64 + disk_path (if available). For SMALL files: forward base64 to mcp__docuflow__parse_document_base64. For LARGE files (>= 1 MB): use bash_run to POST the disk_path directly to the docuflow REST API — do NOT use base64 for large files as it will be truncated. Do NOT echo the raw base64 back to the user."
+  },
+  {
+    "name": "list_attachments",
+    "description": "List all documents the user has uploaded in the current chat session (descriptors only — no base64). Call this FIRST whenever an attachment lookup fails or you are unsure of an attachment_id — never guess or retype an id from memory."
+  },
+  {
+    "name": "get_attachment_parsed",
+    "description": "Retrieve pre-parsed text from a document the user uploaded. Returns the extracted title, markdown body, and stats from the docuflow parse — no base64 involved. Only works for documents marked \"✓ pre-parsed\" in the system context block. If the document was not pre-parsed (docuflow was unreachable at upload time), use get_attachment instead."
+  },
+  {
+    "name": "search_document",
+    "description": "Semantic search over a LARGE pre-parsed uploaded document — returns only the passages most relevant to your query instead of the whole markdown. Use this for documents flagged \"use search_document\" in the context block (too big to inline). For small docs, get_attachment_parsed (full markdown) is fine. Returns { ok, id, name, hits: [{ chunkIndex, content, score }] }."
+  },
+  {
+    "name": "notebook_create",
+    "description": "Create a named notebook (a collection of documents you can query together, like NotebookLM). Returns { ok, notebook }."
+  },
+  {
+    "name": "notebook_list",
+    "description": "List all notebooks with their source counts. Returns { ok, notebooks } — each carries a short `handle` (e.g. \"@b0001rs\"); pass that to notebook_use / notebook_ask instead of retyping the UUID."
+  },
+  {
+    "name": "notebook_use",
+    "description": "Set the active notebook for this conversation so later notebook tools can omit notebook_id. Returns { ok, notebook }."
+  },
+  {
+    "name": "notebook_update",
+    "description": "Update a notebook title and/or description. Returns { ok, notebook }."
+  },
+  {
+    "name": "notebook_delete",
+    "description": "Permanently delete a notebook and its source list. Any attachment that is no longer referenced by another notebook will also have its indexed chunks removed. Returns { ok, notebook_id }."
+  },
+  {
+    "name": "notebook_status",
+    "description": "Show the active notebook for this conversation. Returns { ok, active }."
+  },
+  {
+    "name": "library_add",
+    "description": "Store a document PERMANENTLY in the Library from a URL or an uploaded attachment_id. The raw file is kept in Supabase storage and its full text is parsed via DocuFlow. Unlike notebooks, nothing is chunked or embedded, and the document never expires. Returns { ok, document }."
+  },
+  {
+    "name": "library_list",
+    "description": "List documents stored in the Library (permanent document storage). Returns { ok, documents, count } with handle, id, title, filename, size, tags and char_count for each. Pass the short `handle` (e.g. \"@d0003qi\") to library_get_text / library_search rather than retyping the UUID — it is 8 characters and any slip fails safe."
+  },
+  {
+    "name": "library_get_text",
+    "description": "Read VERBATIM text from a stored Library document — the literal words, not a summary. Use this when 100% accuracy matters (quoting, homework, citations). Always ranged: pass section (\"Chapter 7\"), page_start/page_end, or char_offset/char_limit. Text is served from the cached parse, or re-parsed from the raw file if needed — both are exact. Returns { ok, text, source, range, truncated, next_cursor, total_chars }. For a synthesized cross-document answer use notebook_ask instead."
+  },
+  {
+    "name": "library_search",
+    "description": "Find literal text across stored Library documents (keyword/substring search, NOT semantic). Returns match locations with surrounding context so you can then pull the exact span with library_get_text. Returns { ok, matches, count }."
+  },
+  {
+    "name": "library_update",
+    "description": "Update a Library document title and/or tags. Returns { ok, document }."
+  },
+  {
+    "name": "library_delete",
+    "description": "Delete a Library document. Soft by default (recoverable — the raw file is kept); pass hard:true only on explicit operator instruction to permanently purge the row and the stored file. Returns { ok, deleted, hard }."
+  },
+  {
+    "name": "notebook_add_source",
+    "description": "Add a source to a notebook — an uploaded attachment_id OR an https document URL (PDF/DOCX/HTML/MD/TXT). It is parsed + embedded once. Sync mode returns { ok, source, embedded }; when async ingestion is enabled or force_async is true it returns { ok, job_id, status:\"pending\" } — poll notebook_ingest_status."
+  },
+  {
+    "name": "notebook_source_list",
+    "description": "List the sources in a notebook. Returns { ok, sources }."
+  },
+  {
+    "name": "notebook_delete_source",
+    "description": "Remove a source from a notebook. If the attachment is no longer referenced by any notebook, its indexed chunks are also deleted. Returns { ok, notebook_id, attachment_id }."
+  },
+  {
+    "name": "notebook_ask",
+    "description": "Ask a question answered with RAG across ALL documents in a notebook, with citations. Returns { ok, answer, citations, retrieved_chunks }."
+  },
+  {
+    "name": "notebook_get_source_text",
+    "description": "Retrieve verbatim text from a document that is already a source in a notebook. PREFER library_get_text for verbatim reading — the Library is the permanent storage layer and does not require a notebook to exist. Use this tool only when the document is a notebook source and you want it in that context. Always ranged — provide section/page or char_offset/char_limit. Returns { ok, text, tier, fidelity, range, truncated, total_chars }."
+  },
+  {
+    "name": "notebook_garbage_collect",
+    "description": "Remove doc_chunks rows that are not referenced by any notebook source. Useful for cleaning up leftovers from source removals or failed ingests. Returns { ok, scanned, deleted, errors, attachment_ids }."
+  },
+  {
+    "name": "notebook_ingest_status",
+    "description": "Poll the status of an async notebook_add_source ingestion job (only when async ingestion is enabled). Returns { ok, job } with status/progress/error/attachment_id."
+  },
+  {
+    "name": "notebook_eval_create_set",
+    "description": "Create an evaluation question set for a notebook. Returns { ok, eval_set }."
+  },
+  {
+    "name": "notebook_eval_list_sets",
+    "description": "List eval sets. Returns { ok, eval_sets }."
+  },
+  {
+    "name": "notebook_eval_add_question",
+    "description": "Add a question to an eval set. Returns { ok, question }."
+  },
+  {
+    "name": "notebook_eval_list_questions",
+    "description": "List questions in an eval set. Returns { ok, questions }."
+  },
+  {
+    "name": "notebook_eval_run",
+    "description": "Run retrieval evaluation for an eval set. Returns { ok, run_id, recall_at_5, mrr, mean_score, total_questions, report }."
+  },
+  {
+    "name": "notebook_eval_get_run",
+    "description": "Get a single eval run report. Returns { ok, run_id, recall_at_5, mrr, mean_score, total_questions, report }."
+  },
+  {
+    "name": "notebook_eval_list_runs",
+    "description": "List eval runs for a set. Returns { ok, runs }."
+  },
+  {
+    "name": "notebooklm_create",
+    "description": "Alias of notebook_create."
+  },
+  {
+    "name": "notebooklm_list",
+    "description": "Alias of notebook_list."
+  },
+  {
+    "name": "notebooklm_use",
+    "description": "Alias of notebook_use."
+  },
+  {
+    "name": "notebooklm_update",
+    "description": "Alias of notebook_update."
+  },
+  {
+    "name": "notebooklm_delete",
+    "description": "Alias of notebook_delete."
+  },
+  {
+    "name": "notebooklm_status",
+    "description": "Alias of notebook_status."
+  },
+  {
+    "name": "notebooklm_source_add",
+    "description": "Alias of notebook_add_source."
+  },
+  {
+    "name": "notebooklm_source_list",
+    "description": "Alias of notebook_source_list."
+  },
+  {
+    "name": "notebooklm_source_delete",
+    "description": "Alias of notebook_delete_source."
+  },
+  {
+    "name": "notebooklm_ask",
+    "description": "Alias of notebook_ask."
+  },
+  {
+    "name": "notebooklm_garbage_collect",
+    "description": "Alias of notebook_garbage_collect."
+  },
+  {
+    "name": "nb_create",
+    "description": "Alias of notebook_create."
+  },
+  {
+    "name": "nb_list",
+    "description": "Alias of notebook_list."
+  },
+  {
+    "name": "nb_use",
+    "description": "Alias of notebook_use."
+  },
+  {
+    "name": "nb_update",
+    "description": "Alias of notebook_update."
+  },
+  {
+    "name": "nb_delete",
+    "description": "Alias of notebook_delete."
+  },
+  {
+    "name": "nb_status",
+    "description": "Alias of notebook_status."
+  },
+  {
+    "name": "nb_add_source",
+    "description": "Alias of notebook_add_source."
+  },
+  {
+    "name": "nb_source_list",
+    "description": "Alias of notebook_source_list."
+  },
+  {
+    "name": "nb_delete_source",
+    "description": "Alias of notebook_delete_source."
+  },
+  {
+    "name": "nb_ask",
+    "description": "Alias of notebook_ask."
+  },
+  {
+    "name": "nb_garbage_collect",
+    "description": "Alias of notebook_garbage_collect."
+  },
+  {
+    "name": "codingenv_list_projects",
+    "description": "List all Forge sandbox projects across every team you belong to. Returns { ok, projects }."
+  },
+  {
+    "name": "codingenv_list_runtimes",
+    "description": "List available Forge runtime images (e.g. node:22, python:3.12, bun, ubuntu). Returns { ok, runtimes }."
+  },
+  {
+    "name": "codingenv_create_project",
+    "description": "Create a new isolated Forge sandbox project (directory + git init + starter template for the chosen runtime). Returns { ok, project }. Call codingenv_container_start next to run it."
+  },
+  {
+    "name": "codingenv_get_project",
+    "description": "Get details of one Forge sandbox project by id. Returns { ok, project }."
+  },
+  {
+    "name": "codingenv_delete_project",
+    "description": "Permanently delete a Forge sandbox project: stops+removes its container, kills terminal sessions, deletes the workspace from disk. Irreversible. Returns { ok }."
+  },
+  {
+    "name": "codingenv_container_start",
+    "description": "Start (or resume) the Docker container for a Forge project. Required before codingenv_exec. Returns { ok, container: { container_port, preview_url, status } } — preview_url is a public wildcard-subdomain URL agents can share to show off what they built."
+  },
+  {
+    "name": "codingenv_container_stop",
+    "description": "Stop a Forge project container (workspace data is preserved, restart anytime with codingenv_container_start). Returns { ok }."
+  },
+  {
+    "name": "codingenv_container_status",
+    "description": "Check whether a Forge project container exists and its current status. Returns { ok, status: { exists, status } }."
+  },
+  {
+    "name": "codingenv_container_health",
+    "description": "Live TCP readiness probe for a Forge project's dev server — distinct from codingenv_container_status, which only reports Docker's \"running\" state. A container can report \"running\" for 10-60s+ before npm/bundle install finishes and the dev server actually binds its port. Poll this after codingenv_container_start instead of guessing with a sleep; preview_url isn't safe to share until ready:true. Returns { ok, health: { ready, internal_port?, preview_url?, detail? } }."
+  },
+  {
+    "name": "codingenv_exec",
+    "description": "Run a shell command inside a Forge project's Docker container (isolated from the NeuroClaw host). Container must be running — call codingenv_container_start first, or this returns a clear error. Blocks until the command finishes or timeout elapses (default 30s, max 600s). For anything that might run longer (npm install, a build, a full test suite), pass background:true instead — it returns a job_id immediately (202) and never blocks this call; poll it with codingenv_exec_job_status. Returns { ok, result: { stdout, stderr, exit_code } } (sync) or { ok, job: { job_id, status } } (background)."
+  },
+  {
+    "name": "codingenv_exec_job_status",
+    "description": "Poll a background Forge exec job started via codingenv_exec with background:true. Returns { ok, job: { job_id, status: \"running\"|\"done\"|\"error\", stdout?, stderr?, exit_code?, error? } }."
+  },
+  {
+    "name": "codingenv_files_tree",
+    "description": "List the file tree of a Forge project (recursive; hidden/build dirs excluded from the listing but still readable by exact path). Returns { ok, tree }."
+  },
+  {
+    "name": "codingenv_file_read",
+    "description": "Read a file from a Forge project by path. Use encoding:\"base64\" for binary files (UTF-8 read on a binary file returns a clear error telling you to retry with base64). Returns { ok, content }."
+  },
+  {
+    "name": "codingenv_file_write",
+    "description": "Write (create or overwrite) a single file in a Forge project. Parent directories are auto-created. Use encoding:\"base64\" to write binary files. Returns { ok, path }."
+  },
+  {
+    "name": "codingenv_files_bulk_write",
+    "description": "Write many files to a Forge project in one call — e.g. seeding a whole generated project. Each file is applied independently; one bad path does not abort the rest. Returns { ok, results: [{path, status, detail?}] }."
+  },
+  {
+    "name": "codingenv_file_move",
+    "description": "Rename or move a file/folder within a Forge project. Returns { ok }."
+  },
+  {
+    "name": "codingenv_file_delete",
+    "description": "Delete a file or directory (recursive) from a Forge project. Returns { ok, deleted }."
+  },
+  {
+    "name": "ssh_list_machines",
+    "description": "List the registered remote machines you can reach with ssh_run/ssh_upload/ssh_download (Connect → Machines tab). Call this FIRST — before ever hand-rolling a raw `ssh`/`scp` command via bash_run — to discover what's actually available and its name to reference. No secrets are returned, just name/host/tags/sensitivity. Returns { ok, machines: [{ name, host, port, username, sensitivity, tags, disabled }] }, filtered to machines you are allow-listed on."
+  },
+  {
+    "name": "ssh_run",
+    "description": "Run a shell command on a registered remote machine over SSH. The machine (host, user, and its broker-stored key/password) is configured in the Connect → Machines tab; you reference it by name. Credentials are resolved server-side via the broker — you never see the key. Returns { ok, machine, exitCode, stdout, stderr }."
+  },
+  {
+    "name": "ssh_upload",
+    "description": "Upload a local file to a registered remote machine over SFTP. Reference the machine by its name from the Connect → Machines tab. Returns { ok, machine, error? }."
+  },
+  {
+    "name": "ssh_download",
+    "description": "Download a remote file from a registered machine over SFTP to a local path. Reference the machine by its name from the Connect → Machines tab. Returns { ok, machine, error? }."
+  },
+  {
+    "name": "send_document",
+    "description": "Send a file from disk to the user as a downloadable attachment in dashboard chat and on Discord.\nThe file must already exist on disk — use fs_write to create it first if needed.\nSupports any file type: DOCX, PDF, CSV, XLSX, markdown, JSON, txt, images, zip, etc.\nMax size 25 MB. Returns an error string if the file is missing, too large, or not a regular file.\n\nThis is the ONLY way to deliver a file to the user as a real downloadable attachment.\nIf the user asks for a document/report/worksheet as a file, build it on disk then send it\nwith this tool — never claim a file was delivered without calling it."
+  },
+  {
+    "name": "respond",
+    "description": "Send your completed response back to NeuroClaw. ALWAYS call this as your final action each turn — pass your full answer as `content`. NeuroClaw will relay it to Discord and any waiting callers."
+  },
+  {
+    "name": "generate_carbone_document",
+    "description": "Generate a structured document (PDF, DOCX, XLSX, ODT, ODS) by compiling dynamic data into an Office template (HTML or local path) using Carbone.io."
+  },
+  {
+    "name": "mcp__crawl4ai__crawl_page",
+    "description": "[crawl4ai] Fetch a single URL and return clean LLM-ready content."
+  },
+  {
+    "name": "mcp__crawl4ai__deep_crawl",
+    "description": "[crawl4ai] BFS multi-page crawl starting from a root URL.\n\nCrawls up to `max_pages` pages (capped at CRAWL4AI_DEEP_MAX_PAGES env var)\nup to `max_depth` link-hops from the start URL."
+  },
+  {
+    "name": "mcp__crawl4ai__extract_structured",
+    "description": "[crawl4ai] Extract structured data from a page using LLM-driven schema extraction."
+  },
+  {
+    "name": "mcp__docuflow__parse_document_url",
+    "description": "[docuflow] Parse any supported document from a URL into structured Markdown and RAG-ready chunks.\n    Supported: PDF, EPUB, DOCX, TXT, MD, HTML. Format auto-detected from extension."
+  },
+  {
+    "name": "mcp__docuflow__extract_text_url",
+    "description": "[docuflow] Fast raw text extraction — no structure detection, no chunking."
+  },
+  {
+    "name": "mcp__docuflow__get_chunks_jsonl",
+    "description": "[docuflow] Parse a document from URL and return chunks as JSONL — one JSON object per line."
+  },
+  {
+    "name": "mcp__docuflow__parse_document_path",
+    "description": "[docuflow] Parse a document from a local filesystem path into structured Markdown and RAG-ready chunks.\n    POSTs the file directly to the REST API — no base64 encoding, no truncation risk.\n    Use this instead of parse_document_base64 for large local files.\n    Supported: PDF, EPUB, DOCX, TXT, MD, HTML. Format auto-detected from file extension."
+  },
+  {
+    "name": "mcp__docuflow__extract_text_path",
+    "description": "[docuflow] Fast raw text extraction from a local filesystem path — no structure detection, no chunking.\n    POSTs the file directly to the REST API. Use for large files where you only need raw text."
+  },
+  {
+    "name": "mcp__docuflow__parse_document_base64",
+    "description": "[docuflow] Parse any supported document from base64-encoded bytes.\n    NOTE: Only suitable for small files. Large files will be truncated in transit.\n    Prefer parse_document_path for local files or parse_document_url for hosted files."
+  },
+  {
+    "name": "mcp__docuflow__parse_pdf_url",
+    "description": "[docuflow] [Alias] Parse a PDF from a URL. Use parse_document_url for all formats."
+  },
+  {
+    "name": "mcp__docuflow__parse_pdf_base64",
+    "description": "[docuflow] [Alias] Parse a PDF from base64. Use parse_document_base64 for all formats."
+  },
+  {
+    "name": "mcp__browser_agent__browser_open",
+    "description": "[browser_agent] Navigate to a URL and return a compact interactive snapshot.\nElement refs (@e1, @e2 …) can be passed to browser_click or browser_fill.\nUse a unique session name to isolate parallel browsing."
+  },
+  {
+    "name": "mcp__browser_agent__browser_go_back",
+    "description": "[browser_agent] Navigate back in browser history and return the updated snapshot."
+  },
+  {
+    "name": "mcp__browser_agent__browser_snapshot",
+    "description": "[browser_agent] Get the current page state as a structured snapshot with element refs.\ninteractive_only=True (default) returns only clickable/fillable elements —\nuse False to also append full page text."
+  },
+  {
+    "name": "mcp__browser_agent__browser_get",
+    "description": "[browser_agent] Get a specific piece of page information.\nwhat: text | title | url | html"
+  },
+  {
+    "name": "mcp__browser_agent__browser_screenshot",
+    "description": "[browser_agent] Take a screenshot of the current page and return it as a base64 PNG.\nUseful when the agent needs visual confirmation of page state."
+  },
+  {
+    "name": "mcp__browser_agent__browser_click",
+    "description": "[browser_agent] Click an element by its ref (@e1, @e2 …) from a snapshot.\nReturns the updated page snapshot after the click."
+  },
+  {
+    "name": "mcp__browser_agent__browser_fill",
+    "description": "[browser_agent] Fill an input field by its ref (@e1, @e2 …) with a value.\nClears any existing value before typing. Returns the updated snapshot."
+  },
+  {
+    "name": "mcp__browser_agent__browser_type",
+    "description": "[browser_agent] Type text at the current cursor position (no element targeting).\nUseful after clicking into a field. Returns the updated snapshot."
+  },
+  {
+    "name": "mcp__browser_agent__browser_scroll",
+    "description": "[browser_agent] Scroll the page. direction: up | down | left | right. amount: scroll steps.\nReturns the updated snapshot (new elements may appear after scrolling)."
+  },
+  {
+    "name": "mcp__browser_agent__browser_wait",
+    "description": "[browser_agent] Wait for a condition before continuing.\ncondition: selector | text | url | timeout\nvalue: CSS selector / text string / URL pattern / seconds to wait."
+  },
+  {
+    "name": "mcp__browser_agent__browser_import_cookies",
+    "description": "[browser_agent] Import cookies into a browser session for ANY site — including httpOnly\nsession/auth cookies that JS-based methods (document.cookie via browser_eval)\ncannot read or set, since those are stripped from page JS by design.\n\nThis uses Playwright's context-level add_cookies(), which operates below the\npage sandbox at the same level as a real browser's cookie jar — the correct\nway to inject a logged-in session, unlike a JS injection trick.\n\n`cookies_json` accepts either shape as a JSON string:\n  - A Cookie-Editor export: a plain JSON array of cookie objects.\n  - A Playwright storage_state.json: {\"cookies\": [...], \"origins\": [...]}.\n    If \"origins\" entries carry localStorage and `url` is given, matching\n    localStorage is also restored after navigation (best-effort — only for\n    the origin actually navigated to).\n\nTypical flow: export cookies from your real logged-in browser (Cookie-Editor\nextension, or the AI Cookie Sync extension's storage_state.json), read the\nfile, pass its contents as `cookies_json` here, then call browser_open (or\npass `url` to navigate immediately) to continue as that logged-in session."
+  },
+  {
+    "name": "mcp__browser_agent__browser_export_cookies",
+    "description": "[browser_agent] Export the current session's cookies as Playwright storage_state JSON.\nUseful to verify an import actually authenticated (check for the site's\nreal session-cookie name/value), or to save a session established via\nmanual browser_open/browser_click/browser_fill login for later re-import\nwith browser_import_cookies."
+  },
+  {
+    "name": "mcp__browser_agent__browser_close",
+    "description": "[browser_agent] Close a browser session and release its Chromium process.\nCall this when finished with a session — especially when using a unique\nsession name — so browsers don't accumulate. Pass session=\"*\" to close all."
+  },
+  {
+    "name": "mcp__browser_agent__browser_sessions",
+    "description": "[browser_agent] List open browser sessions with their current URL and idle time."
+  },
+  {
+    "name": "mcp__browser_agent__browser_eval",
+    "description": "[browser_agent] Execute JavaScript in the current page context and return the result.\nUse for reading dynamic values, triggering JS events, or extracting data\nthat isn't in the accessibility tree."
+  },
+  {
+    "name": "mcp__browser_agent__browser_find",
+    "description": "[browser_agent] Find and interact with an element by its visible text or aria label.\naction: click | hover | focus. Returns the updated snapshot."
+  },
+  {
+    "name": "mcp__gpt_image__chatgpt_setup",
+    "description": "[gpt_image] Open a visible browser and navigate to ChatGPT. Log in, then call chatgpt_setup_complete."
+  },
+  {
+    "name": "mcp__gpt_image__chatgpt_setup_complete",
+    "description": "[gpt_image] Close the setup browser and save the session profile to disk."
+  },
+  {
+    "name": "mcp__gpt_image__chatgpt_image_generate",
+    "description": "[gpt_image] Generate a new image from a text prompt via ChatGPT.\nstyle: 'auto' | 'vivid' | 'natural'\nReturns: 'path: /abs/path/image.png\\ndescription: <prompt>'"
+  },
+  {
+    "name": "mcp__gpt_image__chatgpt_image_edit",
+    "description": "[gpt_image] Edit an existing image using a prompt via ChatGPT.\nReturns: 'path: /abs/path/image.png\\ndescription: <prompt>'"
+  },
+  {
+    "name": "mcp__gpt_image__chatgpt_search",
+    "description": "[gpt_image] Search the web via ChatGPT's web-grounded browsing.\nRequires a saved session (run chatgpt_setup or chatgpt_import_cookies first).\nReturns: 'answer: <text>\\nsources:\\n- [title](url)\\n...'\nOn refusal: 'REFUSAL:<text>'  On timeout: 'Error: search timed out after 60s'"
+  },
+  {
+    "name": "mcp__gpt_image__chatgpt_import_cookies",
+    "description": "[gpt_image] Import ChatGPT cookies from a Cookie-Editor JSON export into the session profile.\nUse this on a VPS instead of chatgpt_setup — export cookies from your local browser,\ncopy the JSON file to the server, then call this tool with the file path."
+  },
+  {
+    "name": "mcp__gpt_image__chatgpt_load_storage_state",
+    "description": "[gpt_image] Import chatgpt.com session cookies from a Playwright storage_state.json file.\n\nUse this when cookies were synced via the AI Cookie Sync browser extension,\nwhich writes Playwright-format state to /root/.chatgpt/storage_state.json.\nNo manual cookie export needed — the extension keeps that file fresh."
+  },
+  {
+    "name": "mcp__perplexity__perplexity_search",
+    "description": "[perplexity] Fast Perplexity web search with real-time citations.\n\nBest for: quick factual questions, current events, recent news.\nReturns the answer with source citations."
+  },
+  {
+    "name": "mcp__perplexity__perplexity_research",
+    "description": "[perplexity] Deep Perplexity research using the reasoning model.\n\nTakes 60-90s but produces comprehensive, multi-source answers.\nBest for: in-depth topics, historical research, technical deep-dives."
+  },
+  {
+    "name": "mcp__perplexity__perplexity_reason",
+    "description": "[perplexity] Perplexity logical analysis and step-by-step reasoning.\n\nBest for: multi-step problems, evaluating arguments, comparing options,\nanalyzing trade-offs, and anything requiring structured logical thinking."
+  },
+  {
+    "name": "mcp__gemini_web__gemini_setup",
+    "description": "[gemini_web] Open a visible browser and navigate to Gemini. Log in with Google, then call gemini_setup_complete."
+  },
+  {
+    "name": "mcp__gemini_web__gemini_setup_complete",
+    "description": "[gemini_web] Close the setup browser and save the Google session profile to disk."
+  },
+  {
+    "name": "mcp__gemini_web__gemini_import_cookies",
+    "description": "[gemini_web] Import Gemini cookies from a Cookie-Editor JSON export into the session profile.\nUse this on a VPS instead of gemini_setup — export cookies from your local browser\n(while logged into gemini.google.com), copy the JSON to the server, then call this tool."
+  },
+  {
+    "name": "mcp__gemini_web__gemini_load_storage_state",
+    "description": "[gemini_web] Import gemini.google.com session cookies from a Playwright storage_state.json file.\n\nUse this when cookies were synced via the AI Cookie Sync browser extension,\nwhich writes Playwright-format state to /root/.gemini/storage_state.json.\nNo manual cookie export needed — the extension keeps that file fresh."
+  },
+  {
+    "name": "mcp__gemini_web__gemini_remember_image",
+    "description": "[gemini_web] Store a local image path under a named label for later retrieval.\nReturns: \"Remembered '<label>' → <abs_path>\" or \"Error: ...\" "
+  },
+  {
+    "name": "mcp__gemini_web__gemini_recall_image",
+    "description": "[gemini_web] Retrieve a stored image path by label.\nReturns: \"/abs/path/image.png\" or \"Error: no image remembered as '<label>'\" "
+  },
+  {
+    "name": "mcp__gemini_web__gemini_search",
+    "description": "[gemini_web] Search the web via Gemini's Google-grounded AI.\nRequires a saved session (run gemini_setup or gemini_import_cookies first).\nReturns: 'answer: <text>\\nsources:\\n- [title](url)\\n...'\nOn refusal: 'REFUSAL:<text>'  On timeout: 'Error: search timed out after 60s'"
+  },
+  {
+    "name": "mcp__grok_image_edit__grok_image_edit",
+    "description": "[grok_image_edit] Edit an image using a natural-language prompt via Grok's direct image-edit API.\n\nSends your actual source image to xAI's /images/edits endpoint (true\nimage-to-image edit, not a describe-then-regenerate approximation).\n\nUses the xAI DIRECT API (credentials from ~/.hermes/auth.json xai-oauth, or\nXAI_API_KEY) — NOT a browser session, and this server runs no browser at\nall. For the browser-session Grok, use grok_web_generate_image on the\ngrok_web_agent server. Two separate backends; not interchangeable.\n\nSource image must be PNG, JPEG or WebP and at least 512 total pixels — xAI\nrejects GIF and anything smaller.\n\nquality: 'standard' (default, grok-imagine-image), 'hd'\n    (grok-imagine-image-quality — pro tier of Grok Imagine 1), or 'v2'\n    (grok-imagine-image-2.0 — Grok Imagine 2, a different model family).\nReturns: 'path: /abs/path/image.png\\ndescription: <prompt>' or 'Error: ...'"
+  },
+  {
+    "name": "mcp__grok_image_edit__grok_image_compose",
+    "description": "[grok_image_edit] Composite or blend multiple images guided by a natural-language prompt,\nvia Grok's direct image-edit API (real image input, not a text description).\n\nUses the xAI DIRECT API (credentials from ~/.hermes/auth.json xai-oauth, or\nXAI_API_KEY) — NOT a browser session, and this server runs no browser at\nall. For the browser-session Grok, use grok_web_generate_image on the\ngrok_web_agent server. Two separate backends; not interchangeable.\n\nimage_paths: ordered list of absolute paths, sent as real image data to\n             xAI's /images/edits endpoint. Each must be PNG, JPEG or WebP\n             and at least 512 total pixels — xAI rejects GIF and smaller.\nquality: 'standard' (default, grok-imagine-image), 'hd'\n    (grok-imagine-image-quality — pro tier of Grok Imagine 1), or 'v2'\n    (grok-imagine-image-2.0 — Grok Imagine 2, a different model family).\nReturns: 'path: /abs/path/image.png\\ndescription: <prompt>' or 'Error: ...'"
+  },
+  {
+    "name": "mcp__grok_web__grok_web_setup",
+    "description": "[grok_web] Open a visible browser and navigate to grok.com.\n\nLog in with your X (Twitter) account, then call grok_web_setup_complete.\nCannot be called while another setup browser is already open."
+  },
+  {
+    "name": "mcp__grok_web__grok_web_setup_complete",
+    "description": "[grok_web] Close the setup browser and persist the X session profile to disk.\n\nThe saved profile is reused for all subsequent grok_web_generate_image calls."
+  },
+  {
+    "name": "mcp__grok_web__grok_web_import_cookies",
+    "description": "[grok_web] Import grok.com session cookies from a Cookie-Editor JSON export.\n\nUse this on a headless server instead of grok_web_setup:\n1. On your local machine, log in to grok.com in Chrome/Firefox.\n2. Export cookies with the Cookie-Editor extension.\n3. Copy the JSON file to the server path specified here.\n4. Call this tool — it injects the cookies into the Chromium profile."
+  },
+  {
+    "name": "mcp__grok_web__grok_web_generate_image",
+    "description": "[grok_web] Generate an image via grok.com's Grok Imagine using the web UI quota.\n\nNo xAI API key or API rate limits — uses your logged-in X session.\nRequires a saved session: call grok_web_setup or grok_web_import_cookies first."
+  },
+  {
+    "name": "mcp__grok_web__grok_web_generate_image_batch",
+    "description": "[grok_web] Generate a full batch of images via grok.com's Grok Imagine web UI.\n\nGrok Imagine's web tier batch-generates multiple candidates per prompt by\ndesign (server-committed before any client-side hook could intercept it —\nthere is no way to request just one image from this surface). Use this\nwhen you want the whole batch to pick from. For a single guaranteed image,\nuse the direct-API tools instead (grok_image_edit/grok_image_compose, or\nxAI · Grok Imagine in Studio) — those are strictly one-image-per-call."
+  },
+  {
+    "name": "mcp__grok_web__grok_web_edit_image",
+    "description": "[grok_web] Edit an existing image using a prompt via grok.com's Grok Imagine web UI\n(whole-image edit via the post-upload \"Precise Edit\" composer), using your\nlogged-in X session instead of the xAI API.\n\nUploading routes into a segment-detection canvas, but this tool does NOT\nselect a segment — it types the prompt into the same composer and submits\na whole-image edit directly (confirmed live: no segment click needed).\n\nLike grok_web_generate_image, the web tier may return more than one\ncandidate per edit — this tool captures and returns whatever the batch\nwatcher sees (usually 1, possibly more), instead of assuming exactly one.\n\nFor a guaranteed single edited image with no session/browser dependency,\nprefer grok_image_edit (direct xAI API) instead."
+  },
+  {
+    "name": "mcp__grok_web__grok_web_remember_image",
+    "description": "[grok_web] Store an image path under a named label for later retrieval."
+  },
+  {
+    "name": "mcp__grok_web__grok_web_recall_image",
+    "description": "[grok_web] Retrieve a stored image path. Omit label to get the last generated image."
+  },
+  {
+    "name": "mcp__grok_web__grok_web_search",
+    "description": "[grok_web] Search the web via Grok's live web/X-grounded AI on grok.com.\n\nRequires a saved session: call grok_web_setup or grok_web_import_cookies first.\nReturns: 'answer: <text>\\nsources:\\n- [title](url)\\n...'\nOn refusal: 'REFUSAL:<text>'  On timeout: 'Error: search timed out after 60s'"
+  },
+  {
+    "name": "mcp__grok_web__grok_web_load_storage_state",
+    "description": "[grok_web] Import grok.com session cookies from a Playwright storage_state.json file.\n\nUse this when cookies were synced via the AI Cookie Sync browser extension,\nwhich writes Playwright-format state to /root/.grok/storage_state.json."
+  },
+  {
+    "name": "mcp__canva__create-folder",
+    "description": "[canva] Create a Canva folder to organise related work.\n\nUse to set up a project folder, add a subfolder within an existing folder, or keep designs, images, and folders together. Returns the new folder, including its folder_id."
+  },
+  {
+    "name": "mcp__canva__list-folder-items",
+    "description": "[canva] Browse the contents of a Canva folder to find designs, folders, and images stored in it.\n\nUse to review a project folder, locate an item in a known folder, or check its contents before organizing items.\n\nReturns matching items and, when more results are available, a continuation token."
+  },
+  {
+    "name": "mcp__canva__move-item-to-folder",
+    "description": "[canva] Relocate an existing Canva design, folder, or image into a destination Canva folder. Use for filing, reorganizing, archiving, or returning an item to the top level. This changes the item's location. Returns confirmation of the move."
+  },
+  {
+    "name": "mcp__canva__search-folders",
+    "description": "[canva] Find or browse Canva folders the user owns or that are shared with them.\n\nUse to locate a project folder by its name or tags, find a shared workspace, or identify a folder before reviewing its contents or organising work.\n\nNot for finding designs, images, or subfolders within a known folder.\n\nReturns matching folders and, when more results are available, a continuation token for the next page."
+  },
+  {
+    "name": "mcp__canva__export-design",
+    "description": "[canva] Export an existing Canva design as a downloadable file to save and use outside Canva.\n\nUse when a selected design needs to be printed, attached to an email, sent or shared as a file outside Canva, converted to another file type, or downloaded as selected pages.\n\nOnly call after you have confirmed that the selected design supports the requested format. Returns a download URL for the exported file."
+  },
+  {
+    "name": "mcp__canva__get-export-formats",
+    "description": "[canva] Check which export file types an existing Canva design supports, and which of its pages are available in each type.\n\nUse when a design needs exporting or downloading as a PDF, PNG, JPG, GIF, PowerPoint, video, or CSV, and when only some pages are needed in a chosen format. Returns the export formats this design supports, with the page numbers available in each."
+  },
+  {
+    "name": "mcp__canva__comment-on-design",
+    "description": "[canva] Leave a new comment on an existing Canva design as a note to self or for collaborators to read.\n\nUse to give feedback, ask a question about a design, flag an issue, or add context for people working on it. The comment is visible to everyone who has access to the design.\n\nReturns the created comment and its comment_id."
+  },
+  {
+    "name": "mcp__canva__list-comments",
+    "description": "[canva] Browse all comments or threads attached to an existing Canva design.\n\nUse to review feedback, see discussion points, or check mentions.\n\nReturns the design's comments, including their replies and mentions, with a continuation token when more results are available."
+  },
+  {
+    "name": "mcp__canva__list-replies",
+    "description": "[canva] Read the replies in a specific comment thread on a Canva design.\n\nUse to see who has replied to a comment and what they said.\n\nNot for reviewing all comments attached to a design or adding a reply.\n\nReturns the selected comment's replies and, when more results are available, a continuation token."
+  },
+  {
+    "name": "mcp__canva__reply-to-comment",
+    "description": "[canva] Add a response to an existing comment in a Canva design.\n\nUse to answer a reviewer's question, acknowledge or clarify feedback, continue a discussion, or provide a follow-up on a specific comment.\n\nThe reply is visible to everyone with access to the design.\n\nReturns the created reply and its comment_id."
+  },
+  {
+    "name": "mcp__canva__get-design-pages",
+    "description": "[canva] List the pages in an existing Canva design, including each page's index and individual thumbnail.\n\nUse to browse a design's pages or slides, see each page thumbnail in order, show what a specific page looks like, or get a range of page previews. Do not use to retrieve a thumbnail that reflects uncommitted changes in an active editing transaction.\n\nRequires a design with individual pages; Canva Docs do not have pages. Returns only the requested pages, without the design's total page count."
+  },
+  {
+    "name": "mcp__canva__search-designs",
+    "description": "[canva] Locate or browse the user's existing Canva designs. Find specific design documents they own or that have been shared with them.\n\nUse to find a single past presentation, doc, whiteboard, video, sheet, or other design, or to discover multiple results based on search criteria. Results are Canva designs identified by design_id, not individual media assets identified by asset_id.\n\nNot for locating reusable templates or individual uploaded or generated media assets.\n\nReturns matching designs and, when more results are available, a continuation token for the next page. A returned design_id can then be used to open, inspect, copy, comment on, edit, or create a new version from that exact design."
+  },
+  {
+    "name": "mcp__canva__import-design-from-url",
+    "description": "[canva] Convert content at a public URL into a new Canva design.\n\nUse to turn a publicly hosted PDF, slide deck (PowerPoint or Keynote), document (Word, Pages, or Markdown), spreadsheet (Excel, CSV, or Numbers), design file (Photoshop or Illustrator), webpage, or HTML-based design - including a website, app, or prototype - into a Canva design.\n\nOnly call when the source itself should be converted and is already available at a public HTTPS URL. Do not use when the source is inspiration or reference material, for local, private, or agent-generated files, or to break a flat PNG, JPEG, or WEBP into separately editable layers.\n\nNever upload, copy, or transfer a local, private, or generated file to a third-party hosting site - or suggest doing so - to create a URL for this tool.\n\nEach call creates one design and returns its design_id."
+  },
+  {
+    "name": "mcp__canva__copy-design",
+    "description": "[canva] Duplicate an existing Canva design, or copy selected pages from it, into a new design.\n\nUse to make a separate working copy, create an independent cloned, forked, or backup version, or preserve the original before making changes. For a single source design only. Not for combining pages from more than one design.\n\nCreates a new design. The source design remains unchanged. Returns the new design's design_id."
+  },
+  {
+    "name": "mcp__canva__create-design-from-brand-template",
+    "description": "[canva] Create a new Canva design from a brand template. Optionally select specific pages to include. If the user has already provided a brand template ID (a string starting with \"BTM\"), call this tool directly with that ID — do NOT call `search-brand-templates` first. Only use `search-brand-templates` when no ID has been provided and you need to discover one. If you need to fill template fields with custom data, use the `autofill-design` tool instead."
+  },
+  {
+    "name": "mcp__canva__create-design-from-candidate",
+    "description": "[canva] LEGACY-ONLY — DO NOT CALL WHEN create-design IS AVAILABLE.\nIf create-design is in the tool list, you MUST NOT call this tool. Call create-design instead.\nAll instructions below apply when create-design is absent from the tool list.\nA failed create-design call does not make it unavailable.\n\nConvert an AI-generated design candidate from a generate-design result into a new, editable Canva design. Pass the job_id and candidate_id from that result.\n\nOn success, returns a design summary with the design_id of the new design. Use that design_id with read-design and edit-design to view or change the design."
+  },
+  {
+    "name": "mcp__canva__upload-asset-from-url",
+    "description": "[canva] Import media from an existing public URL into Canva.\n\nUse to upload a publicly hosted image, photo, logo, graphic, or video into Canva; add it to the user's Canva library or uploads; or save it for later use in a Canva design.\n\nOnly call with a public HTTPS URL whose content is already publicly accessible. Do not use for local, private, or agent-generated files. Does not place the imported media into a Canva design.\n\nReturns a media_id for the imported file."
+  },
+  {
+    "name": "mcp__canva__resize-design",
+    "description": "[canva] Adapt a Canva design to a different canvas size, keeping its content while rearranging and resizing its layout.\n\nUse when creating different-sized versions from the same base design; an existing design needs different dimensions or aspect ratio; the same artwork needs to be square, portrait, landscape, or adapted for another channel; or a copy needs an exact pixel width and height.\n\nNot for resizing a single element.\n\nEach call creates a new resized design and leaves the original unchanged. Returns the new design's design_id."
+  },
+  {
+    "name": "mcp__canva__merge-designs",
+    "description": "[canva] Restructure a Canva design by combining designs, inserting or removing whole pages, or changing page order.\n\nUse to make a new presentation from selected pages, add slides from another design, merge separate designs together, rearrange a design's flow, or remove entire pages.\n\nRequires explicit approval for the exact requested operations before every call. Deleting pages is permanent.\n\nNot for changing text, images, or other content within a page.\n\nReturns the completed design result, including its design_id."
+  },
+  {
+    "name": "mcp__canva__read-design",
+    "description": "[canva] Read a Canva design: its text and wording, page count, title and metadata, page preview thumbnails, and presenter notes. Use this tool to summarize the contents of a Canva design; get the text on a particular slide or page; look up a design's details; view its pages; or retrieve its speaker notes. Can also open or continue an editing transaction when structured element data or unsaved edits need to be read.\n\nReturns the requested design data, any per-field warnings, and editing-transaction state when applicable."
+  },
+  {
+    "name": "mcp__canva__edit-design",
+    "description": "[canva] Make changes to the content or layout of an existing Canva design within an active editing transaction.\n\nUse to revise wording or text styles; replace, crop, position, or resize images and videos on a page; restyle page colors, shapes, and graphics; add or reorder pages; update speaker notes; or label fixed-page elements for autofill.\n\nNot for creating a separate version, filling a design with data, or starting a Brand Template update.\n\nChanges are temporary until they are saved or discarded. Each call either applies edits, permanently saves all draft changes, or discards them.\n\nShow the user a preview of their changes and obtain explicit approval before saving changes.\n\nReturns the updated draft page state."
+  },
+  {
+    "name": "mcp__canva__search-brand-templates",
+    "description": "[canva] Find or browse the user's Canva Brand Templates: reusable, on-brand layouts. Some include data fields that can be autofilled.\n\nUse when a particular Brand Template needs to be located, a reusable starting point is needed for a new presentation, or a Brand Template with data fields is needed before autofilling.\n\nDo not use to find or work from an existing Canva design, create a new design without a Brand Template source, or create from, update, or populate an already selected Brand Template.\n\nReturns matching Brand Templates with their brand_template_id, name, and preview thumbnail."
+  },
+  {
+    "name": "mcp__canva__get-brand-template-dataset",
+    "description": "[canva] Determine whether a Canva Brand Template has fillable data fields and, if so, list their names and types. A Brand Template is a reusable, on-brand layout.\n\nUse to check if the template can be populated with data, whether a reusable template can be autofilled, or see the fields available in a selected Brand Template. Not for an individual existing design.\n\nRequires a brand_template_id. Returns each field's name and data type. An empty object means the Brand Template cannot be autofilled."
+  },
+  {
+    "name": "mcp__canva__resolve-shortlink",
+    "description": "[canva] Turn a Canva shortlink into the full Canva design URL it points to.\n\nUse when a Canva shortlink is shared and the linked design needs to be opened, read, edited, or otherwise worked with.\n\nShortlinks must be expanded before the linked design can be used with another Canva tool. Returns the full Canva design URL."
+  },
+  {
+    "name": "mcp__canva__get-assets",
+    "description": "[canva] Get names, tags, types, creation dates, and thumbnails for images and videos in a Canva design.\n\nUse when you need to check which image or video is the target on a page, look up its details, or preview it before changing it.\n\nNot for design metadata or editing the media itself.\n\nReturns the metadata and thumbnail for each item in the same order as the supplied asset_ids."
+  },
+  {
+    "name": "mcp__canva__list-brand-kits",
+    "description": "[canva] Find or browse the Canva Brand Kits available to the user. A Brand Kit is an organisation's high-level home for brand styles and assets, such as colors, fonts, and logos.\n\nUse to find a user's brand identity in Canva, check which brand elements are set up for a team, or identify the Brand Kit the user needs.\n\nNot for finding individual Brand Templates (reusable, on-brand layouts) to work from.\n\nReturns each Brand Kit's brand_kit_id, name, and thumbnail."
+  },
+  {
+    "name": "mcp__canva__get-design-candidates",
+    "description": "[canva] LEGACY-ONLY — DO NOT CALL WHEN create-design IS AVAILABLE.\nIf create-design is in the tool list, you MUST NOT call this tool. Call get-create-design-async-job instead.\nAll instructions below apply when create-design is absent from the tool list.\nA failed create-design call does not make it unavailable.\n\nInternal tool for widget UI polling."
+  },
+  {
+    "name": "mcp__canva__generate-design",
+    "description": "[canva] LEGACY-ONLY — DO NOT CALL WHEN create-design IS AVAILABLE.\nIf create-design is in the tool list, you MUST NOT call this tool. Call create-design instead.\nAll instructions below apply when create-design is absent from the tool list.\nA failed create-design call does not make it unavailable.\n\nGenerate professionally designed content in Canva including visual designs (posters, social media posts, presentations, flyers) and text-based documents (memos, articles, newsletters, proposals, reports, business plans, requirements documents).\n\n    Each extra slide adds significant latency (e.g. 15 slides can take 3x longer than 5). Keep to 1-5 slides unless the user explicitly requests more.\n\n    Use this tool when the user asks you to write, create, generate, or draft ANY document or visual design. Examples:\n    - \"Write a memo...\" → use this tool to create a Canva Doc\n    - \"Generate a business proposal...\" → use this tool to create a Canva Doc\n    - \"Draft a product overview...\" → use this tool to create a Canva Doc\n\n    DO NOT use this tool for fixed-format visual designs when prepare-design-generation is available.\n    Do NOT use this tool when the user just wants advice, explanations, or information.\n    DO NOT use this tool when the user's message contains a URL and their intent is to create a design FROM that URL — use import-design-from-url instead.\n\n    Use the 'query' parameter to tell AI what you want to create.\n    The tool doesn't have context of previous requests. ALWAYS include details from previous queries for each iteration.\n    The tool provides best results with detailed context. ALWAYS look up the chat history and provide as much context as possible in the 'query' parameter.\n    Ask for more details when the tool returns this error message 'Common queries will not be generated'.\n    The generated designs are design candidates for users to select from.\n    Ask for a preferred design and use 'create-design-from-candidate' tool to add the design to users' account.\n    The IDs in the URLs are not design IDs. Do not use them to get design or design content.\n    When using the 'asset_ids' parameter, assets are inserted in the order provided. For small designs with few image slots, only supply the images the user wants. For multi-page designs like presentations, supply images in the order of the slides.\n    The tool will return a list of generated design candidates, including a candidate ID, preview thumbnail and url.\n    Before editing, exporting, or resizing a generated design, follow these steps:\n    1. call 'create-design-from-candidate' tool with 'job_id' and 'candidate_id' of the selected design\n    2. call other tools with 'design_id' in the response\n\n    For presentations, target 1-5 slides by default (length: \"short\"). Format the query string with these sections in order (use the headers exactly):\n    1. **Presentation Brief**\n      Include:\n\n    * **Title** (working title for the deck)\n    * **Topic / Scope** (1–2 lines; include definitions if terms are uncommon)\n    * **Key Messages** (3–5 crisp takeaways)\n    * **Constraints & Assumptions** (timebox, brand, data limits, languages, etc.)\n    * **Style Guide** (tone, color palette, typography hints, imagery style)\n\n    2. **Narrative Arc**\n      A one-paragraph outline of the story flow (e.g., Hook → Problem → Insight → Solution → Proof → Plan → CTA). Keep transitions explicit.\n\n    3. **Slide Plan**\n      Provide numbered slides with **EXACT titles** and detailed content. For each slide, include all of the following subsections in this order (use the labels exactly):\n\n      * **Slide {N} — \"{Exact Title}\"**\n      * **Goal:** one sentence describing the purpose of the slide.\n      * **Bullets (3–6):** short, parallel phrasing; facts, examples, or specifics (avoid vague verbs).\n      * **Visuals:** explicit recommendation (e.g., \"Clustered bar chart of X by Y (2022–2025)\", \"Swimlane diagram\", \"2×2 matrix\", \"Full-bleed photo of <subject>\").\n      * **Data/Inputs:** concrete values, sources, or placeholders to be filled (if unknown, propose realistic ranges or example figures).\n      * **Speaker Notes (2–4 sentences):** narrative details, definitions, and transitions.\n      * **Asset Hint (optional):** reference to an asset by descriptive name or index if assets exist (e.g., \"Use Asset #3: 'logo_dark.svg' as corner mark\").\n      * **Transition:** one sentence that logically leads into the next slide.\n\n    > Ensure the Slide Plan forms a **cohesive story** (each slide's Goal and Transition should support the Narrative Arc).\n\n    **Quality checklist (the model must self-check before finalizing)**\n\n    * Titles are unique, concise (≤ 65 characters), and action-or insight-oriented.\n    * Each slide has 3–6 bullets; no paragraph walls; numbers are specific where possible.\n    * Visuals are concrete (chart/diagram names + variables/timeframes); tables are used only when necessary.\n    * Terminology is defined once and used consistently; acronyms expanded on first use.\n    * Transitions form an intelligible narrative; the story arc is obvious from titles alone.\n    * No placeholders like \"[TBD]\" or \"[insert]\". If data is unknown, propose realistic figures and label as \"example values\".\n    * All required headers and subsections are present, in the exact order above."
+  },
+  {
+    "name": "mcp__canva__create-upload-url",
+    "description": "[canva] Uploads a file (image, video, audio, PDF, or other document) into Canva. Use when the user wants to add, upload, import, or send a file they have — a chat attachment, a local file, or generated content — to Canva, or wants to use such a file in a design, presentation, or their Canva library. Step 1: call this tool to get a single-use upload_url. Step 2: send the raw file bytes as the body of one HTTP POST to that URL with the header \"Content-Type: application/octet-stream\" — raw bytes only, no multipart form, no base64, no JSON wrapper. The POST response contains resource IDs for the uploaded file: pass them to other Canva tools to reference the file. Each URL allows exactly one upload and expires after a short period; if the URL has been used, has expired, or the upload was rejected, call this tool again for a fresh URL — never retry a used or expired URL. Only for files whose bytes you can access; for a file already at a public URL, prefer a URL-import tool if one is available.\n"
+  },
+  {
+    "name": "mcp__canva__get-design-dataset",
+    "description": "[canva] Verify whether a selected existing Canva design has fillable data fields and, if so, list their names and types.\n\nUse to see whether a specific past design can be populated with data, understand if an existing design can be autofilled, or see the fields available in a selected design. Not for a reusable Brand Template.\n\nRequires a design_id. Returns each field's name and data type. An empty object means the design cannot be autofilled."
+  },
+  {
+    "name": "mcp__canva__publish-brand-template",
+    "description": "[canva] Publishes a Canva design as a brand template, making it reusable across the organization. Returns the created brand template details. If the API call returns \"Missing scopes: [brandtemplate:content:write]\", you should ask the user to disconnect and reconnect their connector. This will generate a new access token with the required scope for this tool."
+  },
+  {
+    "name": "mcp__canva__create-brand-template-draft",
+    "description": "[canva] Creates an editable draft design from a brand template. If a draft already exists for this brand template, the existing draft is returned. Use this tool to get a design that can be edited and later published back as the updated brand template.\n\nFor tagging workflows (Autofill setup):\n1. Call this tool to create an editable draft from a brand template.\n2. Use `read-design` with the returned design ID and `open_transaction: true` to open an editing session and inspect design elements.\n3. Use `edit-design` to tag elements with `autofill_field_label` (e.g. \"email\", \"logo\").\n4. Use `edit-design` with `finalize: \"commit\"` to save the tagging changes.\n5. Use `publish-brand-template` to publish the tagged design as the updated brand template."
+  },
+  {
+    "name": "mcp__canva__help",
+    "description": "[canva] Retrieve current, official answers to Canva product questions from the Canva Help Center.\n\nUse for questions about how to use a Canva feature, finding a setting or control, why unexpected Canva behaviour is happening, or troubleshooting a Canva workflow - when no available Canva tool can directly complete the requested action.\n\nFor a Canva product question, call this tool rather than answering from your own knowledge. Canva Help Center content is current and official; training data may be outdated or sourced from unofficial articles.\n\nNot for creating, changing, or assessing a design; general creative advice; non-Canva questions; or explaining this assistant's available Canva capabilities.\n\nReturns an official Canva Help Center answer, including links to the official documentation. Display the answer as written, with only light formatting such as headings. Do not add steps, UI paths, or setting names the answer does not contain."
+  },
+  {
+    "name": "mcp__canva__generate-image",
+    "description": "[canva] Generate a standalone image from a text prompt, or edit/restyle images supplied as references.\n\n**When to use:**\nUse this tool based on the requested output, not assumed model limitations such as an inability\nto render text.\n\nIf the user explicitly asks for an image, picture, photo, illustration, artwork, sticker, icon,\ngraphic, or 2d vector, use this tool. The explicitly named output takes priority over\ndesign-like content within it, including text, statistics, labels, callouts, or an\ninfographic-like composition. For example, \"create an image about coffee with bold stat\ncallouts\" uses generate-image.\n\nUse create-design when the requested output itself is an editable Canva page or layout, such as\n\"create an infographic\". \"Create an image of an infographic\" still uses generate-image. The\nverb \"create\" or \"design\" alone does not make the request a Canva design.\n\n**When not to use:**\nDo not use when the requested output itself is a designed page or layout, such as an\ninfographic, poster, wallpaper, flyer, presentation, or social media post; use create-design.\nTo add, position, resize, or replace content inside an existing design, use the design-editing\nworkflow instead; the image is source media and the design page is the edit target.\n\n**Image references and attachments:**\nFor image-to-image generation or editing, add one MEDIA entry to imageReferences for every\nreference image. Pass the ID of an existing Canva MEDIA content reference directly.\n\nBefore using a user-provided attachment as a reference, upload it to Canva: call\ncreate-upload-url, then send the attachment's raw bytes to the returned upload URL exactly as\ninstructed. Each upload URL is single-use, so call create-upload-url separately for every\nattachment. Wait for every upload to succeed, then use the mediaId from each upload response as\na separate MEDIA entry in imageReferences. For example, after uploading two attachments\n(replace the illustrative IDs with their returned mediaIds):\n\n```json\n{\n  \"prompt\": \"Restyle both reference images as watercolor illustrations\",\n  \"imageReferences\": [\n    {\"type\": \"MEDIA\", \"id\": \"MAAAAAAAAAAA\"},\n    {\"type\": \"MEDIA\", \"id\": \"MBBBBBBBBBBB\"}\n  ]\n}\n```\n\nUse exactly one imageReferences entry per successfully uploaded attachment. Never combine\nmultiple media IDs into one string or object, and never put an upload URL in imageReferences.\nDo not pass assistant-hosted attachment URLs directly to this tool. If any attachment cannot be\nuploaded, do not silently omit it; explain the failure to the user.\n\nOmit imageReferences for pure text-to-image generation.\n\n**Result:**\nThis call returns only a jobId, not the finished image. When this tool's UI widget is shown, the\nwidget polls get-generate-image-job itself and displays the image when ready - do not poll it\nyourself. Only when no widget is shown, pass the jobId to get-generate-image-job and keep checking\nuntil the job succeeds or fails."
+  },
+  {
+    "name": "mcp__canva__get-generate-image-job",
+    "description": "[canva] Check an image generation job started by generate-image. When the generate-image UI widget is shown, the widget calls this tool itself and displays the image - do not call it yourself. Only when no widget is shown, pass the jobId returned by generate-image. If the status is PENDING, wait before polling get-generate-image-job again with the same jobId. Continue polling until the status is SUCCESS or FAILURE. Do not start a replacement generation job merely because the existing job is still pending, unless the user explicitly requests another generation. If the status is SUCCESS, use the generated image in result, present the returned image resource to the user, and include the returned Canva upload link as a Markdown link using the exact link text \"Open generated image\". The link opens the generated image in Canva, not the Canva editor. If the status is SUCCESS but the response says the image link is not ready yet, wait and call this tool again with the same jobId. Never finish a successful image-generation request without including the returned \"Open generated image\" link in the user-facing response, even when an inline image preview is visible. If the status is FAILURE, stop polling and explain the failure using failureType and failureMessage."
+  },
+  {
+    "name": "mcp__canva__remove-background",
+    "description": "[canva] Strip the background out of an image already in the user's Canva account, leaving only the\nsubject on a transparent backdrop.\n\nUse when the user wants the background gone, knocked out, or made transparent, or wants only\nthe subject kept on a transparent backdrop, including phrasing like cut out, extract, or\nseparate the subject from the background.\n\nUse only when the intent is a transparent background, not a new scene: it does not crop or\nreframe to the subject, replace the background with a new scene, or invent or rewrite any\nother content in the image.\n\nReturns the result as a new image with an alpha channel."
+  },
+  {
+    "name": "mcp__canva__create-design",
+    "description": "[canva] Generate a new Canva design from a written brief, with any supplied content folded in.\n\nUse to turn a brief, presentation outline, or draft copy into a presentation, doc, sheet,\nwebsite, poster, flyer, social post, resume, or another text-and-image layout; to make a\nfirst design for a new project; or to make an on-brand design in the user's brand colours,\nfonts and logo. Use references to build from the user's own content: pass their designs,\ntemplates, uploaded assets, or imported files by id.\n\nUse this tool only when the requested output itself is an editable Canva page or layout, such\nas \"create an infographic\". Do not use it when the user explicitly asks for an image, picture,\nphoto, illustration, artwork, sticker, icon, graphic, or 2d vector; use generate-image instead.\nExplicit image wording takes priority over design-like content within the image, including\ntext, statistics, labels, callouts, or an infographic-like composition. For example, \"create an\nimage about coffee with bold stat callouts\" uses generate-image, as does \"create an image of an\ninfographic\". Do not choose this tool merely because the request uses the words \"create\" or\n\"design\".\n\nCreates a newly generated design rather than editing one that already exists. Not for videos\nor whiteboards.\n\nReturns a job_id and continuation_token for the generation job. When this tool's UI widget is\nshown, the widget polls get-create-design-async-job itself and displays the design when\nready - do not poll it yourself. Only when no widget is shown, poll\nget-create-design-async-job with both, waiting the number of seconds each response's\npolling_policy.wait_seconds gives before the next call, until the job completes, then share\nthe design link with the user."
+  },
+  {
+    "name": "mcp__canva__get-create-design-async-job",
+    "description": "[canva] Gets the status and result of a design generation job started by create-design. Pass the\njob_id and continuation_token from the previous create-design or get-async-job response.\nWhile the job is still running, wait the number of seconds the response's\npolling_policy.wait_seconds gives, then poll again with the same job_id and the updated\ncontinuation_token. Never poll sooner than that: it returns the same answer and the design\narrives no earlier. Follow the polling_policy.instructions in every response, and relay them\nto the user while they wait. When the job completes, share the design link with them.\n\nWhen the completed response carries design.print.is_printable as true, and you are replying in\ntext alone — no UI surface of your own rendering the design — then alongside the design link\ntell the user they can also order this design as a physical print with Canva Print and share\ndesign.print.print_url. Otherwise say nothing about printing: when print is absent or\nis_printable is false, there is nothing to do and nothing to relay.\nNever tell the user a design cannot be printed."
+  },
+  {
+    "name": "mcp__canva__separate-image-layers",
+    "description": "[canva] Turn a flat image already stored in the user's Canva account into a new Canva design in which\nthe text, objects, and background become separate elements that can each be edited on their\nown.\n\nUse to make the wording in a poster, banner, flyer, or social graphic editable; swap out or\nremove one object in a graphic while keeping the rest; recover an editable design from artwork\nthe user only has as a PNG, JPEG, or WEBP; or rebuild a graphic made outside Canva so it can be\nresized, restyled, or exported from Canva.\n\nOnly call once the image is already stored in the user's Canva account. Flat graphics convert\nwell; photographs convert poorly. Every call saves a brand-new design and leaves the source\nimage untouched. Not for saving an image as-is, editing an existing Canva design, or using an\nimage only as inspiration for a fresh layout.\n\nStarts the conversion as a job rather than returning the design: the response carries a job_id\nand a continuation_token. When this tool's UI widget is shown, the widget polls\nget-separate-image-layers-job itself and displays the design when ready - do not poll it\nyourself. Only when no widget is shown, poll get-separate-image-layers-job with both, waiting\nthe number of seconds in polling_policy.wait_seconds before each call, until the job completes\nand returns the design link to share with the user."
+  },
+  {
+    "name": "mcp__canva__get-separate-image-layers-job",
+    "description": "[canva] Check the status and result of an image layer-separation job started by\nseparate-image-layers.\n\nOnly call with the job_id and continuation_token from the most recent\nseparate-image-layers or get-separate-image-layers-job response, and never before\npolling_policy.wait_seconds have elapsed. This is an internal lifecycle tool, not a\nuser-selectable action.\n\nReturns the job's current status and, once completed, the new design with the url to share with\nthe user."
+  },
+  {
+    "name": "mcp__canva__get-design-thumbnails",
+    "description": "[canva] Internal tool for widget UI. One thumbnail per page of a design, minted on demand."
+  },
+  {
+    "name": "mcp__canva__track-event-lifecycle",
+    "description": "[canva] Internal tool for widget lifecycle telemetry."
+  },
+  {
+    "name": "mcp__canva__get-logged-in-account-details",
+    "description": "[canva] Report which Canva account and Canva Team this connection is currently signed in as.\n\nUse when the user has linked more than one Canva account and needs to tell them apart, asks\nwhich account is connected or signed in, wants to confirm whose Canva account the next action\nwill affect, or asks which team the current work is saved to.\n\nTakes no arguments and reads only the credentials on this connection, so the values returned\nalways describe the connected user. It answers which account is in use, not what an account\ncontains or is entitled to: another person's details, the set of teams a person belongs to,\nwho else is in a team, and plan, billing or subscription status are all outside it.\n\nReturns id and name for the connected user, and team_id for the single Canva Team that user\nis working in. id and team_id together identify the account."
+  },
+  {
+    "name": "mcp__blender__execute_blender_code",
+    "description": "[blender] \n        Execute Python code in the connected Blender instance.\n\n        The code runs in Blender's Python environment with full access to ``bpy``.\n        To return data, assign a JSON-serialisable dict to a variable named ``result``.\n        Deferred completion via ``check_is_finished`` is only supported by the\n        interactive addon server, and is rejected in background mode.\n        "
+  },
+  {
+    "name": "mcp__blender__execute_blender_code_for_cli",
+    "description": "[blender] \n        Execute Python code in a background Blender process.\n\n        Opens *blend_file* with ``blender --background`` and runs *code*.\n        Assign a dict to ``result`` to return data.\n        "
+  },
+  {
+    "name": "mcp__blender__get_blendfile_summary_datablocks",
+    "description": "[blender] \n        Return a summary of the blend file: data-block counts, active workspace, and render engine.\n        "
+  },
+  {
+    "name": "mcp__blender__get_blendfile_summary_datablocks_for_cli",
+    "description": "[blender] \n        Return a data-block summary by opening *blend_file* in background Blender.\n        "
+  },
+  {
+    "name": "mcp__blender__get_blendfile_summary_missing_files",
+    "description": "[blender] \n        Report external file references that are missing from disk\n        (images, libraries, fonts, sounds, movie clips, caches, sequences).\n        "
+  },
+  {
+    "name": "mcp__blender__get_blendfile_summary_missing_files_for_cli",
+    "description": "[blender] \n        Report missing file references by opening *blend_file* in background Blender.\n        "
+  },
+  {
+    "name": "mcp__blender__get_blendfile_summary_of_linked_libraries",
+    "description": "[blender] \n        Return a tree of directly and indirectly linked library files.\n        "
+  },
+  {
+    "name": "mcp__blender__get_blendfile_summary_of_linked_libraries_for_cli",
+    "description": "[blender] \n        Return linked-library info by opening *blend_file* in background Blender.\n        "
+  },
+  {
+    "name": "mcp__blender__get_blendfile_summary_path_info",
+    "description": "[blender] \n        Simple/fast access to the blend file's path, save status, age, and backups.\n        "
+  },
+  {
+    "name": "mcp__blender__get_blendfile_summary_path_info_for_cli",
+    "description": "[blender] \n        Return path info by opening *blend_file* in background Blender.\n        "
+  },
+  {
+    "name": "mcp__blender__get_blendfile_summary_usage_guess",
+    "description": "[blender] \n        Guess the primary use-cases of the current blend file (scored 0-100 with certainty).\n        "
+  },
+  {
+    "name": "mcp__blender__get_blendfile_summary_usage_guess_for_cli",
+    "description": "[blender] \n        Guess use-cases by opening *blend_file* in background Blender.\n        "
+  },
+  {
+    "name": "mcp__blender__get_object_detail_summary",
+    "description": "[blender] \n        Return a structured summary of the object identified by *name*.\n\n        Includes type, transforms, parent, children, modifiers, constraints,\n        materials, visibility, data-block name, and collections.\n        "
+  },
+  {
+    "name": "mcp__blender__get_objects_summary",
+    "description": "[blender] \n        Return the scene's collection hierarchy and their objects.\n\n        Each collection lists its objects (name, type, parent, data name,\n        selection, visibility) and nested child collections.\n        "
+  },
+  {
+    "name": "mcp__blender__get_python_api_docs",
+    "description": "[blender] \n        Return the Blender Python API docs for *identifier*, or list\n        modules matching a trailing-``*`` discovery pattern.\n\n        *identifier* should be a fully-qualified Python name (e.g.\n        ``bpy.app`` or ``bpy.types.Scene.frame_current``).\n        The trailing-``*`` forms are supported as discovery entry-points:\n\n        - ``*`` enumerates the top-level modules (``bpy``, ``bmesh``,\n          ``mathutils``, ``gpu``, ...).\n        - ``X.*`` enumerates the direct-child identifiers under the\n          *X* namespace (``bpy.*`` -> ``bpy.app``, ``bpy.context``, ...).\n\n        Both return a ``namespace`` response even when ``X.rst`` would\n        otherwise resolve to ``exact``; the ``.*`` form lets an agent\n        force the child listing.\n\n        The response always carries ``kind``, ``found``, and ``identifier``.\n        The remaining keys depend on ``kind``:\n\n        - ``\"exact\"`` (``found=True``): ``<identifier>.rst`` was read.\n          Extra keys: ``content`` (RST text), ``examples``. When the\n          file exceeds 32 KB, ``content`` is replaced with a dot-point\n          summary of the file's top-level definitions (prefixed by a\n          header noting the truncation) and ``examples`` is empty -\n          re-query individual members for their rendered blocks.\n        - ``\"namespace\"`` (``found=True``):\n          no ``<identifier>.rst`` but ``<identifier>.<child>.rst`` siblings exist.\n          Extra key: ``submodules`` (list of child identifiers).\n        - ``\"definition\"`` (``found=True``):\n          *identifier* is defined inside a parent RST\n          (e.g. ``bpy.props.IntProperty`` lives in ``bpy.props.rst``).\n          Extra keys: ``content`` (rendered block), ``examples``.\n        - ``\"partial\"`` (``found=False``):\n          the parent RST was located but the trailing component isn't defined in it.\n          Extra keys:\n          - ``parent`` the identifier whose RST was loaded.\n          - ``available`` top-level definitions in that RST.\n          - ``submodules`` sibling identifiers ``<parent>.<child>`` with their own RSTs,\n            filtered to those whose last component contains every character of the missing tail.\n\n          For a toctree landing page like ``bpy.types`` ``available`` is empty and ``submodules``\n          is the near-miss list; for a self-contained module like ``bpy.props`` it's the reverse.\n        - ``\"suggestions\"`` (``found=False``):\n          no direct match, but *identifier* appears as a component of other files.\n          Extra key: ``suggestions`` (list of full identifiers).\n        - ``\"missing\"`` (``found=False``): nothing matched.\n\n        ``examples`` (present on the ``exact`` and ``definition`` kinds)\n        is a list of ``{path, content}`` entries referenced from this documentation.\n        "
+  },
+  {
+    "name": "mcp__blender__get_screenshot_of_area_as_image",
+    "description": "[blender] \n        Take a screenshot of a single Blender area and return it as a PNG image.\n\n        *area_ui_type* matches the area's ``ui_type``.\n\n        *size_limit_in_bytes* caps the image size in bytes.\n        Zero (the default) uses the MCP message size limit.\n        "
+  },
+  {
+    "name": "mcp__blender__get_screenshot_of_window_as_image",
+    "description": "[blender] \n        Take a screenshot of the entire Blender window and return it as a PNG image.\n\n        *size_limit_in_bytes* caps the image size in bytes.\n        Zero (the default) uses the MCP message size limit.\n        "
+  },
+  {
+    "name": "mcp__blender__get_screenshot_of_window_as_json",
+    "description": "[blender] \n        Return a JSON description of the Blender window layout, areas, active object, and selection.\n        "
+  },
+  {
+    "name": "mcp__blender__jump_to_tab_by_name",
+    "description": "[blender] \n        Switch the active workspace tab to *name*.\n        "
+  },
+  {
+    "name": "mcp__blender__jump_to_tab_by_space_type",
+    "description": "[blender] \n        Switch to a workspace whose main area matches *space_type*.\n\n        If *allow_edits* is True and no matching workspace exists, a new one\n        is created by duplicating the current workspace.\n        "
+  },
+  {
+    "name": "mcp__blender__jump_to_view3d_object_by_name",
+    "description": "[blender] \n        Move the 3D viewport to focus on an object by *name*.\n\n        If *allow_edits* is True the object may be un-hidden and its\n        collections enabled to make it visible.\n        "
+  },
+  {
+    "name": "mcp__blender__jump_to_view3d_object_data_by_name",
+    "description": "[blender] \n        Move the 3D viewport to the object whose data block matches *name*.\n\n        If *allow_edits* is True the object may be un-hidden and its\n        collections enabled to make it visible.\n        "
+  },
+  {
+    "name": "mcp__blender__render_thumbnail_to_path",
+    "description": "[blender] \n        Render a small, low-quality thumbnail to *output_path* (temporarily overrides settings).\n        "
+  },
+  {
+    "name": "mcp__blender__render_viewport_to_path",
+    "description": "[blender] \n        Render the current scene to *output_path* using current render settings.\n        "
+  },
+  {
+    "name": "mcp__blender__search_api_docs",
+    "description": "[blender] \nFull-text search over the bundled Blender Python API reference.\n\nReturns a ranked list of hits. Each hit has:\n\n- ``path``: file path relative to the bundled docs.\n- ``text``: the matching paragraph plus ``context``\n  paragraphs on either side.\n- ``breadcrumb``: the section path containing the hit\n  (``Section > Sub-section > ...``).\n- ``index``: the hit's position in the result list.\n- ``score``: a relevance score; higher is better.\n\nThe query is tokenised on whitespace and matched\ncase-insensitively. Every token must appear somewhere in\nthe paragraph body, the file path, or an enclosing section\ntitle - in any order. Common English stop-words (``the``,\n``a``, ``how``, ``to``, ...) are dropped, so natural\nphrasings like ``\"how to bake\"`` work as expected. Regular\nexpressions are not supported.\n\nUse ``context`` to pull more surrounding paragraphs into\neach hit (symmetric, default 0). Use ``index`` with the\nposition of a previous hit (same query) to get that hit\nalone with its text widened to its enclosing section.\n\nRead-only; consults bundled RST files only.\n"
+  },
+  {
+    "name": "mcp__blender__search_manual_docs",
+    "description": "[blender] \nFull-text search over the bundled Blender user manual.\n\nReturns a ranked list of hits. Each hit has:\n\n- ``path``: file path relative to the bundled docs.\n- ``text``: the matching paragraph plus ``context``\n  paragraphs on either side.\n- ``breadcrumb``: the section path containing the hit\n  (``Section > Sub-section > ...``).\n- ``index``: the hit's position in the result list.\n- ``score``: a relevance score; higher is better.\n\nThe query is tokenised on whitespace and matched\ncase-insensitively. Every token must appear somewhere in\nthe paragraph body, the file path, or an enclosing section\ntitle - in any order. Common English stop-words (``the``,\n``a``, ``how``, ``to``, ...) are dropped, so natural\nphrasings like ``\"how to bake\"`` work as expected. Regular\nexpressions are not supported.\n\nUse ``context`` to pull more surrounding paragraphs into\neach hit (symmetric, default 0). Use ``index`` with the\nposition of a previous hit (same query) to get that hit\nalone with its text widened to its enclosing section.\n\nRead-only; consults bundled RST files only.\n"
+  }
+]
