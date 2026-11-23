@@ -1,0 +1,80 @@
+# Orphaned sidecars — declarative definitions recovered 2026-11-23 (Oracle).
+#
+# WHY THIS FILE EXISTS
+# -------------------
+# Three containers that NeuroClaw depends on had NO compose file at all:
+#
+#   omniroute          `docker run` by hand. No definition anywhere on disk.
+#   decision-balancer  `docker run` by hand. Config file existed; the run
+#                      invocation did not.
+#   nc-carbone-api     labelled as belonging to /home/neuroclaw-v1/docker-compose.yml
+#                      -- a file that NO LONGER EXISTS. Fully orphaned: the
+#                      container outlived its own definition.
+#
+# Every value here was recovered from `docker inspect` on the live host, not
+# reconstructed from memory. Both omniroute and carbone were verified to have
+# ZERO explicitly-set environment variables (container env == image env), which
+# is why neither has an `environment:` block -- adding one would be invention.
+#
+# USAGE
+#   DECISION_BIND_IP=<this host's NetBird overlay IP> \
+#     docker compose -f docker-compose.orphans.yml up -d
+#
+# The bind IP is mandatory. See the fail-closed guard in haproxy-decision.cfg.
+
+services:
+
+  # --- omniroute -------------------------------------------------------------
+  # NeuroClaw reaches this at OMNIROUTE_BASE_URL=http://127.0.0.1:20128/v1
+  # Published on loopback only, as on the live host.
+  omniroute:
+    image: diegosouzapw/omniroute:latest
+    container_name: omniroute
+    command: ["node", "dev/run-standalone.mjs"]
+    ports:
+      - "127.0.0.1:20128:20128"
+    volumes:
+      - omniroute-data:/app/data
+    restart: unless-stopped
+
+  # --- decision-balancer -----------------------------------------------------
+  # HAProxy in front of the Kev-4B / d1-3B decision fleet.
+  # src/config.ts defaults VISION_GATE_D1_URL to http://127.0.0.1:8190/d1 and
+  # KEV4B_URL to http://127.0.0.1:8190/kev, so this is a REAL dependency even
+  # though no .env line names it.
+  #
+  # network_mode: host is required -- the config binds a specific overlay IP,
+  # which is only visible in the host netns.
+  decision-balancer:
+    image: haproxy:2.9-alpine
+    container_name: decision-balancer
+    network_mode: host
+    volumes:
+      - ./haproxy-decision.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    environment:
+      # No default on purpose. Unset => haproxy refuses to start (see guard).
+      DECISION_BIND_IP: ${DECISION_BIND_IP:?DECISION_BIND_IP must be set to this host NetBird overlay IP}
+    restart: unless-stopped
+
+  # --- carbone ---------------------------------------------------------------
+  # Template-merge engine (DOCX/XLSX/PPTX + JSON -> PDF). Container port 4000,
+  # published on loopback 8020 as on the live host.
+  carbone:
+    image: carbone/carbone-ee:latest-fonts
+    container_name: nc-carbone-api
+    ports:
+      - "127.0.0.1:8020:4000"
+    networks:
+      - nc-internal
+    restart: unless-stopped
+
+volumes:
+  # 16 MB on the live host as of 2026-11-23. MUST be migrated with the
+  # container -- it holds omniroute's sqlite state, not a rebuildable cache.
+  omniroute-data:
+    name: omniroute-data
+
+networks:
+  nc-internal:
+    name: nc-internal
+    driver: bridge
