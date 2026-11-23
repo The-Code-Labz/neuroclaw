@@ -43,6 +43,8 @@
     "test:tool-result-cap": "tsx --test src/agent/tool-result-cap.test.ts",
     "test:discord-pacing": "tsx --test src/integrations/discord-stream-pacing.test.ts src/integrations/discord-activity-log.test.ts",
     "test:memory-defense": "tsx --test src/memory/memory-defense.test.ts src/memory/memory-defense-store.test.ts",
+    "test:cognition": "tsx --test src/memory/cognition/cognition.test.ts",
+    "test:cognition-inject": "tsx --test --experimental-test-module-mocks src/memory/memory-cognition-inject.test.ts",
     "test:memory-integrity": "tsx --test src/memory/memory-integrity.test.ts src/memory/memory-integrity-sqlite.test.ts src/memory/memory-integrity-audit.test.ts",
     "test:echo-guard": "tsx --test src/agent/memory-echo-guard.test.ts",
     "test:mem-decay": "tsx --test src/memory/memory-decay.test.ts",

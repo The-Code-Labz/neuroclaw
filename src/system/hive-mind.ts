@@ -95,7 +95,6 @@ export type HiveAction =
   | 'cognition_rate_limited'           // per-agent armed-mutation cap tripped (§4.5)
   | 'cognition_payload_oversize'       // §7.3 budget exceeded; job skipped, no judgment
   | 'memory_provider_fallback'
-  | 'memory_provider_fallback'
   | 'triage_llm_used'
   | 'triage_depth_penalty'
   | 'triage_budget_downgrade'

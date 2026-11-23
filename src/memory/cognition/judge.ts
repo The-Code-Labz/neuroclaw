@@ -111,6 +111,19 @@ export function resetDialectCache(): void {
 }
 
 /**
+ * Test seam. The circuit breaker only counts transport failures AFTER a
+ * positive dialect cache exists — "the endpoint speaks our dialect and has now
+ * stopped answering" is an outage; the same failures with no cache are an
+ * unproven configuration, and pausing on those would hide a misconfiguration
+ * behind a cooldown. A test for the breaker therefore has to be able to
+ * establish that precondition without a live judge host, and injecting the
+ * worker's judge function bypasses this cache entirely.
+ */
+export function setPositiveDialectCacheForTest(url = 'http://127.0.0.1:8099/v1/systemone'): void {
+  dialectCache.set(url, { dialect: 'kev', positive: true, at: Date.now() });
+}
+
+/**
  * Strict field-name matching on the error payload only (§4.3):
  *  - 400 naming missing/invalid `state`            → kev
  *  - 400 naming missing/invalid `context`          → d1
@@ -127,9 +140,14 @@ export function matchDialectFromError(status: number, bodyText: string): Dialect
   } catch { /* not JSON — match against the raw body */ }
   const mentions = (field: string): boolean =>
     new RegExp(`\\b${field}\\b[^\\n]{0,80}(missing|required|invalid|unknown|expected)|(?:missing|required|invalid|unknown|expected)[^\\n]{0,80}\\b${field}\\b`, 'i').test(text);
+  // A dotted path reference ("questions.q1.type must be choice|score") also
+  // names the contract — strict field-name matching includes field paths,
+  // not just missing/invalid keywords.
+  const mentionsPath = (field: string): boolean =>
+    new RegExp(`\\b${field}\\.[A-Za-z_]`, 'i').test(text);
   if (mentions('state')) return 'kev';
   if (mentions('context')) return 'd1';
-  if (mentions('questions') || mentions('instructions') || mentions('choices') || mentions('criteria')) return 'unknown';
+  if (mentions('questions') || mentionsPath('questions') || mentions('instructions') || mentions('choices') || mentions('criteria')) return 'unknown';
   return 'inconclusive';
 }
 
@@ -338,7 +356,10 @@ export async function judgeWithFailover(spec: JudgeSpec): Promise<JudgeResult> {
       } else {
         chatFallbackUses++;
       }
-      return result;
+      // Only the failover loop knows which backend actually answered; stamp it
+      // here rather than making every adapter remember to. Copied, not mutated
+      // — the adapters' return value is theirs.
+      return { ...result, backend: b.name };
     } catch (err) {
       errors.push(`${b.name}: ${err instanceof Error ? err.message : String(err)}`);
       if (b instanceof SystemOneBackend && err instanceof ContractError && !dialectCache.get(b.url.toString())?.positive) {

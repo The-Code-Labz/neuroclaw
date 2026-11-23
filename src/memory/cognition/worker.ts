@@ -16,12 +16,13 @@ import type { MemoryStore } from '../memory-store';
 import { scrubForEgress } from '../memory-defense';
 import {
   BackendExhaustedError, TransportError,
-  type CognitionJobType, type JudgeResult, type JudgeSpec, type QuestionDef,
+  type CognitionJobType, type InjectValue, type JudgeResult, type JudgeSpec, type QuestionDef,
 } from './types';
 import { hasPositiveDialectCache, judgeWithFailover } from './judge';
+import { enqueueVerdictBackfill } from './enqueue';
 import {
   claimNextCognitionJob, completeCognitionJob, failCognitionJob, purgeExpiredCognitionPayloads,
-  recordCognitionResult, recoverStaleCognitionJobs,
+  recordCognitionResult, recoverStaleCognitionJobs, upsertCognitionVerdict, verdictlessMemoryRows,
 } from './store';
 
 // ── Test seams ───────────────────────────────────────────────────────────────
@@ -52,6 +53,13 @@ export function snapshotArmState(): Record<string, boolean> {
   const c = config.memoryCognition;
   return {
     enabled: c.enabled, extraction: c.armExtraction, dedup: c.armDedup, audit: c.armAudit,
+    // Change 4 (§4.6): the consumption-side arm belongs in the SAME transition
+    // watch. ARM_INJECT changes what every agent is shown on its next turn,
+    // which is a wider behavioral blast radius than any producer arm — it must
+    // never be the one flag that flips invisibly. No new HiveAction literal:
+    // it flows through the existing cognition_arm_transition.
+    inject: c.armInject,
+    backfill: c.backfillEnabled,
     memory_dedup_enforce: config.memory.dedupEnforce,
   };
 }
@@ -200,11 +208,15 @@ async function tick(): Promise<void> {
 
   prevArmState = detectArmTransitions(prevArmState);
 
-  // C3 retention: at most one purge per day.
+  // C3 retention: at most one purge per day. The §4.6 verdict backfill rides
+  // the same once-a-day latch — it is nightly batch work by design, and
+  // sharing the latch means there is exactly one "has the day rolled over"
+  // decision in this file instead of two that can disagree.
   const today = new Date().toISOString().slice(0, 10);
   if (today !== lastPurgeDay) {
     lastPurgeDay = today;
     try { purgeExpiredCognitionPayloads(cog.payloadRetentionDays); } catch { /* best-effort */ }
+    try { enqueueVerdictBackfillBatch(); } catch { /* best-effort — strictly optional work */ }
   }
 
   const job = claimNextCognitionJob();
@@ -289,6 +301,24 @@ async function runJob(job: {
     job_id: job.id, job_type: job.job_type, memory_id: memoryId,
     arm_state: job.shadow, status: 'judged', verdict_json: JSON.stringify({ verdict: verdictIdsOnly }),
   });
+
+  // Change 4 (§4.6): cache the injection verdict on EVERY judged extraction —
+  // shadow included, and INDEPENDENT of ARM_INJECT. The producer and the
+  // consumer arm separately; §8 step 5 depends on the table having been
+  // accumulating since step 3 so the filter's first live day runs on measured
+  // verdicts. Writing the cache is not acting on it.
+  //
+  // Fail-soft like every other write here: a verdict is telemetry until the
+  // filter arms, and an upsert fault must not unwind a recorded judgment.
+  if ((job.job_type === 'extraction_judge' || job.job_type === 'backfill_verdict') && memoryId) {
+    try {
+      cacheInjectVerdict(memoryId, verdict);
+    } catch (err) {
+      logger.warn('cognition: verdict cache upsert failed — row stays verdict-less (fails open)', {
+        memory_id: memoryId, err: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
   try {
     logHive('cognition_judged', `cognition: ${job.job_type} judged (${job.shadow ? 'shadow' : 'armed'})`,
       (payload.agent_id as string) ?? undefined,
@@ -356,7 +386,11 @@ export function buildJudgeSpec(
   const estimate = (s: unknown): number => Math.ceil(JSON.stringify(s ?? '').length / 4);
   const fits = (spec: JudgeSpec): boolean => estimate(spec.state) + estimate(spec.questions) <= budgetTokens;
 
-  if (jobType === 'extraction_judge') {
+  // backfill_verdict (§4.6) is the SAME pass as extraction_judge, run over a
+  // legacy verdict-less row. Sharing the spec is the point: a backfilled
+  // verdict and a birth verdict must be the same measurement, or the corpus
+  // mixes two distributions and §7.1 calibration is meaningless.
+  if (jobType === 'extraction_judge' || jobType === 'backfill_verdict') {
     // Truncation order (§7.3): neighbors first, then claim detail.
     let neighbors = Array.isArray(payload.neighbors) ? payload.neighbors as Array<Record<string, unknown>> : [];
     const base = (): JudgeSpec => ({
@@ -371,6 +405,21 @@ export function buildJudgeSpec(
           ['correct', 'should_decay', 'should_be_procedural']),
         contradicts_existing: question('Does this claim conflict with the neighbor memories provided?',
           ['yes', 'no', 'unsure']),
+        // ── Change 4 (§4.6), two questions on the EXISTING pass ────────────
+        // The distinction the composite retrieval score structurally cannot
+        // make: it measures retrieval FIT, not injection VALUE. A niche host
+        // fact can be a perfect lexical match for a query and still be pure
+        // noise in another agent's ambient context.
+        inject_value: question(
+          'Should this memory ever occupy ambient context in ANOTHER agent\'s turn? '
+          + 'worth_injecting = useful unprompted. context_only = vault-worthy and searchable, '
+          + 'but ambient injection adds noise (niche host facts, one-off session specifics). '
+          + 'never_inject = actively harmful to inject (contradicts standing config, misleading framing).',
+          ['worth_injecting', 'context_only', 'never_inject']),
+        // STORED ONLY in P0 — never acted on. Pinning the question now means
+        // the shadow corpus trains a future per-family router for free.
+        inject_contexts: question('Which task family does this row serve?',
+          ['procedural_knowledge', 'host_ops', 'agent_identity', 'ephemeral_detail', 'none']),
         confidence: CONFIDENCE_QUESTION,
       },
     });
@@ -426,8 +475,84 @@ export function buildJudgeSpec(
   return null;
 }
 
+// ── Change 4: verdict caching (§4.6) ────────────────────────────────────────
+
+const INJECT_VALUES = new Set<InjectValue>(['worth_injecting', 'context_only', 'never_inject']);
+
+/**
+ * Normalize the judge's `inject_value` answer into a verdict row.
+ *
+ * The confidence recorded is the one for THIS answer specifically — the
+ * question's own probability — and NOT the pass-level `confidence` score
+ * question. Those measure different things: the score question asks how sure
+ * the judge is overall, while the filter's threshold needs the per-answer
+ * normalized probability for the choice it is about to act on. Conflating them
+ * would let a confident `type_correct` judgment carry an uncertain
+ * `never_inject` over the drop threshold.
+ *
+ * An unrecognized or missing value writes NOTHING — an absent row is the
+ * fail-open state, and inventing `worth_injecting` to fill a gap would record
+ * a judgment the judge never made.
+ */
+export function cacheInjectVerdict(memoryId: string, verdict: JudgeResult): boolean {
+  const a = verdict.answers.inject_value;
+  if (!a) return false;
+  const value = String(a.value) as InjectValue;
+  if (!INJECT_VALUES.has(value)) return false;
+  // NOTE (merge 2026-11-22): this expression's effective branch CHANGED here.
+  // `probability` was `undefined` on every answer until the normalizer fix
+  // landed in this same merge, so this silently read `a.confidence` for the
+  // whole of Change 4's life. It now reads the top probability, as its author
+  // intended. Safe to flip rather than pin because all three cognition tables
+  // were empty at merge time (verified on the live db) — there is no earlier
+  // corpus recorded in the other statistic for this column to mix with. If
+  // this is ever re-pointed at `margin`, treat rows judged before that change
+  // as a separate distribution: §7.1 calibration does not transfer.
+  const confidence = a.probability ?? a.confidence;
+  if (typeof confidence !== 'number' || !Number.isFinite(confidence)) return false;
+  const contexts = verdict.answers.inject_contexts;
+  upsertCognitionVerdict({
+    memory_id: memoryId,
+    inject_value: value,
+    confidence: Math.max(0, Math.min(1, confidence)),
+    // Typed rubric value only (C4) — a choice label, never prose.
+    inject_contexts: contexts ? String(contexts.value) : null,
+    judge_backend: verdict.backend ?? 'unknown',
+  });
+  return true;
+}
+
+/**
+ * §4.6 nightly backfill. Legacy rows carry no verdict and therefore PASS —
+ * the filter governs only new rows until this has run. Bounded by the budget,
+ * idempotent via the store's NOT EXISTS predicate, and gated behind its own
+ * flag because it is pure idle-capacity work.
+ *
+ * Shadow is forced TRUE: a backfill job exists to produce a verdict row, never
+ * to mutate the legacy row it is judging. Arming the extraction judge must not
+ * retroactively rewrite 78k rows of history as a side effect of turning on a
+ * backfill.
+ */
+export function enqueueVerdictBackfillBatch(): number {
+  const cog = config.memoryCognition;
+  if (!cog.enabled || !cog.backfillEnabled) return 0;
+  let queued = 0;
+  try {
+    for (const row of verdictlessMemoryRows(cog.backfillBudget)) {
+      if (enqueueVerdictBackfill(row)) queued++;
+    }
+  } catch (err) {
+    logger.warn('cognition: verdict backfill enqueue failed — skipping tonight', {
+      err: err instanceof Error ? err.message : String(err),
+    });
+  }
+  if (queued > 0) logger.info('cognition: queued verdict backfill batch', { queued, budget: cog.backfillBudget });
+  return queued;
+}
+
 /**
  * C4: keep only the decision values + probabilities — never echo prose.
+ *
  * Exported for test: the shadow corpus is the only basis on which the arming
  * threshold can ever be derived, so "it records the statistic the gate reads"
  * is a claim worth pinning rather than assuming.

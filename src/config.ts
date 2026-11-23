@@ -677,6 +677,22 @@ export const config = {
       armExtraction:   (process.env.MEMORY_COGNITION_ARM_EXTRACTION ?? 'false').trim().toLowerCase() === 'true',
       armDedup:        (process.env.MEMORY_COGNITION_ARM_DEDUP ?? 'false').trim().toLowerCase() === 'true',
       armAudit:        (process.env.MEMORY_COGNITION_ARM_AUDIT ?? 'false').trim().toLowerCase() === 'true',
+      // Change 4 (§4.6) — the CONSUMPTION-side arm. Independent of
+      // armExtraction on purpose: producer and consumer arm separately, so
+      // "shadow-judge while the filter stays off" is the default calibration
+      // posture. False = the preinject verdict filter is a provable no-op and
+      // the emitted block is byte-identical to today's (test 25).
+      armInject:       (process.env.MEMORY_COGNITION_ARM_INJECT ?? 'false').trim().toLowerCase() === 'true',
+      // Confidence floor for DROPPING a hit from ambient injection. Clamped to
+      // [0.5, 1]: a floor below 0.5 would let a coin-flip verdict silence a
+      // memory, and the degradation target here is TODAY'S BEHAVIOR, never
+      // silence — this filter fails open by design (§4.6).
+      injectMinConfidence: Math.max(0.5, Math.min(1, parseFloat(process.env.MEMORY_COGNITION_INJECT_MIN_CONFIDENCE ?? '0.8'))),
+      // Backfill (§4.6): legacy rows have no verdicts and pass by default, so
+      // the filter only governs new rows until backfilled. Pure idle-capacity
+      // work, strictly optional, off by default.
+      backfillEnabled: (process.env.MEMORY_COGNITION_BACKFILL_ENABLED ?? 'false').trim().toLowerCase() === 'true',
+      backfillBudget:  Math.max(1, parseInt(process.env.MEMORY_COGNITION_BACKFILL_BUDGET ?? '500', 10)),
       // Per-agent influence cap (§7.2, made concrete by Nightwing §N3): armed
       // cognition-driven mutations per agent per 24h. On trip: hive event +
       // fall back to today's behavior (no queueing of the excess). In-memory
