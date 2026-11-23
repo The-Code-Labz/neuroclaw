@@ -12,6 +12,7 @@ import { scrubOutput } from '../broker/scrubber';
 import { spawnCollect } from './spawn-collect';
 import { resolveWorkspace, workspaceRoot, workspaceEnv, normalizeWorkspacePath } from './workspace';
 import { isMainCheckout, maybeInjectGitShim, stampGitAttribution } from './nc-git-env';
+import { isProtectedDepsWipe } from './deps-guard';
 
 // Exec tools — gated per-agent via agents.exec_enabled. Default-allow shell
 // with a hard-deny denylist for catastrophic commands. All calls are audited.
@@ -183,6 +184,18 @@ export async function bashRun(opts: BashRunOpts): Promise<BashRunResult> {
   // relative writes inside the shell land in the real workspace either way.
   const cwd = normalizeWorkspacePath(path.resolve(opts.cwd?.trim() || defaultExecCwd(opts.agentId, opts.sessionId)));
   const timeoutMs = Math.min(opts.timeout_ms ?? config.exec.timeoutMs, config.exec.timeoutMs * 2);
+
+  const depsWipe = isProtectedDepsWipe(command, cwd);
+  if (depsWipe) {
+    logger.warn('exec.bash_run: refused deploy-tree deps wipe', { agentId: opts.agentId, cwd, reason: depsWipe });
+    logAudit('exec_denied', 'exec', undefined, { tool: 'bash_run', pattern: 'deploy-tree node_modules', command: command.slice(0, 200), agentId: opts.agentId });
+    return {
+      ok: false, exit_code: null, signal: null,
+      stdout: '',
+      stderr: `Refused: ${depsWipe}. Deleting it takes the dashboard down (systemd execs node_modules/.bin/tsx) and breaks every agent worktree, which symlinks the same directory. To rebuild dependencies run 'npm ci' in /home/neuroclaw-v1 instead — it does not need the directory removed first.`,
+      duration_ms: 0, truncated: false, command, cwd,
+    };
+  }
 
   const denied = isDeniedCommand(command);
   if (denied) {
