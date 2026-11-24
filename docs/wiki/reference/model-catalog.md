@@ -15,7 +15,7 @@ Providers fall into two classes by how the catalog learns what models exist:
 
 | Discovery | Providers | How |
 |---|---|---|
-| **Live-fetched** | `voidai`, `openrouter`, `ollama`, `litellm`, `venice`, `hermes`, `abacus`, `omniroute` | The refresh hits the provider's own model-list endpoint, so new upstream models appear within one cycle without a code change. |
+| **Live-fetched** | `voidai`, `openrouter`, `ollama`, `litellm`, `venice`, `hermes`, `abacus` | The refresh hits the provider's own model-list endpoint, so new upstream models appear within one cycle without a code change. |
 | **Seeded** | `anthropic`, `codex`, `claude-interactive`, `kimi`, `minimax`, `antigravity`, `claude-gateway` | No usable list endpoint, so the refresh re-seeds a maintained set of ids. Adding a model here requires a code change. |
 
 Several providers are billed by flat subscription rather than per token. Those are marked `subscriptionProvider` at upsert time, which stores their tokens but a cost of `$0` — see the pricing section below.
