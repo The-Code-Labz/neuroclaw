@@ -96,6 +96,34 @@ import { createHash } from 'crypto';
 import { promises as fs } from 'fs';
 import path from 'path';
 
+/**
+ * Both `--jibril-signoff` and `--expect-manifest-sha` are parsed ONLY in
+ * `--flag=value` form. Passed as two separate argv elements
+ * (`--jibril-signoff "<note>"`) instead, `.find(startsWith('--flag='))` finds
+ * nothing and the const below is silently `undefined`.
+ *
+ * For `--jibril-signoff` that is merely confusing (the `!SIGNOFF` apply-gate
+ * below still refuses to run, just with a message that looks like the flag
+ * was never passed at all). For `--expect-manifest-sha` it is NOT merely
+ * confusing: that check is `if (APPLY && EXPECT_SHA && ...)`, so an
+ * `undefined` EXPECT_SHA makes the entire hard gate a no-op — confirmed live,
+ * a dry run with an all-zeros sha "passed" with no complaint. Catch the
+ * malformed form explicitly, for both flags, before either one is used, so a
+ * space instead of a `=` fails loudly instead of silently disabling a gate.
+ */
+function assertNoSpaceSeparatedFlag(flag: string): void {
+  if (process.argv.includes(flag)) {
+    console.error(
+      `Refusing to run: '${flag}' was passed without '=' (space-separated form). ` +
+      `This flag is only parsed as '${flag}=<value>' — a bare '${flag} <value>' ` +
+      `is silently ignored, which would no-op its gate. Re-run with '${flag}=<value>'.`,
+    );
+    process.exit(1);
+  }
+}
+assertNoSpaceSeparatedFlag('--jibril-signoff');
+assertNoSpaceSeparatedFlag('--expect-manifest-sha');
+
 const APPLY = process.argv.includes('--apply');
 const SIGNOFF = process.argv.find(a => a.startsWith('--jibril-signoff='))?.slice('--jibril-signoff='.length);
 
