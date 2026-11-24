@@ -13,7 +13,7 @@ That is wrong. The real surface is four sources:
 |---|---|---|
 | `pydantic-agents/docker-compose.yml` | 6 running pa-* agents | yes |
 | `/home/pydantic-compose/*/docker-compose.yml` | `pa-browser-agent`, `nc-sonar-smart`, `nc-perplexity-mcp` | **no** |
-| `docker-compose.orphans.yml` (this dir) | `omniroute`, `decision-balancer`, `nc-carbone-api` | now yes |
+| `docker-compose.orphans.yml` (this dir) | `decision-balancer`, `nc-carbone-api` | now yes |
 | *(none)* | — | — |
 
 `/home/pydantic-compose/` holds 15 directories outside version control. It must
@@ -38,7 +38,6 @@ Probed on the live host. Three configured endpoints are already dead:
 | `PYDANTIC_DEEP_RESEARCH_URL` | `localhost:7100/mcp` | **dead** |
 | `PYDANTIC_WEB_RESEARCH_URL` | `localhost:7101/mcp` | **dead** |
 | `REVIEWER_COUNCIL_URL` | `127.0.0.1:7102/mcp` | **dead** |
-| `OMNIROUTE_BASE_URL` | `127.0.0.1:20128/v1` | alive (307) |
 | crawl4ai | `127.0.0.1:7105` | alive (404) |
 | decision-balancer | `127.0.0.1:8190` | alive (415) |
 
@@ -92,12 +91,10 @@ so it cannot catch a wrong-but-present IP. The guard catches absence only.
 ## Cutover sequence
 
 1. Copy `/home/pydantic-compose/` to Perceptor (not in git).
-2. Migrate the `omniroute-data` volume (16 MB of sqlite state — a real
-   payload, not a cache).
-3. `DECISION_BIND_IP=100.89.249.110 docker compose -f docker-compose.orphans.yml up -d`
-4. Bring up `pydantic-agents/docker-compose.yml` (needs its own `.env`).
-5. Set `DASHBOARD_HOST=100.89.249.110` in Perceptor's `.env`.
-6. Install `../traefik/neuroclaw.yml.perceptor` as
+2. `DECISION_BIND_IP=100.89.249.110 docker compose -f docker-compose.orphans.yml up -d`
+3. Bring up `pydantic-agents/docker-compose.yml` (needs its own `.env`).
+4. Set `DASHBOARD_HOST=100.89.249.110` in Perceptor's `.env`.
+5. Install `../traefik/neuroclaw.yml.perceptor` as
    `/etc/dokploy/traefik/dynamic/neuroclaw.yml` on the `netbird` host.
    Back up the existing file first; Traefik hot-reloads the directory.
 

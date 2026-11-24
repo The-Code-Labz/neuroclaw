@@ -2,9 +2,8 @@
 #
 # WHY THIS FILE EXISTS
 # -------------------
-# Three containers that NeuroClaw depends on had NO compose file at all:
+# Containers that NeuroClaw depends on had NO compose file at all:
 #
-#   omniroute          `docker run` by hand. No definition anywhere on disk.
 #   decision-balancer  `docker run` by hand. Config file existed; the run
 #                      invocation did not.
 #   nc-carbone-api     labelled as belonging to /home/neuroclaw-v1/docker-compose.yml
@@ -12,9 +11,14 @@
 #                      container outlived its own definition.
 #
 # Every value here was recovered from `docker inspect` on the live host, not
-# reconstructed from memory. Both omniroute and carbone were verified to have
-# ZERO explicitly-set environment variables (container env == image env), which
-# is why neither has an `environment:` block -- adding one would be invention.
+# reconstructed from memory. carbone was verified to have ZERO explicitly-set
+# environment variables (container env == image env), which is why it has no
+# `environment:` block -- adding one would be invention.
+#
+# omniroute was recovered here on 2026-11-23 and REMOVED on 2026-11-24: the
+# gateway is decommissioned (0 completions in 30 days, superseded by self-hosted
+# LiteLLM) and it held a live Google OAuth refresh token it renewed hourly.
+# Do not re-add it. Volume backup: /home/nclaw-backups/omniroute-decommission-20261124/
 #
 # USAGE
 #   DECISION_BIND_IP=<this host's NetBird overlay IP> \
@@ -23,19 +27,6 @@
 # The bind IP is mandatory. See the fail-closed guard in haproxy-decision.cfg.
 
 services:
-
-  # --- omniroute -------------------------------------------------------------
-  # NeuroClaw reaches this at OMNIROUTE_BASE_URL=http://127.0.0.1:20128/v1
-  # Published on loopback only, as on the live host.
-  omniroute:
-    image: diegosouzapw/omniroute:latest
-    container_name: omniroute
-    command: ["node", "dev/run-standalone.mjs"]
-    ports:
-      - "127.0.0.1:20128:20128"
-    volumes:
-      - omniroute-data:/app/data
-    restart: unless-stopped
 
   # --- decision-balancer -----------------------------------------------------
   # HAProxy in front of the Kev-4B / d1-3B decision fleet.
@@ -67,12 +58,6 @@ services:
     networks:
       - nc-internal
     restart: unless-stopped
-
-volumes:
-  # 16 MB on the live host as of 2026-11-23. MUST be migrated with the
-  # container -- it holds omniroute's sqlite state, not a rebuildable cache.
-  omniroute-data:
-    name: omniroute-data
 
 networks:
   nc-internal:
