@@ -178,7 +178,7 @@ async function selectDuplicateGroups(connStr: string): Promise<DupGroup[]> {
         -- costs 37,666 bytes/row vs 1,224 trimmed -- 142 MB vs 4.6 MB for this
         -- run, a 31x bloat. Both are reconstructible (one is itself a rollback
         -- copy of the retired OpenAI space, the other a shadow experiment) and a
-        -- restore has to re-embed regardless, since the live `embedding` is gone
+        -- restore has to re-embed regardless, since the live embedding column is gone
         -- too. The scalar provenance columns (embedding_model, embedding_source)
         -- are kept, so a restored row still says which space it came from.
         array_agg(
