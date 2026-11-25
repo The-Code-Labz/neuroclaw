@@ -264,3 +264,131 @@ test('no minimum-survivor floor: a 1-of-9 pool keeps the single correct row', as
   assert.equal(ranked[0].title, 'relevant', 'and it must be the right row, not the top composite row');
   assert.equal(ranked[0].score, 1, 'single survivor normalises to 1');
 });
+
+/* ─────────────── trust gate (top-1 polarity, shadow by default) ───────────── */
+/*
+ * WHY A SECOND FLOOR. `kept.length === 0` is algebraically `rawTop1 <
+ * minScore`: a survivor is by definition a row that cleared the floor. So the
+ * abstain guard already keys on top-1 — it just borrows the ADMISSION floor
+ * (-8) as its CONFIDENCE threshold. Production (360 pool>=20 healthy events,
+ * 7 days) shows why that is too permissive: six turns kept exactly ONE row of
+ * 40-50 with top1 between -6.94 and -7.86, i.e. up to 49 composite-admitted
+ * rows deleted to keep a single row the model itself scored negatively, the
+ * outcome decided by noise inside one logit.
+ */
+
+const TRUST = (minTop1: number, enforce: boolean) => ({ minTop1, enforce });
+
+test('trust gate SHADOW: distrusted pool is still tightened, and says so in the log', async () => {
+  const logs: Array<{ level: string; msg: string; meta: any }> = [];
+  const restore = captureLogs(logs);
+  try {
+    // Reproduces the worst production shape: 1 survivor of 50 at top1 -7.5.
+    stubReranker(t => (t.startsWith('lucky\n') ? -7.5 : -11.3));
+    const ranked = [hit('lucky', 0.5), ...Array.from({ length: 49 }, (_, i) => hit(`j${i}`, 0.9))];
+    await rerankMemoryPool('terse', ranked, -8, TRUST(-7, false));
+
+    assert.equal(ranked.length, 1, 'SHADOW must not change behaviour — the tightening still happens');
+    assert.equal(ranked[0].title, 'lucky');
+
+    const warn = logs.find(l => l.level === 'warn' && l.msg.includes('trust floor'));
+    assert.ok(warn, 'shadow decision must be recorded or it measures nothing');
+    assert.match(warn!.msg, /SHADOW only/, 'wording must make the unarmed state unmistakable in the log');
+    assert.equal(warn!.meta.enforce, false);
+    assert.equal(warn!.meta.rawTop1, -7.5);
+    assert.equal(warn!.meta.wouldKeep, 1);
+    assert.equal(warn!.meta.wouldDrop, 49, 'the recall the gate would protect — the number the sweep needs');
+
+    const dbg = logs.find(l => l.level === 'debug' && l.msg.includes('tightened the pool'));
+    assert.equal(dbg!.meta.trustShadowDistrust, true,
+      'healthy log must mark shadow-distrust, else "gate never fired" and "gate fired unarmed" are indistinguishable');
+  } finally { restore(); }
+});
+
+test('trust gate ENFORCE: abstains WITHOUT having mutated any hit', async () => {
+  // The load-bearing invariant. `h.score`/`h.reranked` are written in the
+  // survivor map; a hit that is normalised AND marked reranked bypasses the
+  // composite 0.58 preinject floor (memory-tools.ts). If the gate were placed
+  // after that map, abstaining would leave composite MEMBERSHIP with
+  // rerank-scale SCORES and the composite floor disarmed — strictly worse than
+  // either path, and invisible to a test that only checks membership.
+  stubReranker(t => (t.startsWith('lucky\n') ? -7.5 : -11.3));
+  const ranked = [hit('lucky', 0.5), hit('a', 0.9), hit('b', 0.8)];
+  await rerankMemoryPool('terse', ranked, -8, TRUST(-7, true));
+
+  assert.equal(ranked.length, 3, 'all composite rows retained');
+  assert.deepEqual(ranked.map(h => h.title), ['lucky', 'a', 'b'], 'composite ORDER retained');
+  assert.deepEqual(ranked.map(h => h.score), [0.5, 0.9, 0.8], 'composite SCORES untouched — no normalisation leaked');
+  assert.ok(ranked.every(h => h.reranked === undefined),
+    'no hit may be marked reranked on an abstain, or it bypasses the composite floor downstream');
+});
+
+test('trust gate does NOT fire on a confident match, however few survive', async () => {
+  // Guards against the gate becoming a minimum-survivor floor by the back
+  // door. Live probe 2026-11-20: top1 +3.06, exactly one survivor, and that
+  // survivor was the one correct row. Polarity is the discriminator, not count.
+  const logs: Array<{ level: string; msg: string; meta: any }> = [];
+  const restore = captureLogs(logs);
+  try {
+    stubReranker(t => (t.startsWith('relevant\n') ? 3.06 : -11.36));
+    const ranked = [hit('relevant', 0.5), ...Array.from({ length: 8 }, (_, i) => hit(`j${i}`, 0.9))];
+    await rerankMemoryPool('specific question', ranked, -8, TRUST(-7, true));
+
+    assert.equal(ranked.length, 1, 'a confident single survivor must still be kept under ENFORCE');
+    assert.equal(ranked[0].title, 'relevant');
+    assert.ok(!logs.some(l => l.msg.includes('trust floor')), 'gate must stay silent when it agrees');
+  } finally { restore(); }
+});
+
+test('trust gate keeps the narrative domain offset: -1.9 is a genuine match, not distrust', async () => {
+  // RESULTS.md Finding 1 — ms-marco under-scores creative/3D domains. The
+  // default -7 exists precisely so those agents are not starved; a -2
+  // threshold would abstain here (and on 33.6% of all production turns).
+  stubReranker(t => (t.startsWith('narrative\n') ? -1.9 : -11.2));
+  const ranked = [hit('narrative', 0.6), hit('junk', 0.95)];
+  await rerankMemoryPool('story beat', ranked, -8, TRUST(-7, true));
+  assert.deepEqual(ranked.map(h => h.title), ['narrative'], 'narrative-scale match survives the trust gate');
+});
+
+test('gate omitted entirely → byte-identical to pre-gate behaviour, nothing logged', async () => {
+  const logs: Array<{ level: string; msg: string; meta: any }> = [];
+  const restore = captureLogs(logs);
+  try {
+    stubReranker(t => (t.startsWith('lucky\n') ? -7.5 : -11.3));
+    const ranked = [hit('lucky', 0.5), hit('a', 0.9)];
+    await rerankMemoryPool('terse', ranked, -8); // no 4th arg
+    assert.equal(ranked.length, 1, 'absent gate must not gate');
+    assert.ok(!logs.some(l => l.msg.includes('trust floor')), 'absent gate must not log');
+  } finally { restore(); }
+});
+
+test('abstention with NO finite logits is labelled no-scores, not clear-negative', async () => {
+  // The NaN trap: with zero finite scores rawBand is NaN, and `NaN <= 3.4` is
+  // false — so an inlined comparison reports the one shape the label exists to
+  // distinguish as its exact opposite, in the case where the diagnosis matters
+  // most (the service answered, but with nothing usable).
+  const logs: Array<{ level: string; msg: string; meta: any }> = [];
+  const restore = captureLogs(logs);
+  try {
+    // NaN is NOT reachable via a null score: reranker.ts:101 coerces with
+    // `Number(d.score ?? 0)`, so null becomes 0 and the row would be KEPT. It
+    // is reachable when the service returns a NON-NUMERIC score, which is what
+    // this stub emits. A `scoreFor: () => NaN` fixture cannot test this branch
+    // at all — JSON.stringify(NaN) serialises to null, so it exercises the
+    // coerce-to-zero path and the assertion would pass for the wrong reason.
+    (globalThis as any).fetch = async (url: any, init?: any) => {
+      if (String(url).endsWith('/health')) return new Response('ok', { status: 200 });
+      const body = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify(
+        (body.memories as string[]).map(t => ({ text: t, score: 'n/a' })),
+      ), { status: 200 });
+    };
+    const ranked = [hit('a', 0.9), hit('b', 0.8)];
+    await rerankMemoryPool('anything', ranked, -8, TRUST(-7, true));
+    assert.equal(ranked.length, 2, 'unusable scores must fail open, not wipe the pool');
+    const warn = logs.find(l => l.level === 'warn' && l.msg.includes('emptied the pool'));
+    assert.ok(warn, 'a usable-score-free response must still be diagnosed, not silently dropped');
+    assert.equal(warn!.meta.shape, 'no-scores');
+    assert.equal(warn!.meta.rawTop1, null, 'NaN serialises as null, which must not read as a real score');
+  } finally { restore(); }
+});

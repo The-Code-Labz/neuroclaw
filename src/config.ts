@@ -594,6 +594,21 @@ export const config = {
       // to pools the reranker actually rescored (reranked=true); on reranker
       // outage the composite path and its 0.58 floor are untouched.
       rerankMinScore: parseFloat(process.env.RAG_RERANK_MEMORY_MINSCORE ?? '-8'),
+      // TRUST floor on the best raw logit — a separate instrument from the
+      // ADMISSION floor above. Swept over 360 production-sized healthy events:
+      // -7 recovers the one-survivor-of-fifty cluster (six turns at
+      // -6.94..-7.86 that deleted up to 49 composite-admitted rows to keep a
+      // single row the model scored negatively) while costing ZERO turns that
+      // were tightening healthily. -2 would abstain on 33.6% of all traffic
+      // and bite the narrative/3D agents hardest, because their genuine
+      // matches sit near -1.9 — the same domain offset documented above. Full
+      // rationale and the sweep table live at the gate in memory-retriever.ts.
+      rerankTrustMinTop1: parseFloat(process.env.RAG_RERANK_MEMORY_TRUST_MINTOP1 ?? '-7'),
+      // SHADOW BY DEFAULT. Two prior recommendations on this exact surface
+      // (min-3 survivors, then a -2 top1 floor) were both wrong against
+      // measurement, so this ships log-only: the gate records what it WOULD
+      // have done on real traffic and changes nothing until explicitly armed.
+      rerankTrustEnforce: (process.env.RAG_RERANK_MEMORY_TRUST_ENFORCE ?? 'false').trim().toLowerCase() === 'true',
     };
   },
   get memoryIntegrity() {
