@@ -165,6 +165,33 @@ export const config = {
       runTime:       process.env.DREAM_RUN_TIME?.trim() || '03:00',
       lookbackHours: parseInt(process.env.DREAM_LOOKBACK_HOURS ?? '24', 10),
       model:         process.env.DREAM_MODEL?.trim() || undefined,
+      // Self-hosted analysis/plan lane. Named with a _LOCAL_ infix rather than
+      // reusing DREAM_MODEL, for the same two reasons MEMORY_EXTRACT_LOCAL_MODEL
+      // exists next to MEMORY_EXTRACT_MODEL (memory-extractor.ts:530). First,
+      // DREAM_MODEL is live-but-INERT in production — it is set to a gpt-4.1-mini
+      // id and reaches nothing, because bgChatCompletion ignores args.model on
+      // every lane (openai-client.ts:148). Repurposing it would make an existing
+      // deployment start routing on a value nobody chose for this purpose, and
+      // would route it to a model that is not even registered on the local proxy.
+      // Second, a distinct name keeps the dead knob diagnosable as dead instead
+      // of quietly acquiring a meaning. Unset (the default) = remote, exactly as
+      // today — so this cannot change behaviour on its own.
+      localModel:    process.env.DREAM_LOCAL_MODEL?.trim() || undefined,
+      // Anti-repetition pressure for the LOCAL lane only, and ONLY because this
+      // lane serves small quantized models that are observed to degenerate inside
+      // a single completion. 2026-11-18: litellm/bumblebee/qwen3.5-9b emitted
+      // 10,216 output tokens over 259s in ONE response — the same half-dozen
+      // sentences repeated ~80 times (see openaiAgents.maxTokensLitellm, which
+      // added this exact mitigation for the Agents SDK plane). bgChatCompletion's
+      // local lane passes `args` through VERBATIM, so it inherited none of that
+      // protection, and a dream analysis runs at an 8000-token budget where a
+      // degenerate response is both expensive and unparseable.
+      //
+      // Matches OPENAI_AGENTS_FREQUENCY_PENALTY_LITELLM's measured 0.4 rather
+      // than inventing a second value for the same model on the same box.
+      // 0 disables (field omitted entirely — a no-op passthrough, not a 0 on the
+      // wire, since some upstreams treat an explicit 0 differently from absent).
+      localFrequencyPenalty: parseFloat(process.env.DREAM_LOCAL_FREQUENCY_PENALTY ?? '0.4'),
       // Step 3 self-gate, same shape as dedup.enabled/prune.enabled below.
       // DEFAULTS TRUE — transform() already runs today, so this flag must not
       // change current behaviour on its own; it exists so Phase 2 (Rossweisse's
