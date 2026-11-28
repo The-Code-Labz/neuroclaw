@@ -145,6 +145,83 @@ export const KEV_PERMANENCE_INSTRUCTIONS = 'Is this claim a standing rule, or a 
 export const KEV_DEMOTION_TARGET = 'episodic' as ExtractedMemoryType;
 
 /**
+ * LANE-LOCAL separation floor, STRICTLY TIGHTER than KEV4B_MARGIN_GATE (0.5).
+ *
+ * WHY A SECOND GATE INSTEAD OF RAISING THE SHARED ONE. KEV4B_MARGIN_GATE is
+ * shared with router.ts's agent/route selection and retry-vs-escalate, both
+ * cross-validated at 100% AT 0.5. Raising it to fix this lane would re-tune two
+ * validated lanes to fix a third, so this one narrows locally instead: a verdict
+ * must clear the shared floor (`answer.decisive`) AND this one.
+ *
+ * ── WHY 0.5 WAS NOT ENOUGH, MEASURED 2026-11-23 ─────────────────────────────
+ *
+ * The binary redesign fixed the five-way lane's "selects for agreement" defect
+ * (median margin 0.157 -> 0.593, decisive 3/30 -> 18/30) and the comment above
+ * predicted a low-firing HIGH-PRECISION gate. The first half held. The second
+ * did not, and only an independently-labelled set could show it.
+ *
+ * 14 distinct rows drawn from this lane's own live `shadow disagreement` log
+ * lines (11/19-11/23) were labelled BLIND and INDEPENDENTLY by two agents other
+ * than Oracle — the arming precondition in .env, exercised rather than assumed.
+ * Kev's verdict and each labeller's answers were withheld from the other.
+ *
+ *   inter-annotator agreement        12/14 (86%)  -> the task IS labellable;
+ *                                                   "the rows are ambiguous"
+ *                                                   was tested and is FALSE
+ *   Kev precision vs labeller A      7/14  (50%)
+ *   Kev precision vs labeller B      9/14  (64%)
+ *   Kev precision vs 12-row consensus 7/12 (58%)
+ *
+ * On a BINARY, 58% is barely above chance — and these are the DECISIVE verdicts,
+ * the exact ones armed mode would apply. Arming at 0.5 would have stripped
+ * permanence from roughly two in five genuine standing rules. For comparison,
+ * Oracle's own non-blind read of the same 14 rows was 11/14; the independent
+ * labels are the only reason that was caught, which is the whole point of the
+ * precondition.
+ *
+ * ── WHY 0.75 SPECIFICALLY ───────────────────────────────────────────────────
+ *
+ * The errors are not scattered — they sit in a band just above 0.5, and the
+ * consensus split cleanly on this set:
+ *
+ *   consensus-R rows Kev wrongly called past_event
+ *     0.557  "Merge approval with logging and arm gates"
+ *     0.5595 "Humanize tone rules and avoid instructor patterns"
+ *     0.5631 "User prefers rambling philosophical discussions"
+ *     0.5922 "Erina prefers mechanical fixes over voice changes"
+ *     0.7481 "Fix lexical matcher scoring to include overlap"   <- highest error
+ *   consensus-E rows Kev correctly called past_event
+ *     0.7761 "Internal qbittorrent DNS via Technitium and NetBird"
+ *     0.791  "Deploy VoidAI Sonar-Pro to Novel and Manga Sanctuaries"
+ *     0.7967 "Fix lexical matcher with stopwords and overlap scoring"
+ *     0.8077 "Fix proxy rotation using httpx in containers"
+ *
+ * 0.75 sits in the gap: it admits 4/4 correct and 0/5 errors on this set. It
+ * also drops three correct-but-low verdicts (0.5347, 0.5984, 0.6274), which is
+ * the intended trade — a missed demotion costs permanence this lane was already
+ * failing to remove, while a wrong one destroys a rule the user has to restate.
+ *
+ * ── THIS NUMBER IS NOT YET ARMING EVIDENCE ──────────────────────────────────
+ *
+ * n=14 with five consensus-R rows, and a threshold that separates PERFECTLY on
+ * the set it was chosen from is the textbook shape of an overfit. 0.75 is
+ * therefore a SHADOW-TIGHTENING, not a clearance: it stops the lane logging
+ * verdicts that are known-unsafe to apply, so the shadow corpus that accumulates
+ * from here is one whose precision can honestly be re-measured. Arming still
+ * needs (a) sustained precision on 0.75-filtered verdicts against labels authored
+ * by someone other than Oracle, on rows NOT in this 14, and (b) the dream-cycle
+ * re-promotion interaction resolved — unchanged, see .env.
+ *
+ * The error band also has a visible shape worth a future look: every wrong
+ * verdict carries rule-language in the TITLE ("prefers", "tone rules", "approval
+ * with ... gates", "the correct procedure is") over an event-shaped summary,
+ * while every correct one is "Fix/Deploy X" narration throughout. That points
+ * upstream at the extractor writing a rule-shaped title over an episodic
+ * summary, which no threshold here can fix. Logged, not acted on.
+ */
+export const KEV_MEMTYPE_MARGIN_GATE = 0.75;
+
+/**
  * Permanence rank. Higher = retained longer. Derived from `decayClassFor`, never
  * listed per-type, for the reason local-extract-clamp.ts gives: the scorer marks
  * five types exempt and three of them sit outside the extractor's union, so any
@@ -360,10 +437,29 @@ export async function classifyMemoryType(
   // field: that figure is top minus the MEAN of the rest, which overstates
   // separation exactly when the runner-up is concentrated — the case that
   // matters. kev4b-client.ts carries the cross-validation for that choice.
-  if (!answer.decisive) {
+  //
+  // BOTH floors must clear: the shared one via `answer.decisive`, and this
+  // lane's tighter KEV_MEMTYPE_MARGIN_GATE. The shared check is kept rather
+  // than subsumed by the larger number so that a future change to
+  // KEV4B_MARGIN_GATE cannot silently LOOSEN this lane — the effective gate is
+  // the max of the two by construction, not by whichever constant happens to
+  // be bigger today.
+  //
+  // `gate` is logged on every deferral. Without it the indecisive lines are
+  // unattributable: a verdict at 0.61 reads identically whether it missed the
+  // shared floor or this one, and the shadow corpus that arming depends on
+  // would be impossible to re-segment if the number moves again.
+  const belowLocalGate = answer.margin < KEV_MEMTYPE_MARGIN_GATE;
+  if (!answer.decisive || belowLocalGate) {
     logger.info('kev-memtype: indecisive, deferring to the extractor', {
       kevChoice: answer.choice, type: extractorType,
-      margin: Number(answer.margin.toFixed(4)), agent_id: meta.agent_id ?? undefined,
+      margin: Number(answer.margin.toFixed(4)),
+      gate: KEV_MEMTYPE_MARGIN_GATE,
+      // Which floor rejected it. 'lane' means it cleared the shared 0.5 and
+      // would have been APPLIED under the pre-2026-11-23 gate — i.e. exactly
+      // the population the independent labelling found to be ~58% precise.
+      rejectedBy: !answer.decisive ? 'shared' : 'lane',
+      agent_id: meta.agent_id ?? undefined,
     });
     return { type: extractorType, outcome: 'indecisive', ...base };
   }

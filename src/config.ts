@@ -165,6 +165,33 @@ export const config = {
       runTime:       process.env.DREAM_RUN_TIME?.trim() || '03:00',
       lookbackHours: parseInt(process.env.DREAM_LOOKBACK_HOURS ?? '24', 10),
       model:         process.env.DREAM_MODEL?.trim() || undefined,
+      // Self-hosted analysis/plan lane. Named with a _LOCAL_ infix rather than
+      // reusing DREAM_MODEL, for the same two reasons MEMORY_EXTRACT_LOCAL_MODEL
+      // exists next to MEMORY_EXTRACT_MODEL (memory-extractor.ts:530). First,
+      // DREAM_MODEL is live-but-INERT in production — it is set to a gpt-4.1-mini
+      // id and reaches nothing, because bgChatCompletion ignores args.model on
+      // every lane (openai-client.ts:148). Repurposing it would make an existing
+      // deployment start routing on a value nobody chose for this purpose, and
+      // would route it to a model that is not even registered on the local proxy.
+      // Second, a distinct name keeps the dead knob diagnosable as dead instead
+      // of quietly acquiring a meaning. Unset (the default) = remote, exactly as
+      // today — so this cannot change behaviour on its own.
+      localModel:    process.env.DREAM_LOCAL_MODEL?.trim() || undefined,
+      // Anti-repetition pressure for the LOCAL lane only, and ONLY because this
+      // lane serves small quantized models that are observed to degenerate inside
+      // a single completion. 2026-11-18: litellm/bumblebee/qwen3.5-9b emitted
+      // 10,216 output tokens over 259s in ONE response — the same half-dozen
+      // sentences repeated ~80 times (see openaiAgents.maxTokensLitellm, which
+      // added this exact mitigation for the Agents SDK plane). bgChatCompletion's
+      // local lane passes `args` through VERBATIM, so it inherited none of that
+      // protection, and a dream analysis runs at an 8000-token budget where a
+      // degenerate response is both expensive and unparseable.
+      //
+      // Matches OPENAI_AGENTS_FREQUENCY_PENALTY_LITELLM's measured 0.4 rather
+      // than inventing a second value for the same model on the same box.
+      // 0 disables (field omitted entirely — a no-op passthrough, not a 0 on the
+      // wire, since some upstreams treat an explicit 0 differently from absent).
+      localFrequencyPenalty: parseFloat(process.env.DREAM_LOCAL_FREQUENCY_PENALTY ?? '0.4'),
       // Step 3 self-gate, same shape as dedup.enabled/prune.enabled below.
       // DEFAULTS TRUE — transform() already runs today, so this flag must not
       // change current behaviour on its own; it exists so Phase 2 (Rossweisse's
@@ -594,6 +621,21 @@ export const config = {
       // to pools the reranker actually rescored (reranked=true); on reranker
       // outage the composite path and its 0.58 floor are untouched.
       rerankMinScore: parseFloat(process.env.RAG_RERANK_MEMORY_MINSCORE ?? '-8'),
+      // TRUST floor on the best raw logit — a separate instrument from the
+      // ADMISSION floor above. Swept over 360 production-sized healthy events:
+      // -7 recovers the one-survivor-of-fifty cluster (six turns at
+      // -6.94..-7.86 that deleted up to 49 composite-admitted rows to keep a
+      // single row the model scored negatively) while costing ZERO turns that
+      // were tightening healthily. -2 would abstain on 33.6% of all traffic
+      // and bite the narrative/3D agents hardest, because their genuine
+      // matches sit near -1.9 — the same domain offset documented above. Full
+      // rationale and the sweep table live at the gate in memory-retriever.ts.
+      rerankTrustMinTop1: parseFloat(process.env.RAG_RERANK_MEMORY_TRUST_MINTOP1 ?? '-7'),
+      // SHADOW BY DEFAULT. Two prior recommendations on this exact surface
+      // (min-3 survivors, then a -2 top1 floor) were both wrong against
+      // measurement, so this ships log-only: the gate records what it WOULD
+      // have done on real traffic and changes nothing until explicitly armed.
+      rerankTrustEnforce: (process.env.RAG_RERANK_MEMORY_TRUST_ENFORCE ?? 'false').trim().toLowerCase() === 'true',
     };
   },
   get memoryIntegrity() {

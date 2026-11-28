@@ -30,19 +30,30 @@
  * happening here. A single `UPDATE memory_index SET type = 'procedural'
  * WHERE type = 'procedure'` says exactly what happens and nothing more.
  *
- * WRITE PATH — the only writable connection to memory_index in this codebase
+ * WRITE PATH — CORRECTED 2026-11-23 after the first apply attempt failed
  * -------------------------------------------------------------------------
- * There is no writable raw-Postgres connection string anywhere in this repo
- * (checked: .env.example, package.json, every `new Pool(` call) — the store
- * layer writes exclusively through the Supabase service-role REST client
- * (getSupabase()). MEMORY_PG_READONLY_URL is READ-ONLY, enforced at the
- * connection level (`default_transaction_read_only=on`), same as
- * backfill-exempt-tier-dedup.ts — it is used here ONLY for the live
- * COUNT(*) pre/post-check, never for the mutation itself.
- * The mutation is therefore one Supabase `.update().eq()` call, which
- * PostgREST executes as a single UPDATE statement — already one atomic
- * Postgres transaction by default. There is no multi-statement sequence
- * here to additionally wrap in an explicit BEGIN/COMMIT.
+ * This section previously claimed the mutation should go through the Supabase
+ * service-role REST client, on the reasoning that PostgREST executes
+ * `.update().eq()` as a single atomic UPDATE. The atomicity claim was true.
+ * The claim that it would COMPLETE was not: PostgREST runs every request as
+ * the `authenticator` role, which on this instance carries
+ * `statement_timeout=8s`. A 47-row UPDATE that also rewrites 11 indexes
+ * (including a 688 MB HNSW index on `embedding`) does not reliably finish in
+ * eight seconds, so the statement was cancelled server-side. Selection had
+ * been validated on `memory_ro`'s 600s budget; the write ran on 8s.
+ * `service_role` cannot be used to escape this — it has `rolcanlogin=f` and
+ * is only reachable via `SET ROLE` from `authenticator`, inheriting the cap.
+ *
+ * The mutation now runs over a dedicated least-privilege role (`memory_rw`,
+ * statement_timeout=600s) via scripts/lib/memory-write-pool.ts. Selection and
+ * the pre/post COUNT(*) checks stay on MEMORY_PG_READONLY_URL, which remains
+ * `default_transaction_read_only=on` and structurally unable to write — the
+ * write path is a deliberately separate second connection.
+ *
+ * This remains a SINGLE atomic UPDATE, so there is no batching here: Jibril's
+ * ≤250-rows-per-transaction rule applies to multi-row write LOOPS (2.1's
+ * per-row embedding updates), not to one set-based statement that the server
+ * already applies atomically.
  *
  * GATES — same pattern as 2.2
  * -------------------------------------------------------------------------
@@ -55,7 +66,11 @@
  *   npx tsx scripts/backfill-taxonomy-merge.ts --apply --jibril-signoff="2026-11-xx review"  # execute
  */
 import { Pool } from 'pg';
-import { getSupabase } from '../src/db/supabase';
+// Side-effect import: src/config.ts runs dotenv.config() at module load. This
+// script no longer imports anything else from src/, so without this the
+// MEMORY_PG_* vars would be unset under a bare `tsx` invocation.
+import '../src/config';
+import { withTx, closeWritePool, affected } from './lib/memory-write-pool';
 
 const APPLY = process.argv.includes('--apply');
 const SIGNOFF = process.argv.find(a => a.startsWith('--jibril-signoff='))?.slice('--jibril-signoff='.length);
@@ -113,17 +128,22 @@ async function main(): Promise<void> {
     return;
   }
 
-  console.log('Applying merge (single UPDATE via Supabase service-role client)...');
-  const { error } = await getSupabase()
-    .from('memory_index')
-    .update({ type: TO_TYPE })
-    .eq('type', FROM_TYPE);
-  if (error) {
-    console.error(`merge failed: ${error.message}`);
-    process.exit(1);
+  console.log('Applying merge (single atomic UPDATE via dedicated write role)...');
+  const merged = await withTx(async c => affected(
+    await c.query('update memory_index set type = $1 where type = $2', [TO_TYPE, FROM_TYPE]),
+  ));
+  console.log(`UPDATE affected ${merged} row(s) (pre-check saw ${before}).`);
+  if (merged !== before) {
+    // Not necessarily wrong — the corpus gains rows continuously — but it must
+    // never pass silently, because "fewer than expected" is also what a
+    // cancelled statement looks like.
+    console.log(
+      `  note: affected (${merged}) != pre-check (${before}). Expected only if rows ` +
+      'were written between the two reads; the post-check below is authoritative.',
+    );
   }
 
-  console.log('\nVerifying — live re-count (not trusting the client call alone)...');
+  console.log('\nVerifying — live re-count on the read-only role (not trusting the write call alone)...');
   const after = await liveCount(connStr, FROM_TYPE);
   console.log(`type='${FROM_TYPE}' rows remaining: ${after}`);
   if (after !== 0) {
@@ -133,4 +153,10 @@ async function main(): Promise<void> {
   console.log(`merged: ${before} rows (${FROM_TYPE} -> ${TO_TYPE})`);
 }
 
-main().catch(err => { console.error(err); process.exit(1); });
+main()
+  .then(closeWritePool)
+  .catch(async err => {
+    await closeWritePool().catch(() => {});
+    console.error(err);
+    process.exit(1);
+  });

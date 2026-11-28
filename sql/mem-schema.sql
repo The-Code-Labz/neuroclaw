@@ -58,6 +58,30 @@ create table if not exists neuroclaw_kb.memory_relationships (
 );
 
 -- ── Match RPC (vector recall; no agent filter — matches current searchSqlite) ─
+--
+-- ⚠ DANGER — THIS DEFINITION IS STALE vs PRODUCTION. DO NOT RE-APPLY BLIND.
+-- Live signature on nexus-1 as of 2026-11-24 is THREE args:
+--     match_memories(query_embedding vector, match_count int default 20,
+--                    p_source text default null)
+-- where `p_source` is the embedding metric-space filter added 2026-11-12 and
+-- now passed by src/memory/memory-store-supabase.ts. The definition below is
+-- the older TWO-arg form.
+--
+-- Because overloads are keyed on the argument list, applying this file does NOT
+-- replace the live 3-arg function — it CREATES A SECOND, 2-arg overload beside
+-- it. The reader passes 3 args so it keeps resolving correctly, but any 2-arg
+-- caller then silently BYPASSES the metric-space filter and ranks across two
+-- orthogonal embedding spaces (cross-space cosine measured at ~0.03 — no usable
+-- signal, and no error). Reconcile this definition against the live catalog
+-- before re-applying. The live DB is the source of truth for RPC signatures.
+--
+-- `set hnsw.ef_search` below is INLINE deliberately: CREATE OR REPLACE FUNCTION
+-- resets pg_proc.proconfig to NULL (verified 2026-11-24), so an out-of-band
+-- ALTER FUNCTION is silently destroyed by a re-apply. pgvector's default of 40
+-- is a hard CAP on candidates from an HNSW-planned scan, and memory_index at
+-- 87k rows DOES get an HNSW Index Scan — so here the cap was genuinely binding:
+-- the retriever asks for >= 50 and was receiving exactly 40, silently.
+-- See sql/2026-11-24-hnsw-ef-search.sql.
 create or replace function neuroclaw_kb.match_memories(
   query_embedding vector(1536),
   match_count     int default 20
@@ -65,7 +89,7 @@ create or replace function neuroclaw_kb.match_memories(
   id text, type text, title text, summary text, tags jsonb,
   importance real, salience real, agent_id text, session_id text,
   last_accessed timestamptz, similarity float
-) language plpgsql stable as $$
+) language plpgsql stable set hnsw.ef_search = 100 as $$
 begin
   return query
   select m.id, m.type, m.title, m.summary, m.tags, m.importance, m.salience,
