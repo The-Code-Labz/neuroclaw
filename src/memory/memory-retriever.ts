@@ -316,10 +316,23 @@ const RERANK_POOL_MIN = 50;
  * The document text is title + summary: memory_index rows carry no full-text
  * content field, so this is the same text the harness rescore consumed.
  */
+export interface RerankTrustGate {
+  /**
+   * Abstain when the best RAW logit in the pool falls below this. Distinct
+   * from the admission floor: that one decides which rows are good enough,
+   * this one decides whether the model's opinion is worth acting on at all.
+   */
+  minTop1: number;
+  /** false = SHADOW: log the decision, keep the rerank result. */
+  enforce: boolean;
+}
+
 export async function rerankMemoryPool(
   query: string,
   ranked: RetrievalHit[],
   minScore: number,
+  /** Omitted = gate absent entirely (not merely unarmed): nothing logged, nothing evaluated. */
+  trust?: RerankTrustGate,
 ): Promise<void> {
   const pool = ranked.slice(0, RERANK_POOL_MAX);
   if (pool.length === 0) return;
@@ -351,16 +364,14 @@ export async function rerankMemoryPool(
   const rawTop1 = rawScores.length ? Math.max(...rawScores) : NaN;
   const rawBand = rawScores.length ? rawTop1 - Math.min(...rawScores) : NaN;
 
+  // PURE filter. Nothing below this point may mutate a hit until every
+  // abstain path has been passed: `h.score`/`h.reranked` are written in the
+  // survivor map, and a hit that has been normalised AND marked reranked
+  // bypasses the composite 0.58 preinject floor (memory-tools.ts). Mutating
+  // before an abstain would therefore leave composite MEMBERSHIP with
+  // rerank-scale SCORES and the composite floor disarmed — strictly worse
+  // than either path. Keep the mutation after the last `return`.
   const kept = items.filter(it => Number.isFinite(it.score) && it.score >= minScore);
-  const lo = kept.length ? Math.min(...kept.map(it => it.score)) : 0;
-  const span = kept.length ? Math.max(...kept.map(it => it.score)) - lo : 0;
-  const survivors = kept.map(it => {
-    const h = pool[Number(it.id)];
-    // Single survivor (span 0) is the top hit of a one-item pool: 1, not 0.
-    h.score = span > 0 ? (it.score - lo) / span : 1;
-    h.reranked = true;
-    return h;
-  });
   // Fail-open on total disagreement (reverses the 2026-11-02 "gate may say
   // nothing" pin; see memory-rerank.test.ts): when EVERY logit falls below
   // the floor, abstain — do NOT splice the pool to zero. The composite path
@@ -373,17 +384,72 @@ export async function rerankMemoryPool(
   // defect, not a stricter version of the first (passesRelevanceFloor, same
   // file). Survivors keep their gate semantics: partial disagreement still
   // tightens, only total disagreement abstains.
-  if (survivors.length === 0) {
+  if (kept.length === 0) {
     logger.warn('memory: rerank floor emptied the pool — abstaining, keeping composite order', {
       pool: pool.length, minScore,
       rawTop1: round2(rawTop1), rawBand: round2(rawBand),
-      // Expected signature of a correct abstention is a COLLAPSED band. A wide
-      // band here means the model had real signal and still rejected
-      // everything — read that as a floor-calibration question, not a wipe.
-      shape: rawBand <= COLLAPSED_BAND_LOGITS ? 'no-signal' : 'clear-negative',
+      shape: bandShape(rawScores.length, rawBand),
     });
     return;
   }
+
+  // ── TRUST GATE (shadow by default) ───────────────────────────────────────
+  // `kept.length === 0` above is ALGEBRAICALLY the same test as
+  // `rawTop1 < minScore` — a survivor is by definition a row that cleared the
+  // floor. So the abstain guard already keys on top-1; it just borrows the
+  // ADMISSION floor (-8) as its CONFIDENCE threshold, and -8 is far too
+  // permissive to be one. That single coupling is the remaining defect.
+  //
+  // Measured on 360 production-sized healthy events (pool>=20, 7 days):
+  //   rawTop1 > 0  → 194 turns, keep 42.2 of 53.0 on average (ORDERING, good)
+  //   rawTop1 <= 0 → 166 turns, keep 22.2 of 45.6 (CULLING half the pool)
+  // and 26 turns kept <=3 rows of 39-100 with top1 between -1.12 and -7.86 —
+  // i.e. we deleted up to 49 composite-admitted rows to keep a single row the
+  // model itself scored negatively. Those outcomes are decided by noise
+  // inside one logit (six one-survivor turns at -6.94..-7.86 against a -8
+  // floor), which is not a relevance judgement.
+  //
+  // Threshold swept against the same 360 events (abstained turns / turns that
+  // were keeping >=50% of the pool and would lose their tightening):
+  //   0.0 → 45.8% / 81      -2.0 → 33.6% / 53      -5.0 → 15.3% / 14
+  //   -6.5 → 6.4% / 2       -7.0 → 4.4% / 0
+  // -7.0 is the loosest value that recovers the one-survivor cluster while
+  // costing ZERO turns that were tightening healthily, so it is the default.
+  // Do NOT raise it toward 0 chasing the top-1<=0 population: the domain
+  // offset is real (narrative genuine matches land near -1.9, RESULTS.md
+  // Finding 1), so -2 would abstain on a third of ALL traffic and
+  // disproportionately on the narrative and 3D agents.
+  //
+  // DEFAULT IS SHADOW. This reverses a recommendation I made twice on this
+  // surface from too little data (min-3 survivors, then a -2 top1 floor —
+  // both wrong by the measurement above), so it logs its decision and does
+  // not act until `enforce` is set deliberately.
+  const distrusted = trust !== undefined && Number.isFinite(rawTop1) && rawTop1 < trust.minTop1;
+  if (distrusted) {
+    logger.warn(
+      trust!.enforce
+        ? 'memory: rerank top1 below trust floor — abstaining, keeping composite order'
+        : 'memory: rerank top1 below trust floor — SHADOW only, keeping rerank result',
+      {
+        pool: pool.length, minScore, trustMinTop1: trust!.minTop1, enforce: trust!.enforce,
+        rawTop1: round2(rawTop1), rawBand: round2(rawBand),
+        // Recall this gate would protect (shadow) / did protect (enforce).
+        wouldKeep: kept.length, wouldDrop: pool.length - kept.length,
+      },
+    );
+    if (trust!.enforce) return;
+  }
+
+  // Mutation starts here — past every `return`.
+  const lo = Math.min(...kept.map(it => it.score));
+  const span = Math.max(...kept.map(it => it.score)) - lo;
+  const survivors = kept.map(it => {
+    const h = pool[Number(it.id)];
+    // Single survivor (span 0) is the top hit of a one-item pool: 1, not 0.
+    h.score = span > 0 ? (it.score - lo) / span : 1;
+    h.reranked = true;
+    return h;
+  });
   // Replace the whole pool: floor survivors in rerank order, beyond-cap tail
   // dropped (it was never rescored).
   // Observability for the HEALTHY path. Without this, a working reranker and a
@@ -394,12 +460,38 @@ export async function rerankMemoryPool(
   logger.debug('memory: rerank tightened the pool', {
     pool: pool.length, kept: survivors.length, dropped: pool.length - survivors.length,
     minScore, rawTop1: round2(rawTop1), rawBand: round2(rawBand),
+    // Present only when the trust gate disagreed and was in shadow: lets a
+    // single query separate "gate never fired" from "gate fired, unarmed".
+    ...(distrusted ? { trustShadowDistrust: true } : {}),
   });
   ranked.splice(0, ranked.length, ...survivors);
 }
 
-/** Band (logits) at or below which the cross-encoder is treated as having produced no signal. */
+/**
+ * Band (logits) at or below which the cross-encoder is treated as having
+ * produced no signal.
+ *
+ * HEURISTIC, not a measured separator. The 14-probe calibration showed clean
+ * bimodality (every zero-survivor pool <=3.4, every matching pool >=6.3), but
+ * 29 production abstentions spread CONTINUOUSLY from 0.28 to 3.43 with no gap,
+ * so this boundary now slices through the middle of one cluster rather than
+ * between two. Band is therefore a log-only diagnostic and is deliberately NOT
+ * a decision input anywhere; the discriminator that survived production scale
+ * is top-1 polarity (see the trust gate above). Do not promote this constant
+ * into a branch that changes what gets injected.
+ */
 const COLLAPSED_BAND_LOGITS = 3.4;
+
+/**
+ * Diagnosis label for an abstention. Separated out because the no-scores case
+ * is NOT a clear negative: with zero finite logits `rawBand` is NaN, and
+ * `NaN <= 3.4` is false, so an inlined comparison silently reports the one
+ * shape the label exists to distinguish as its opposite.
+ */
+function bandShape(finiteCount: number, rawBand: number): 'no-scores' | 'no-signal' | 'clear-negative' {
+  if (finiteCount === 0) return 'no-scores';
+  return rawBand <= COLLAPSED_BAND_LOGITS ? 'no-signal' : 'clear-negative';
+}
 
 /** NaN-safe 2dp round for log payloads — JSON.stringify turns NaN into null, which reads as "absent". */
 function round2(n: number): number | null {
@@ -623,7 +715,10 @@ async function searchStore(
   // filter < rank < mmrSelect on this file's source): it replaces the ranked
   // pool with logit-floor survivors carrying normalised scores, and MMR then
   // diversifies THAT. Fail-soft: on reranker outage ranked is unchanged.
-  await rerankMemoryPool(query, ranked, config.memory.rerankMinScore);
+  await rerankMemoryPool(query, ranked, config.memory.rerankMinScore, {
+    minTop1: config.memory.rerankTrustMinTop1,
+    enforce: config.memory.rerankTrustEnforce,
+  });
   return mmrSelect(ranked, limit, config.memory.mmrLambda);
 }
 

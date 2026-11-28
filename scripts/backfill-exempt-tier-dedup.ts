@@ -92,7 +92,37 @@
 import { Pool } from 'pg';
 import { getMemoryStore } from '../src/memory/memory-store';
 import { archiveForDelete } from '../src/memory/memory-archive';
-import type { MemoryIndexRow } from '../src/memory/memory-service';
+import { createHash } from 'crypto';
+import { promises as fs } from 'fs';
+import path from 'path';
+
+/**
+ * Both `--jibril-signoff` and `--expect-manifest-sha` are parsed ONLY in
+ * `--flag=value` form. Passed as two separate argv elements
+ * (`--jibril-signoff "<note>"`) instead, `.find(startsWith('--flag='))` finds
+ * nothing and the const below is silently `undefined`.
+ *
+ * For `--jibril-signoff` that is merely confusing (the `!SIGNOFF` apply-gate
+ * below still refuses to run, just with a message that looks like the flag
+ * was never passed at all). For `--expect-manifest-sha` it is NOT merely
+ * confusing: that check is `if (APPLY && EXPECT_SHA && ...)`, so an
+ * `undefined` EXPECT_SHA makes the entire hard gate a no-op — confirmed live,
+ * a dry run with an all-zeros sha "passed" with no complaint. Catch the
+ * malformed form explicitly, for both flags, before either one is used, so a
+ * space instead of a `=` fails loudly instead of silently disabling a gate.
+ */
+function assertNoSpaceSeparatedFlag(flag: string): void {
+  if (process.argv.includes(flag)) {
+    console.error(
+      `Refusing to run: '${flag}' was passed without '=' (space-separated form). ` +
+      `This flag is only parsed as '${flag}=<value>' — a bare '${flag} <value>' ` +
+      `is silently ignored, which would no-op its gate. Re-run with '${flag}=<value>'.`,
+    );
+    process.exit(1);
+  }
+}
+assertNoSpaceSeparatedFlag('--jibril-signoff');
+assertNoSpaceSeparatedFlag('--expect-manifest-sha');
 
 const APPLY = process.argv.includes('--apply');
 const SIGNOFF = process.argv.find(a => a.startsWith('--jibril-signoff='))?.slice('--jibril-signoff='.length);
@@ -100,13 +130,45 @@ const SIGNOFF = process.argv.find(a => a.startsWith('--jibril-signoff='))?.slice
 // Deletes per run, mirroring the nightly sweep's own per-run cap philosophy —
 // a backfill that deletes everything in one unbounded pass is a backfill with
 // no checkpoint to resume from if it's interrupted partway.
-const BATCH_CAP = Number(process.env.BACKFILL_DEDUP_BATCH_CAP ?? 2000);
+const BATCH_CAP = Number(process.env.BACKFILL_DEDUP_BATCH_CAP ?? 500);
+/** Expected redundant-row count from the reviewed dry run. 0 disables the check. */
+const EXPECTED  = Number(process.env.BACKFILL_DEDUP_EXPECTED ?? 0);
+/** sha256 of the candidate manifest that was actually reviewed and signed off. */
+const EXPECT_SHA = process.argv.find(a => a.startsWith('--expect-manifest-sha='))?.slice('--expect-manifest-sha='.length);
 
 interface DupRow {
   id:         string;
   created_at: string;
   salience:   number;
   importance: number;
+  /**
+   * The COMPLETE row as jsonb (minus `embedding`), captured in the same SELECT.
+   *
+   * WHY THIS FIELD EXISTS
+   * ---------------------
+   * archiveForDelete() takes `row: unknown` and serialises whatever it is handed
+   * WITHOUT validating completeness. This script used to pass the 4 scalar
+   * fields above via `as unknown as MemoryIndexRow` -- and that double cast
+   * silenced the only compiler signal that would have caught it.
+   *
+   * The consequence was not a crash, which is what makes it dangerous: a stub
+   * serialises fine, so archiveForDelete returned TRUE, the delete proceeded,
+   * and the archive record carried no title, no summary, no tags, no type and
+   * no vault linkage. 3,951 rows would have been deleted behind an archive that
+   * REPORTS success and can restore nothing.
+   *
+   * That is the exact failure class memory-archive.ts's own header warns about:
+   * "it manufactures the belief that rows are recoverable while quietly not
+   * recording them". The nightly callers (dream-cycle.ts:677 dedupe, :1025
+   * prune) pass full row objects and produce 14-field records; this backfill
+   * produced 4.
+   *
+   * `to_jsonb(memory_index) - 'embedding'` matches the nightly record shape
+   * (which carries embedding_model, never the 1536-dim vector itself, so the
+   * archive does not balloon) and picks up columns added later without this
+   * script needing to know they exist.
+   */
+  full:       Record<string, unknown>;
 }
 interface DupGroup {
   type:    string;
@@ -130,7 +192,7 @@ async function selectDuplicateGroups(connStr: string): Promise<DupGroup[]> {
   try {
     const { rows } = await pool.query<{
       type: string; title_key: string; ids: string[]; created_ats: string[];
-      saliences: number[]; importances: number[];
+      saliences: number[]; importances: number[]; rows_json: Record<string, unknown>[];
     }>(`
       select
         type,
@@ -138,7 +200,19 @@ async function selectDuplicateGroups(connStr: string): Promise<DupGroup[]> {
         array_agg(id order by created_at)           as ids,
         array_agg(created_at::text order by created_at) as created_ats,
         array_agg(coalesce(salience, 0) order by created_at)   as saliences,
-        array_agg(coalesce(importance, 0) order by created_at) as importances
+        array_agg(coalesce(importance, 0) order by created_at) as importances,
+        -- All THREE vector columns are stripped, not just the live one. Measured
+        -- on the exempt scope: keeping embedding_openai_archive + embedding_shadow
+        -- costs 37,666 bytes/row vs 1,224 trimmed -- 142 MB vs 4.6 MB for this
+        -- run, a 31x bloat. Both are reconstructible (one is itself a rollback
+        -- copy of the retired OpenAI space, the other a shadow experiment) and a
+        -- restore has to re-embed regardless, since the live embedding column is gone
+        -- too. The scalar provenance columns (embedding_model, embedding_source)
+        -- are kept, so a restored row still says which space it came from.
+        array_agg(
+          to_jsonb(memory_index) - 'embedding' - 'embedding_openai_archive' - 'embedding_shadow'
+          order by created_at
+        ) as rows_json
       from memory_index
       where title is not null and trim(title) <> ''
         and type in ('procedural', 'procedure', 'preference', 'user_model', 'agent')
@@ -154,6 +228,7 @@ async function selectDuplicateGroups(connStr: string): Promise<DupGroup[]> {
         created_at: r.created_ats[i],
         salience:   Number(r.saliences[i]),
         importance: Number(r.importances[i]),
+        full:       r.rows_json[i],
       })),
     }));
   } finally {
@@ -199,14 +274,76 @@ async function main(): Promise<void> {
 
   console.log(`duplicate groups:   ${groups.length}`);
   console.log(`redundant rows:     ${redundant}`);
+
+  // Scope lock (Jibril signoff condition): the reviewed candidate count is the
+  // contract. A corpus that has drifted more than 2% is no longer the thing that
+  // was signed off, so it must stop rather than delete a set nobody reviewed.
+  if (EXPECTED > 0) {
+    const drift = Math.abs(redundant - EXPECTED) / EXPECTED;
+    console.log(`scope drift:        ${(drift * 100).toFixed(2)}% vs reviewed ${EXPECTED}`);
+    if (drift > 0.02) {
+      console.error(
+        `Refusing: scope drift exceeds the signed-off +/-2% band ` +
+        `(reviewed ${EXPECTED}, found ${redundant}). Re-review before applying.`,
+      );
+      process.exit(1);
+    }
+  }
   console.log(`mode:               ${APPLY ? `APPLY (deleting, signed off: "${SIGNOFF}")` : 'DRY RUN (no writes)'}\n`);
 
   if (!groups.length) { console.log('Nothing to collapse.'); return; }
 
+  // ---- Pre-delete candidate manifest --------------------------------------
+  // Written on EVERY run, dry or apply, before a single row is touched.
+  // This is distinct from memory-archive.ts: that archive is the RECOVERY path
+  // written during deletion, row by row. This manifest is the REVIEW artefact
+  // written beforehand, so the exact candidate set can be inspected and hashed
+  // independently of whether the run then proceeds.
+  //
+  // Ordering is deterministic on (type, title_key) -- the GROUP BY key, so it
+  // is unique per group -- which is what makes the sha256 a stable identity for
+  // "the set that was reviewed" rather than an artefact of row arrival order.
+  const plan = groups
+    .map(g => {
+      const { keep, drop } = pickSurvivor(g.members);
+      return { type: g.type, title: g.title, keep: keep.id, drop: drop.map(d => d.id) };
+    })
+    .sort((a, b) => {
+      const ka = `${a.type}\u0000${a.title}`, kb = `${b.type}\u0000${b.title}`;
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+
+  const manifestBody = plan.map(p => JSON.stringify(p)).join('\n') + '\n';
+  const manifestSha  = createHash('sha256').update(manifestBody).digest('hex');
+  const manifestPath = path.join(
+    process.cwd(), 'backups', 'memory-deletions', 'manifests',
+    `exempt-dedup-${new Date().toISOString().replace(/[:.]/g, '-')}.jsonl`,
+  );
+  await fs.mkdir(path.dirname(manifestPath), { recursive: true });
+  await fs.writeFile(manifestPath, manifestBody, 'utf8');
+  console.log(`manifest:           ${manifestPath}`);
+  console.log(`manifest sha256:    ${manifestSha}`);
+
+  // Applying against a candidate set that has changed since review defeats the
+  // point of reviewing it, so the approved hash is a hard gate, not a warning.
+  if (APPLY && EXPECT_SHA && EXPECT_SHA !== manifestSha) {
+    console.error(
+      `Refusing --apply: candidate set changed since review.\n` +
+      `  approved: ${EXPECT_SHA}\n  current:  ${manifestSha}`,
+    );
+    process.exit(1);
+  }
+  console.log('');
+
   const store = await getMemoryStore();
   let deleted = 0, skipped = 0, batched = 0;
+  // Stop-on-error (Jibril signoff condition): an archive refusal or a failed
+  // delete means the safety property is not holding right now. Continuing would
+  // keep deleting rows under a guarantee that has already been observed to fail.
+  let halted = false;
 
   for (const group of groups) {
+    if (halted) break;
     if (batched >= BATCH_CAP) {
       console.log(`\nBatch cap (${BATCH_CAP}) reached — re-run to continue with the remaining groups.`);
       break;
@@ -221,13 +358,19 @@ async function main(): Promise<void> {
 
       // Fail closed — identical contract to the nightly sweep and the
       // compactor backfill: a row we cannot record is a row we must not delete.
-      if (!await archiveForDelete(row as unknown as MemoryIndexRow, 'backfill', `exempt-tier dedup, superseded by ${keep.id}; signoff: ${SIGNOFF}`)) {
+      if (!await archiveForDelete(row.full, 'backfill', `exempt-tier dedup, superseded by ${keep.id}; signoff: ${SIGNOFF}`)) {
         console.log(`  ! archive refused ${row.id.slice(0, 8)} — NOT deleted`);
         skipped++;
-        continue;
+        halted = true;
+        break;
       }
       if (await store.deleteMemory(row.id)) deleted++;
-      else { console.log(`  ! delete failed ${row.id.slice(0, 8)}`); skipped++; }
+      else {
+        console.error(`  ! delete failed ${row.id.slice(0, 8)}. STOPPING.`);
+        skipped++;
+        halted = true;
+        break;
+      }
     }
   }
 

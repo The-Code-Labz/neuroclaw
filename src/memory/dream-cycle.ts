@@ -334,6 +334,7 @@ async function analyzeSession(session: SessionRow, slice: MessageSlice): Promise
   ).join('\n\n').slice(0, TRANSCRIPT_BUDGET_CHARS);
 
   const model = config.dream.model ?? config.background.model ?? config.voidai.model;
+  const localModel = config.dream.localModel;
   try {
     const resp = await bgChatCompletion({
       model,
@@ -351,10 +352,24 @@ async function analyzeSession(session: SessionRow, slice: MessageSlice): Promise
       // that could drift underneath a nightly job nobody watches.
       preferMinimax: true, fallbackToGemini: true,
       openrouterModel: config.background.geminiModel, label: 'dream:analyze',
+      // Local lane when DREAM_LOCAL_MODEL is set; unset = byte-identical to the
+      // remote-only call above. The minimax opts stay set DELIBERATELY: that is
+      // what `fallbackToRemote` degrades onto, so a local-lane outage lands on
+      // the flat-fee subscription rather than on metered OpenRouter.
+      preferLocal: !!localModel, localModel, fallbackToRemote: !!localModel,
+      localFrequencyPenalty: config.dream.localFrequencyPenalty,
     });
     const raw = resp.choices[0]?.message?.content ?? '';
-    // `transport` is the lane requested; `servedModel` reveals who answered.
-    const respMeta = { transport: 'minimax', ...describeCompletion(resp, ANALYSIS_MAX_TOKENS) };
+    // `transport` is the lane requested; `servedModel` reveals who answered. It
+    // was hardcoded 'minimax', which becomes a LIE the moment a local lane
+    // exists. This whole object is spread into the `dream_cycle.analysis.*`
+    // metrics and the warn log below, so a hardcoded label files every
+    // local-lane failure under minimax — and the local/remote split is exactly
+    // what anyone evaluating this lane would query. (It does NOT change
+    // classifyTruncation's verdict: that reads `transport` only to detect
+    // 'antigravity-stream'. Observability, not misclassification.)
+    const respMeta = { transport: localModel ? 'litellm' : 'minimax',
+                       ...describeCompletion(resp, ANALYSIS_MAX_TOKENS) };
 
     // Was a bare `JSON.parse(raw)`. Truncated output ("Unterminated string in
     // JSON at position N") threw, and the catch below discarded the entire
@@ -1070,6 +1085,7 @@ interface PlanOut {
 
 async function generatePlan(input: { decisions: string[]; patterns: string[]; procedures: string[]; insights: string[]; openTasks: string[] }): Promise<PlanOut | null> {
   const model = config.dream.model ?? config.background.model ?? config.voidai.model;
+  const localModel = config.dream.localModel;
   const userMsg = JSON.stringify(input, null, 2);
   try {
     const resp = await bgChatCompletion({
@@ -1081,9 +1097,16 @@ async function generatePlan(input: { decisions: string[]; patterns: string[]; pr
         { role: 'system', content: PLAN_SYSTEM },
         { role: 'user',   content: userMsg },
       ],
-    }, { preferMinimax: true, label: 'dream:plan' });
+      // NOTE: no `fallbackToGemini` here, unlike dream:analyze — that asymmetry
+      // predates this change and is preserved. `fallbackToRemote` therefore
+      // degrades onto MiniMax and stops there, which is correct for a
+      // once-a-night call on a flat-fee subscription.
+    }, { preferMinimax: true, label: 'dream:plan',
+         preferLocal: !!localModel, localModel, fallbackToRemote: !!localModel,
+         localFrequencyPenalty: config.dream.localFrequencyPenalty });
     const raw      = resp.choices[0]?.message?.content ?? '';
-    const respMeta = { transport: 'minimax', ...describeCompletion(resp, PLAN_MAX_TOKENS) };
+    const respMeta = { transport: localModel ? 'litellm' : 'minimax',
+                       ...describeCompletion(resp, PLAN_MAX_TOKENS) };
 
     const parsedJson = parseLlmJson(raw);
     if (!parsedJson) {

@@ -1,7 +1,7 @@
 {
   "name": "neuroclaw-v1",
   "version": "1.1.0",
-  "description": "NeuroClaw v1 — multi-agent registry, delegation, task assignment, and local dashboard",
+  "description": "NeuroClaw v1 \u2014 multi-agent registry, delegation, task assignment, and local dashboard",
   "type": "commonjs",
   "bin": {
     "nclaw": "dist/cli-code.js",
@@ -49,6 +49,7 @@
     "test:echo-guard": "tsx --test src/agent/memory-echo-guard.test.ts",
     "test:mem-decay": "tsx --test src/memory/memory-decay.test.ts",
     "test:dream-consolidation": "tsx --test src/memory/dream-consolidation.test.ts",
+    "test:dream-local-lane": "tsx --test src/memory/dream-local-lane.test.ts",
     "test:dream-prefix-blocking": "tsx --test src/memory/dream-prefix-blocking.test.ts",
     "test:dream-transform-gate": "tsx --test --experimental-test-module-mocks src/memory/dream-transform-gate.test.ts",
     "test:incomplete-turn": "tsx --test src/memory/incomplete-turn.test.ts",
@@ -122,6 +123,7 @@
     "test:mindmap-layout": "tsx --test src/dashboard/v2/src/memory/mindmap-layout.test.ts",
     "test:skill-forge-gate": "tsx --test src/system/skill-forge-gate.test.ts",
     "test:embed-space-migration": "tsx --test src/memory/embed-space-migration.test.ts",
+    "test:hnsw-ef-search": "tsx --test src/memory/hnsw-ef-search.test.ts",
     "test:kev-memtype": "tsx --test src/memory/kev-type-classifier.test.ts src/memory/cognition/judge-probability.test.ts",
     "test:embed-size-budget": "tsx --test src/memory/embed-size-budget.test.ts",
     "test:env-deletions": "tsx --test src/system/config-watcher-deletions.test.ts",

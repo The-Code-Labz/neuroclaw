@@ -23,7 +23,8 @@ import { join } from 'node:path';
 
 import {
   KEV_PERMANENCE_CRITERIA, KEV_PERMANENCE_INSTRUCTIONS, KEV_STANDING_RULE, KEV_PAST_EVENT,
-  KEV_DEMOTION_TARGET, buildTypeState, permanenceRank, isExemptTier, wouldRaisePermanence,
+  KEV_DEMOTION_TARGET, KEV_MEMTYPE_MARGIN_GATE,
+  buildTypeState, permanenceRank, isExemptTier, wouldRaisePermanence,
   classifyMemoryType, isKevTypeEnabled, isKevTypeArmed,
   setKevTypeDeps, clearKevTypeDeps,
 } from './kev-type-classifier';
@@ -266,15 +267,86 @@ test('9. indecisive (margin below the gate) returns the extractor type', async (
   } finally { clearKevTypeDeps(); }
 });
 
-test('9b. exactly AT the gate is decisive, one step below is not', async () => {
-  // The 18-of-30 decisive rate measured on live rows sits around this boundary,
-  // so an off-by-one in the comparison would quietly halve the feature.
-  for (const [margin, want] of [[KEV4B_MARGIN_GATE, 'applied'], [KEV4B_MARGIN_GATE - 1e-6, 'indecisive']] as const) {
+/**
+ * The gate this lane actually enforces: the HIGHER of the shared floor and the
+ * lane-local one. Computed, never written as a literal — the whole point of
+ * keeping both checks is that the effective bar is the max of the two, so a
+ * test that hardcoded 0.75 would stop testing the composition the moment
+ * either constant moved.
+ */
+const EFFECTIVE_GATE = Math.max(KEV4B_MARGIN_GATE, KEV_MEMTYPE_MARGIN_GATE);
+
+test('9b. exactly AT the effective gate is decisive, one step below is not', async () => {
+  // Retargeted 2026-11-23 from KEV4B_MARGIN_GATE to the effective gate. This
+  // test was CORRECT and failing: it pinned the shared 0.5 boundary, which this
+  // lane no longer honours on its own. An off-by-one here either halves the
+  // feature or re-admits the ~58%-precision band, so both sides are asserted.
+  for (const [margin, want] of [[EFFECTIVE_GATE, 'applied'], [EFFECTIVE_GATE - 1e-6, 'indecisive']] as const) {
     setKevTypeDeps({ askChoice: fakeAsk(KEV_PAST_EVENT, margin) as never });
     try {
       const v = await withEnv({ ...ON, MEMORY_KEV_TYPE_ARMED: 'true' },
         () => classifyMemoryType('procedural', 't', 's'));
       assert.equal(v.outcome, want, `margin ${margin} should be ${want}`);
+    } finally { clearKevTypeDeps(); }
+  }
+});
+
+test('9c. the lane gate is STRICTLY TIGHTER than the shared one', () => {
+  // Guards the reason this lane has its own constant at all. If someone
+  // "simplifies" KEV_MEMTYPE_MARGIN_GATE back down to 0.5 — or below — the
+  // tests above would all still pass while the lane silently returned to the
+  // configuration the independent labelling measured at ~58% precision.
+  assert.ok(KEV_MEMTYPE_MARGIN_GATE > KEV4B_MARGIN_GATE,
+    `lane gate ${KEV_MEMTYPE_MARGIN_GATE} must exceed the shared floor ${KEV4B_MARGIN_GATE} — ` +
+    'see the 2026-11-23 independent labelling in the module header');
+  assert.ok(KEV_MEMTYPE_MARGIN_GATE <= 1, 'a gate above 1 can never be cleared — the lane would be dead');
+});
+
+test('9d. the 0.5-0.75 band measured at ~58% precision is REFUSED', async () => {
+  // The regression guard proper, and the only test here keyed to real rows.
+  // Every margin below is an actual logged `shadow disagreement` whose verdict
+  // two independent labellers judged WRONG. Under the pre-2026-11-23 gate each
+  // of these would have been APPLIED, stripping permanence from a genuine
+  // standing rule. They must all defer now.
+  const WRONG_VERDICT_MARGINS = [
+    0.557,  // "Merge approval with logging and arm gates"
+    0.5595, // "Humanize tone rules and avoid instructor patterns"
+    0.5631, // "User prefers rambling philosophical discussions"
+    0.5922, // "Erina prefers mechanical fixes over voice changes"
+    0.7481, // "Fix lexical matcher scoring to include overlap"  <- highest error
+  ];
+  for (const margin of WRONG_VERDICT_MARGINS) {
+    assert.ok(margin >= KEV4B_MARGIN_GATE,
+      `fixture ${margin} is below the shared floor — it never reached this lane's gate, so it proves nothing`);
+    setKevTypeDeps({ askChoice: fakeAsk(KEV_PAST_EVENT, margin) as never });
+    try {
+      const v = await withEnv({ ...ON, MEMORY_KEV_TYPE_ARMED: 'true' },
+        () => classifyMemoryType('procedural', 't', 's'));
+      assert.equal(v.outcome, 'indecisive',
+        `margin ${margin} was applied — this is a verdict independent labellers judged WRONG`);
+      assert.equal(v.type, 'procedural', 'permanence was stripped from a row labelled a standing rule');
+    } finally { clearKevTypeDeps(); }
+  }
+});
+
+test('9e. the correctly-judged high-margin verdicts still pass', async () => {
+  // The other half of the trade. A threshold that refuses everything is not a
+  // fix, it is a silent disable — this lane has already shipped one of those.
+  // Every margin below is a logged verdict BOTH labellers judged correct, so the
+  // gate must still admit them or the feature has no remaining function.
+  const CORRECT_VERDICT_MARGINS = [
+    0.7761, // "Internal qbittorrent DNS via Technitium and NetBird"
+    0.791,  // "Deploy VoidAI Sonar-Pro to Novel and Manga Sanctuaries"
+    0.7967, // "Fix lexical matcher with stopwords and overlap scoring"
+    0.8077, // "Fix proxy rotation using httpx in containers"
+  ];
+  for (const margin of CORRECT_VERDICT_MARGINS) {
+    setKevTypeDeps({ askChoice: fakeAsk(KEV_PAST_EVENT, margin) as never });
+    try {
+      const v = await withEnv({ ...ON, MEMORY_KEV_TYPE_ARMED: 'true' },
+        () => classifyMemoryType('procedural', 't', 's'));
+      assert.equal(v.outcome, 'applied',
+        `margin ${margin} was refused — the gate is now so tight the lane does nothing`);
     } finally { clearKevTypeDeps(); }
   }
 });

@@ -32,10 +32,10 @@
  * CLASSIFY BEFORE REMEDIATING — "Classify null embeddings before
  * remediation" / "Silent failures lead to misclassification" (pinned)
  * -------------------------------------------------------------------------
- * embedText()/embedKbText() return null for THREE different reasons
- * (embeddings disabled globally, input under MEMORY_EMBEDDING_MIN_CHARS, or
- * a live API failure) and the caller cannot tell them apart from the return
- * value alone. Treating all three as "permanently unembeddable, archive it"
+ * embedText()/embedMemoryText() return null for FOUR different reasons
+ * (embeddings disabled globally, input under MEMORY_EMBEDDING_MIN_CHARS, a
+ * live API failure, or a vector from a metric space the corpus is not in)
+ * and the caller cannot tell them apart from the return value alone. Treating all three as "permanently unembeddable, archive it"
  * would be exactly the misclassification those findings warn about. This
  * script separates them BEFORE calling the embedder:
  *   - config.embeddings.enabled checked once at startup; refuses to run
@@ -47,7 +47,7 @@
  *     still under the floor, that is a STRUCTURAL failure, classified
  *     without ever touching the API.
  *   - Only a row whose combined source clears the floor AND still gets null
- *     back from embedKbText is counted as a TRANSIENT/API failure — logged,
+ *     back from embedMemoryText is counted as a TRANSIENT/API failure — logged,
  *     left untouched, safe to retry on a re-run. It is never routed to
  *     archive-delete; a failing third-party call is not evidence a row is
  *     junk.
@@ -83,14 +83,27 @@
  */
 import { Pool } from 'pg';
 import { config } from '../src/config';
-import { getSupabase } from '../src/db/supabase';
+import { withTx, closeWritePool, affected, toVectorLiteral, TX_BATCH_MAX } from './lib/memory-write-pool';
 import { getMemoryStore } from '../src/memory/memory-store';
 import { archiveForDelete } from '../src/memory/memory-archive';
 import { decayClassFor } from '../src/memory/memory-scorer';
-import { embedKbText } from '../src/kb/kb-embeddings';
+import { embedMemoryText } from '../src/kb/kb-embeddings';
 import type { MemoryIndexRow } from '../src/memory/memory-service';
 
 const APPLY = process.argv.includes('--apply');
+/**
+ * The irreversible half of this script, gated SEPARATELY from --apply.
+ *
+ * 2.1 does two very different things: ~1,497 embedding UPDATEs (reversible —
+ * re-embedding is idempotent and destroys nothing) and a handful of
+ * archive-deletes (unrecoverable). Signoff stringency scales with
+ * irreversibility, so those should not share one switch: without this flag,
+ * --apply performs the re-embeds and REPORTS the delete candidates without
+ * touching them. The delete bucket is also small and drifts with the corpus
+ * (it was 6 at review time and 7 a week later), so a signed-off count must be
+ * re-confirmed against the live number rather than ride along on a re-run.
+ */
+const INCLUDE_ARCHIVE_DELETES = process.argv.includes('--include-archive-deletes');
 const SIGNOFF = process.argv.find(a => a.startsWith('--jibril-signoff='))?.slice('--jibril-signoff='.length);
 
 // Same per-run checkpoint philosophy as 2.2 — an unbounded single pass has
@@ -153,32 +166,87 @@ function wantsReEmbed(row: NullEmbedRow): boolean {
   return row.importance >= RE_EMBED_IMPORTANCE_FLOOR || decayClassFor(row.type) === 'exempt';
 }
 
-type Disposition =
-  | { kind: 're-embedded' }
-  | { kind: 'structural' }   // combined title+summary still under the floor — never attempted
-  | { kind: 'api-failed' }   // cleared the floor, embedder still returned null — transient, retry later
-  | { kind: 'archived' }
-  | { kind: 'archive-refused' | 'delete-failed' };
-
-async function tryReEmbed(row: NullEmbedRow): Promise<Disposition> {
-  const source = [row.title, row.summary].filter(Boolean).join(' ').trim();
-  if (source.length < config.embeddings.minChars) {
+/**
+ * WRITE PATH — CORRECTED 2026-11-23 (see scripts/lib/memory-write-pool.ts)
+ * -------------------------------------------------------------------------
+ * The embedding UPDATEs previously went through `getSupabase()`. PostgREST
+ * executes every request as `authenticator`, which carries
+ * `statement_timeout=8s` on this instance — and each of these UPDATEs rewrites
+ * a 1536-dim vector plus its entry in a 688 MB HNSW index, so the per-row cost
+ * is not negligible and the ceiling is real. They now run over the dedicated
+ * least-privilege role (`memory_rw`, 600s) in batched transactions.
+ *
+ * WHY EMBED AND FLUSH ARE SEPARATE PHASES — a constraint, not a style choice
+ * -------------------------------------------------------------------------
+ * The obvious reading of "batch the UPDATEs, <=250 per transaction" is to open
+ * a transaction and loop embed+update inside it. That cannot work here:
+ * `embedMemoryText()` is a network round-trip to the embedding provider, and
+ * `memory_rw` carries `idle_in_transaction_session_timeout=120s`. A transaction
+ * held open across ~250 embedding requests sits idle between them and gets
+ * killed server-side mid-batch. So embedding happens with NO transaction held,
+ * and the resulting vectors are flushed afterwards in short transactions that
+ * do nothing but write.
+ */
+async function computeVector(row: NullEmbedRow): Promise<
+  | { kind: 'ready'; vector: number[]; model: string; source: string }
+  | { kind: 'structural' }
+  | { kind: 'api-failed' }
+> {
+  const text = [row.title, row.summary].filter(Boolean).join(' ').trim();
+  if (text.length < config.embeddings.minChars) {
     return { kind: 'structural' };
   }
-  const vector = await embedKbText(source);
-  if (!vector) {
+  // embedMemoryText, NOT embedKbText — these are two independent corpora in two
+  // different metric spaces. Memory is on the local lane (gte-Qwen2-1.5B-instruct);
+  // the KB is still pinned to text-embedding-3-small. embedKbText enforces the KB's
+  // pinned model and returns null for anything else, so calling it here made EVERY
+  // memory row look like a transient API failure: measured 2026-11-24, 1590/1590
+  // rows reported "api/transient failure" and not one vector was written, with no
+  // error surfaced anywhere. kb-embeddings.ts's own header documents this exact
+  // trap — embedMemoryText exists because of it, and it additionally enforces the
+  // corpus-space interlock (refuses a vector from a space the corpus is not in).
+  const res = await embedMemoryText(text);
+  if (!res) {
     return { kind: 'api-failed' };
   }
-  const { error } = await getSupabase()
-    .from('memory_index')
-    // Same shape job-worker.ts's _runEmbeddingJob writes for target='memory'.
-    .update({ embedding: vector, embedding_model: config.embeddings.model })
-    .eq('id', row.id);
-  if (error) {
-    console.log(`  ! embedding write failed ${row.id.slice(0, 8)}: ${error.message}`);
-    return { kind: 'api-failed' };
-  }
-  return { kind: 're-embedded' };
+  return { kind: 'ready', vector: res.vector, model: res.model, source: res.source };
+}
+
+/**
+ * Flush up to TX_BATCH_MAX embedding updates in ONE transaction, asserting the
+ * affected row count matches the batch size. A mismatch throws, and `withTx`
+ * rolls the batch back — so "half of batch 3 landed" is not a state this can
+ * end in. Same shape job-worker.ts's _runEmbeddingJob writes for target='memory'
+ * (embedding + embedding_model + embedding_source together — all three, see
+ * job-worker.ts:670), just over a raw connection, which requires the explicit
+ * `::vector` cast PostgREST would have done server-side.
+ *
+ * model/source come from the embedder's own response, NEVER from
+ * config.embeddings.model. The config value is the *configured* model, not
+ * necessarily the one that served the call (a fallback event can change the
+ * lane mid-run), and stamping it on someone else's vector would make
+ * provenance lie. That matters concretely: match_memories filters only
+ * `where embedding is not null` with no source predicate, so embedding_source
+ * is the ONLY way to audit which metric space a row actually sits in.
+ */
+async function flushBatch(
+  batch: Array<{ id: string; vector: number[]; model: string; source: string }>,
+): Promise<number> {
+  return withTx(async c => {
+    let n = 0;
+    for (const { id, vector, model, source } of batch) {
+      n += affected(await c.query(
+        'update memory_index set embedding = $1::vector, embedding_model = $2, embedding_source = $3 where id = $4',
+        [toVectorLiteral(vector), model, source, id],
+      ));
+    }
+    if (n !== batch.length) {
+      throw new Error(
+        `batch row-count mismatch: expected ${batch.length}, affected ${n} — rolling back this batch`,
+      );
+    }
+    return n;
+  });
 }
 
 async function main(): Promise<void> {
@@ -199,7 +267,7 @@ async function main(): Promise<void> {
   if (!config.embeddings.enabled) {
     console.error(
       'config.embeddings.enabled is false. Refusing to run — with embeddings disabled ' +
-      'globally, embedKbText() returns null for every row, which this script would otherwise ' +
+      'globally, embedMemoryText() returns null for every row, which this script would otherwise ' +
       'misreport as "structural" for the whole population (see file header: classify before remediating).',
     );
     process.exit(1);
@@ -229,6 +297,9 @@ async function main(): Promise<void> {
   let batched = 0;
   const store = await getMemoryStore();
 
+  // PHASE A — embed only. No transaction is held across these calls; see the
+  // header on computeVector for why that is mandatory and not cosmetic.
+  const pending: Array<{ id: string; vector: number[]; model: string; source: string }> = [];
   for (const row of reEmbedCandidates) {
     if (batched >= BATCH_CAP) break;
     batched++;
@@ -239,16 +310,46 @@ async function main(): Promise<void> {
       bump(source.length < config.embeddings.minChars ? 'structural (dry-run predicted)' : 're-embed (dry-run predicted)');
       continue;
     }
-    const disp = await tryReEmbed(row);
-    bump(disp.kind);
-    if (disp.kind === 'structural') console.log(`  - structural, left null ${row.id.slice(0, 8)} [${row.type}]`);
-    if (disp.kind === 'api-failed') console.log(`  - api/transient failure, left null ${row.id.slice(0, 8)} [${row.type}] — retry on re-run`);
+    const res = await computeVector(row);
+    if (res.kind === 'structural') {
+      bump('structural');
+      console.log(`  - structural, left null ${row.id.slice(0, 8)} [${row.type}]`);
+      continue;
+    }
+    if (res.kind === 'api-failed') {
+      bump('api-failed');
+      console.log(`  - api/transient failure, left null ${row.id.slice(0, 8)} [${row.type}] — retry on re-run`);
+      continue;
+    }
+    pending.push({ id: row.id, vector: res.vector, model: res.model, source: res.source });
+  }
+
+  // PHASE B — flush, <=TX_BATCH_MAX rows per transaction. This is checkpointing:
+  // a failure during batch k leaves batches 1..k-1 committed, batch k rolled
+  // back whole, and the remaining rows still NULL — so a re-run resumes exactly
+  // where this stopped with no bookkeeping to reconcile.
+  if (APPLY && pending.length) {
+    console.log(`\nFlushing ${pending.length} embedding update(s) in batches of <=${TX_BATCH_MAX}...`);
+    for (let i = 0; i < pending.length; i += TX_BATCH_MAX) {
+      const chunk = pending.slice(i, i + TX_BATCH_MAX);
+      const n = await flushBatch(chunk);
+      for (let k = 0; k < n; k++) bump('re-embedded');
+      console.log(`  batch ${Math.floor(i / TX_BATCH_MAX) + 1}: ${n} row(s) committed`);
+    }
   }
 
   for (const row of archiveCandidates) {
     if (batched >= BATCH_CAP) break;
     batched++;
     if (!APPLY) { bump('would archive-delete'); continue; }
+    if (!INCLUDE_ARCHIVE_DELETES) {
+      bump('HELD (irreversible — pass --include-archive-deletes)');
+      console.log(
+        `  held ${row.id.slice(0, 8)} [${row.type}] importance=${row.importance} ` +
+        `"${(row.title ?? '').slice(0, 48)}" — NOT deleted`,
+      );
+      continue;
+    }
 
     if (!await archiveForDelete(
       row as unknown as MemoryIndexRow,
@@ -280,4 +381,10 @@ async function main(): Promise<void> {
   console.log(`rows with embedding IS NULL remaining: ${postCount} (was ${preCount})`);
 }
 
-main().catch(err => { console.error(err); process.exit(1); });
+main()
+  .then(closeWritePool)
+  .catch(async err => {
+    await closeWritePool().catch(() => {});
+    console.error(err);
+    process.exit(1);
+  });

@@ -61,6 +61,21 @@ create table if not exists neuroclaw_kb.kb_code_examples (
 
 -- ── Match RPCs (called via supabase-js .rpc with db.schema = neuroclaw_kb) ────
 -- Table refs are schema-qualified so resolution never depends on runtime search_path.
+--
+-- Both RPCs below carry an INLINE `set hnsw.ef_search = 100`. That placement is
+-- load-bearing, not style: CREATE OR REPLACE FUNCTION resets pg_proc.proconfig
+-- to NULL (verified 2026-11-24), so an `ALTER FUNCTION ... SET` applied
+-- out-of-band is SILENTLY destroyed the next time this file is re-applied.
+-- Keeping the clause in the definition is the only form that survives.
+--
+-- Why 100 at all: pgvector's hnsw.ef_search defaults to 40 and is a hard CAP on
+-- how many candidates an HNSW-planned scan will ever return — not a perf knob.
+-- A request for 50 silently yields 40 well-ordered rows, with no error and no
+-- log line, and the lexical pass covers for the shortfall. It is currently
+-- INERT here (71 kb_pages rows => the planner picks an exact Seq Scan, and the
+-- tool clamps limit to 20 anyway); it becomes correct the moment the table
+-- grows enough for the planner to flip to the index. That flip is silent, which
+-- is exactly why the setting is pre-placed. See sql/2026-11-24-hnsw-ef-search.sql.
 
 create or replace function neuroclaw_kb.match_pages(
   query_embedding vector(1536),
@@ -74,7 +89,7 @@ create or replace function neuroclaw_kb.match_pages(
   content      text,
   metadata     jsonb,
   similarity   float
-) language plpgsql stable as $$
+) language plpgsql stable set hnsw.ef_search = 100 as $$
 begin
   return query
   select p.id, p.source_id, p.url, p.chunk_number, p.content, p.metadata,
@@ -100,7 +115,7 @@ create or replace function neuroclaw_kb.match_code_examples(
   summary      text,
   metadata     jsonb,
   similarity   float
-) language plpgsql stable as $$
+) language plpgsql stable set hnsw.ef_search = 100 as $$
 begin
   return query
   select c.id, c.source_id, c.url, c.chunk_number, c.content, c.summary, c.metadata,

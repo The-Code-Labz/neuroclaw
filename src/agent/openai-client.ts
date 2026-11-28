@@ -180,6 +180,32 @@ export interface BgChatOpts {
    */
   fallbackToRemote?: boolean;
   /**
+   * `preferLocal` lane ONLY: anti-repetition pressure, as an OpenAI-compat
+   * `frequency_penalty`.
+   *
+   * WHY THIS IS AN OPTION AND NOT JUST `args.frequency_penalty`. The local lane
+   * spreads `args` verbatim and, on failure with `fallbackToRemote`, the SAME
+   * `args` continue into the remote lane. So a penalty set by the caller would
+   * also be applied to MiniMax/Gemini — provider-serving stacks that are not
+   * observed to degenerate, and where damping a thinking-heavy model's token
+   * distribution is an unmeasured change to output quality. The mitigation is a
+   * property of the LANE (small quantized local weights), not of the request, so
+   * it has to be injected where the lane is chosen. Same reasoning, and the same
+   * shape, as `suppressReasoning` being applied inside `minimaxCreateParams`.
+   *
+   * WHY THE LANE NEEDS IT AT ALL. 2026-11-18: litellm/bumblebee/qwen3.5-9b
+   * degenerated inside a SINGLE completion — step_count=1, 10,216 output tokens
+   * over 259s, the same half-dozen sentences repeated ~80 times. The Agents SDK
+   * plane was given `maxTokensLitellm` + `frequencyPenaltyLitellm` for exactly
+   * that failure (config.ts, openaiAgents); this lane inherited neither.
+   *
+   * Undefined / 0 / NaN => field omitted entirely. Deliberately NOT sent as an
+   * explicit 0: absent and 0 are the same intent here, and some OpenAI-compatible
+   * upstreams treat a present-but-zero sampling knob differently from an absent
+   * one. Omission is the safer no-op.
+   */
+  localFrequencyPenalty?: number;
+  /**
    * Route this call to OpenRouter google/gemini-2.5-flash-lite instead of the
    * default VoidAI gpt-4.1-nano. Set true ONLY for nuanced-inference callers
    * (memory-extractor, user-profiler) where gemini's reasoning edge matters.
@@ -300,7 +326,7 @@ export async function bgChatCompletion(
     }
     try {
       return finishBgResponse(await withHealthReport('litellm', () =>
-        getLocalBgClient().chat.completions.create({ ...args, model, stream: false })),
+        getLocalBgClient().chat.completions.create(localCreateParams(args, model, opts))),
         opts, 'litellm', model);
     } catch (err) {
       if (!shouldFallbackAfterLocalError(opts, err)) throw err;
@@ -338,6 +364,37 @@ export async function bgChatCompletion(
   const model = opts.voidaiModel || config.background.voidaiModel;
   return finishBgResponse(await withHealthReport('voidai', () =>
     getVoidaiBgClient().chat.completions.create({ ...args, model, stream: false })), opts, 'voidai', model);
+}
+
+/**
+ * Build the LOCAL (litellm) create params, injecting anti-repetition pressure.
+ *
+ * Exported for the same reason `minimaxCreateParams` is: the whole point of this
+ * function is WHICH key reaches the proxy, and no behavioural test can observe
+ * that. An unrecognised or wrongly-nested sampling parameter is silently dropped
+ * by most OpenAI-compatible endpoints, so a request carrying a typo returns a
+ * perfectly normal completion and a passing test. That exact shape already bit
+ * this deployment once — `chat_template_kwargs` looked applied in a local probe
+ * and LiteLLM was stripping it before it reached the GPU.
+ *
+ * `args.frequency_penalty` WINS when the caller set one. The injected value is a
+ * lane default, not an override: a caller that has measured its own value for its
+ * own prompt should keep it, and silently replacing a deliberate setting with a
+ * global default is how a tuned call quietly stops being tuned.
+ */
+export function localCreateParams(
+  args: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
+  model: string,
+  opts: BgChatOpts,
+): OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming {
+  const base = { ...args, model, stream: false as const };
+  if (args.frequency_penalty !== undefined && args.frequency_penalty !== null) return base;
+  const fp = opts.localFrequencyPenalty;
+  // Guards NaN as well as 0/undefined: parseFloat on a malformed env value yields
+  // NaN, and `NaN > 0` is false, so a typo'd DREAM_LOCAL_FREQUENCY_PENALTY omits
+  // the field rather than serialising `"frequency_penalty": null` into the body.
+  if (typeof fp !== 'number' || !(fp > 0)) return base;
+  return { ...base, frequency_penalty: fp };
 }
 
 /**
