@@ -157,3 +157,51 @@ test('D: numeric targets (IP, pure-digit id) stay scoped per machine', async () 
   }) as { ok: boolean; error?: string };
   assert.ok(!/storm-breaker/i.test(third.error ?? ''), 'third host must not inherit the pure-digit storm');
 });
+
+// ── E/F: policy refusals vs real faults (2026-11-27) ────────────────────────
+// bash_run's guards (deploy-tree deps guard, hard-deny denylist) return
+// ok:false before anything runs. classifyOutcome reads that as 'permanent', so
+// each refusal used to count toward the breaker and three probes near a guarded
+// path disabled the shell for the rest of the run. errorType 'policy' marks a
+// refusal as a decision about ONE argument, not a fault in the tool.
+
+const POLICY_REFUSAL = {
+  ok: false, exit_code: null, signal: null, stdout: '',
+  stderr: "Refused: 'node_modules' resolves to the deploy tree's dependency directory.",
+  duration_ms: 0, truncated: false, command: 'rm -rf node_modules', cwd: '/home/neuroclaw-v1',
+  errorType: 'policy',
+};
+
+test('E: policy refusals never feed the storm-breaker', async () => {
+  const runId = randomUUID();
+  for (let i = 0; i < 6; i++) {
+    const out = await mw.invokeTool({
+      name: 'bash_run',
+      args: { command: 'rm -rf node_modules' },
+      ctx: fakeCtx(runId),
+      run: async () => ({ ...POLICY_REFUSAL }),
+    }) as { ok: boolean; stderr?: string; error?: string };
+    assert.equal(out.ok, false);
+    assert.match(out.stderr ?? '', /Refused/, 'the real refusal reason must pass through');
+    assert.ok(!out.error || !/storm-breaker/i.test(out.error),
+      `refusal ${i + 1} must not be breaker-suppressed`);
+  }
+});
+
+// Negative control: without this, test E would also pass if the breaker were
+// simply broken for bash_run. A genuine fault must still trip it.
+test('F: a genuine bash_run fault still trips the breaker', async () => {
+  const runId = randomUUID();
+  let last: { ok: boolean; error?: string } | undefined;
+  for (let i = 0; i < 3; i++) {
+    last = await mw.invokeTool({
+      name: 'bash_run',
+      args: { command: 'uptime' },
+      ctx: fakeCtx(runId),
+      // No errorType: a spawn failure, which is a real tool fault.
+      run: async () => ({ ok: false, error: 'spawn ENOENT: /bin/bash not found' }),
+    }) as { ok: boolean; error?: string };
+  }
+  assert.ok(/storm-breaker/i.test(last?.error ?? ''),
+    'real faults must still suppress at threshold — otherwise test E proves nothing');
+});

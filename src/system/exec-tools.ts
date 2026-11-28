@@ -176,6 +176,11 @@ export interface BashRunResult {
   secrets_denied?:  string[];
   /** Requested broker secrets absent from the broker. Present only when non-empty. */
   secrets_missing?: string[];
+  /** Set to 'policy' when the call was refused by a guard rather than attempted.
+   *  The tool boundary keeps these out of the self-heal storm-breaker: a policy
+   *  refusal is a deliberate decision about ONE command, not evidence the tool
+   *  is unhealthy, and counting it locks bash_run out for the rest of the run. */
+  errorType?: 'policy';
 }
 
 export async function bashRun(opts: BashRunOpts): Promise<BashRunResult> {
@@ -193,7 +198,7 @@ export async function bashRun(opts: BashRunOpts): Promise<BashRunResult> {
       ok: false, exit_code: null, signal: null,
       stdout: '',
       stderr: `Refused: ${depsWipe}. Deleting it takes the dashboard down (systemd execs node_modules/.bin/tsx) and breaks every agent worktree, which symlinks the same directory. To rebuild dependencies run 'npm ci' in /home/neuroclaw-v1 instead — it does not need the directory removed first.`,
-      duration_ms: 0, truncated: false, command, cwd,
+      duration_ms: 0, truncated: false, command, cwd, errorType: 'policy',
     };
   }
 
@@ -204,7 +209,7 @@ export async function bashRun(opts: BashRunOpts): Promise<BashRunResult> {
     return {
       ok: false, exit_code: null, signal: null,
       stdout: '', stderr: `Refused: command matched hard-deny pattern '${denied}'.`,
-      duration_ms: 0, truncated: false, command, cwd,
+      duration_ms: 0, truncated: false, command, cwd, errorType: 'policy',
     };
   }
   checkFsBoundary(cwd);

@@ -85,3 +85,51 @@ test('non-rm commands that merely mention node_modules are unaffected', () => {
 test('a command whose name merely ends in rm is not treated as rm', () => {
   assert.equal(isProtectedDepsWipe('npm run charm node_modules', root, root), null);
 });
+
+// ── Operand scoping (2026-11-27 false-positive fix) ──────────────────────────
+// The first version scanned every token in the command, so any command that
+// merely MENTIONED the deploy tree was refused even when its rm target was
+// somewhere else entirely. Operands now belong to the rm that owns them.
+
+test('a cd into the deploy tree does not make an unrelated rm a wipe', () => {
+  assert.equal(isProtectedDepsWipe(`cd ${root} && rm -rf /tmp/unrelated-scratch`, '/tmp', root), null);
+  assert.equal(isProtectedDepsWipe(`cd ${root} && rm -rf dist`, '/tmp', root), null);
+  assert.equal(isProtectedDepsWipe(`cd ${root}/src && rm -f /tmp/a.log`, '/tmp', root), null);
+});
+
+test('naming the deploy tree as a non-rm argument is not a wipe', () => {
+  assert.equal(isProtectedDepsWipe(`tar -czf /tmp/a.tgz ${root}/src && rm -f /tmp/a.tgz`, '/tmp', root), null);
+  assert.equal(isProtectedDepsWipe(`cp -r ${root}/node_modules /tmp/backup && rm -rf /tmp/backup`, '/tmp', root), null);
+});
+
+// The mirror image of the fix above: scoping operands to the rm would have
+// opened this hole, because `cd <tree> && rm -rf node_modules` was previously
+// caught only as a side effect of the cd argument being scanned. The guard
+// tracks cd so the relative operand still resolves onto the deploy tree.
+test('cd into the deploy tree then wiping relative deps is still refused', () => {
+  assert.ok(isProtectedDepsWipe(`cd ${root} && rm -rf node_modules`, '/tmp', root));
+  assert.ok(isProtectedDepsWipe(`cd ${root} && rm -rf ./node_modules/`, '/tmp', root));
+  assert.ok(isProtectedDepsWipe(`cd ${root}/src && rm -rf ../node_modules`, '/tmp', root));
+  assert.ok(isProtectedDepsWipe(`cd ${worktree} && rm -rf node_modules`, '/tmp', root));
+});
+
+test('an unexpandable cd target makes relative operands fail closed', () => {
+  // We can no longer prove where `node_modules` lands, so it is refused.
+  assert.ok(isProtectedDepsWipe('cd $SOME_DIR && rm -rf node_modules', '/tmp', root));
+  assert.ok(isProtectedDepsWipe('cd && rm -rf node_modules', '/tmp', root));
+  // An absolute operand is unaffected by the unknown cwd and stays allowed.
+  assert.equal(isProtectedDepsWipe('cd $SOME_DIR && rm -rf /tmp/scratch', '/tmp', root), null);
+});
+
+test('rm reached through a wrapper or shell keyword is still seen', () => {
+  assert.ok(isProtectedDepsWipe('sudo rm -rf node_modules', root, root));
+  assert.ok(isProtectedDepsWipe('FOO=bar rm -rf node_modules', root, root));
+  assert.ok(isProtectedDepsWipe('if true; then rm -rf node_modules; fi', root, root));
+  assert.ok(isProtectedDepsWipe('/bin/rm -rf node_modules', root, root));
+  assert.ok(isProtectedDepsWipe('find . -name x | xargs rm -rf node_modules', root, root));
+});
+
+test('the -- operand terminator is not mistaken for a path', () => {
+  assert.ok(isProtectedDepsWipe('rm -rf -- node_modules', root, root));
+  assert.equal(isProtectedDepsWipe('rm -rf -- dist', root, root), null);
+});
