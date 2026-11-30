@@ -33,11 +33,21 @@ import type { MemoryStore } from './memory-store';
 import type { MemoryIndexInput, MemoryIndexRow } from './memory-service';
 import {
   withMemoryDefense, scanIndexInput, scanUpdatePatch,
-  CONTENT_WRITE_METHODS, buildDefenseEvent,
+  CONTENT_WRITE_METHODS, buildDefenseEvent, setDefenseTelemetrySink,
+  type DefenseEvent,
 } from './memory-defense-store';
 import {
   configureMemoryDefense, resetMemoryDefenseConfig, scanAndRedact, redactionToken,
 } from './memory-defense';
+
+// SUITE HYGIENE — non-negotiable, first thing after imports. Every scan below
+// emits one hive event per hit, and until the sink seam existed those events
+// went to the LIVE hive: five weeks of production telemetry (2026-10-21 →
+// 11-29) was 534 rows from this file, one fingerprint, drowning the pattern's
+// real signal at 0/535. Capture instead of writing; the events are also
+// asserted on below, so the seam's wiring is itself under test.
+const emitted: DefenseEvent[] = [];
+setDefenseTelemetrySink((ev) => { emitted.push(ev); });
 
 const SALT = 'test-salt-not-a-real-secret';
 const SECRET = `sk-ant-api03-${'A'.repeat(24)}`;
@@ -173,6 +183,20 @@ test('telemetry carries pattern + fingerprint and NOT the plaintext', () => {
   assert.equal(ev.metadata.memory_id, 'mem-9');
   assert.equal(ev.agentId, 'agent-x');
   assert.equal(ev.metadata.match_len, SECRET.length);
+});
+
+test('a scanned write EMITS through the injected sink — the seam is wired', async () => {
+  // If reportHits is ever rewired to call logHive directly again, the capture
+  // above stays empty, this fails, and — more importantly — suite runs are
+  // writing to the live hive again. One event per hit, plaintext-free.
+  enforcing();
+  const { store } = fakeStore();
+  const before = emitted.length;
+  await withMemoryDefense(store).indexMemory({ type: 'insight', title: `t ${SECRET}` });
+  assert.equal(emitted.length, before + 1, 'scan did not emit through the telemetry sink');
+  const ev = emitted[emitted.length - 1];
+  assert.equal(ev.metadata.pattern, 'anthropic_api_key');
+  assert.ok(!JSON.stringify(ev).includes(SECRET), 'emitted event leaked the plaintext');
 });
 
 /* ------------------------------------- method-set guard (enforcement 2 & 3) */

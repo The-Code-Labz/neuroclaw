@@ -22,6 +22,13 @@ import {
   DEFENSE_PATTERNS, scanAndRedact, configureMemoryDefense,
   resetMemoryDefenseConfig, redactionToken,
 } from './memory-defense';
+import { setDefenseTelemetrySink } from './memory-defense-store';
+
+// Suite hygiene: this file only exercises the scanner (which never reports),
+// but if a future test here touches a report path, its synthetic hits must not
+// reach the live hive — five weeks of calibration data was 97% suite noise
+// before this seam existed. No-op, not capture: nothing here asserts on it.
+setDefenseTelemetrySink(() => {});
 
 const SALT = 'test-salt-not-a-real-secret';
 
