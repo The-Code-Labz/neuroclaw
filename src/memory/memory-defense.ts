@@ -74,7 +74,13 @@ const RG = String.raw`(?![A-Za-z0-9_\-㐀-䶿一-鿿぀-ヿ가-힯])`;
  *   leading `<`, `${`, `{{`, `[`  — bracketed stand-ins and pure template
  *                                   interpolation: <pw>, ${VAR}, {{t}}, [x]
  *   keyword shapes                — redact / placeholder / changeme / yourpass /
- *                                   example (substring), password / pw (whole)
+ *                                   example (substring), password / pass / pw
+ *                                   (whole). `pass` added on Nightwing's PR #10
+ *                                   review: live row 16da9eea holds the doc
+ *                                   template `socks5://user:pass@`, and a
+ *                                   password literally equal to `pass` is a
+ *                                   placeholder or a triviality either way —
+ *                                   suppression stays telemetry-visible.
  * A bare `$VAR` is deliberately NOT a tell: it is indistinguishable from a real
  * password that happens to start with `$`, and no verified FP in the corpus
  * used one (every live interpolation was the `${…}` brace form). A miss here
@@ -85,7 +91,7 @@ export type CaptureClass = 'credential' | 'placeholder';
 
 const PLACEHOLDER_LEAD = /^(?:<|\$\{|\{\{|\[)/;
 const PLACEHOLDER_WORD = /redact|placeholder|changeme|yourpass|example/i;
-const PLACEHOLDER_EXACT = /^(?:password|pw)$/i;
+const PLACEHOLDER_EXACT = /^(?:password|pass|pw)$/i;
 
 export function isPlaceholderSecret(secret: string): boolean {
   return PLACEHOLDER_LEAD.test(secret)

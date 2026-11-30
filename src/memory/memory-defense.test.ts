@@ -170,9 +170,10 @@ test('Luhn: a valid test PAN with separators is caught', () => {
  * REGRESSION FIXTURES — the 8 live neuroclaw_kb.memory_index rows Nightwing
  * verified as false positives on 2026-11-29 (the rule was 8/8 FP on this
  * corpus; row 05e2f224 was escalated as a live credential at rest and was a
- * template). Spans are the exact stored match text — all confirmed template
- * placeholders, so committing them leaks nothing. Row ids stay in the test
- * names so a future failure names the memory row it would have destroyed.
+ * template), plus 2 more his PR #10 review surfaced. Spans are the exact
+ * stored match text — all confirmed template placeholders, so committing them
+ * leaks nothing. Row ids stay in the test names so a future failure names the
+ * memory row it would have destroyed.
  *
  * `firesRule` marks the rows the CURRENT scheme class reaches (postgres /
  * postgresql). The other six are https/socks5h shapes the bank does not match
@@ -188,6 +189,11 @@ const PLACEHOLDER_ROWS: Array<{ row: string; span: string; firesRule: boolean }>
   { row: 'd30937f9', span: 'https://oauth2:${TOKEN}@',                       firesRule: false },
   { row: 'e51f6ac1', span: 'https://x-access-token:${TOKEN}@',               firesRule: false },
   { row: 'e7fa61de', span: 'https://oauth2:<pat>@',                          firesRule: false },
+  // Added on Nightwing's PR #10 review — the rows a scheme-class widening
+  // would actually hit first. 16da9eea's `pass` forced PLACEHOLDER_EXACT to
+  // grow; 0858a615 was the 7th unpinned https row his sweep found.
+  { row: '16da9eea', span: 'socks5://user:pass@',                           firesRule: false },
+  { row: '0858a615', span: 'https://oauth2:<token>@',                       firesRule: false },
 ];
 
 for (const { row, span, firesRule } of PLACEHOLDER_ROWS) {
@@ -246,7 +252,7 @@ test('isPlaceholderSecret pins the verified taxonomy — and only that taxonomy'
     '<pw>', '<password>', '<pat>', '<SHARED_GITHUB_PAT>', '<username>',
     '${SHARED_GITHUB_PAT}', '${TOKEN}', '{{token}}', '[token]',
     'changeme', 'CHANGEME', 'yourpass', 'yourpassword', 'example',
-    'REDACTED', 'placeholder', 'password', 'PASSWORD', 'pw',
+    'REDACTED', 'placeholder', 'password', 'PASSWORD', 'pass', 'pw',
   ]) {
     assert.equal(isPlaceholderSecret(s), true, `placeholder not recognised: ${s}`);
   }
