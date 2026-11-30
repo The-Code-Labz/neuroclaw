@@ -33,12 +33,21 @@ import type { MemoryStore } from './memory-store';
 import type { MemoryIndexInput, MemoryIndexRow } from './memory-service';
 import {
   withMemoryDefense, scanIndexInputDetailed, scanUpdatePatch,
-  CONTENT_WRITE_METHODS, buildDefenseEvent,
-  setDefenseEventSink, type DefenseEvent,
+  CONTENT_WRITE_METHODS, buildDefenseEvent, setDefenseTelemetrySink,
+  type DefenseEvent,
 } from './memory-defense-store';
 import {
   configureMemoryDefense, resetMemoryDefenseConfig, scanAndRedact, redactionToken,
 } from './memory-defense';
+
+// SUITE HYGIENE — non-negotiable, first thing after imports. Every scan below
+// emits one hive event per hit, and until the sink seam existed those events
+// went to the LIVE hive: five weeks of production telemetry (2026-10-21 →
+// 11-29) was 534 rows from this file, one fingerprint, drowning the pattern's
+// real signal at 0/535. Capture instead of writing; the events are also
+// asserted on below, so the seam's wiring is itself under test.
+const emitted: DefenseEvent[] = [];
+setDefenseTelemetrySink((ev) => { emitted.push(ev); });
 
 const SALT = 'test-salt-not-a-real-secret';
 const SECRET = `sk-ant-api03-${'A'.repeat(24)}`;
@@ -176,6 +185,20 @@ test('telemetry carries pattern + fingerprint and NOT the plaintext', () => {
   assert.equal(ev.metadata.match_len, SECRET.length);
 });
 
+test('a scanned write EMITS through the injected sink — the seam is wired', async () => {
+  // If reportHits is ever rewired to call logHive directly again, the capture
+  // above stays empty, this fails, and — more importantly — suite runs are
+  // writing to the live hive again. One event per hit, plaintext-free.
+  enforcing();
+  const { store } = fakeStore();
+  const before = emitted.length;
+  await withMemoryDefense(store).indexMemory({ type: 'insight', title: `t ${SECRET}` });
+  assert.equal(emitted.length, before + 1, 'scan did not emit through the telemetry sink');
+  const ev = emitted[emitted.length - 1];
+  assert.equal(ev.metadata.pattern, 'anthropic_api_key');
+  assert.ok(!JSON.stringify(ev).includes(SECRET), 'emitted event leaked the plaintext');
+});
+
 /* ------------------------------------- method-set guard (enforcement 2 & 3) */
 
 test('CONTENT_WRITE_METHODS is exactly the two content writers', () => {
@@ -308,11 +331,11 @@ test('indexMemory: defense event carries the REAL row id (post-insert reporting)
   enforcing();
   const { store } = fakeStore();
   const events: DefenseEvent[] = [];
-  setDefenseEventSink((ev) => events.push(ev));
+  setDefenseTelemetrySink((ev) => events.push(ev));
   try {
     await withMemoryDefense(store).indexMemory({ type: 'insight', title: `note ${SECRET}` });
   } finally {
-    setDefenseEventSink(null);
+    setDefenseTelemetrySink(null);
   }
   assert.equal(events.length, 1, 'expected exactly one defense event');
   assert.equal(events[0].metadata.memory_id, 'row-1',
@@ -323,11 +346,11 @@ test('updateMemory: defense event carries the patched row id', async () => {
   enforcing();
   const { store } = fakeStore();
   const events: DefenseEvent[] = [];
-  setDefenseEventSink((ev) => events.push(ev));
+  setDefenseTelemetrySink((ev) => events.push(ev));
   try {
     await withMemoryDefense(store).updateMemory('mem-7', { summary: `s ${SECRET}` });
   } finally {
-    setDefenseEventSink(null);
+    setDefenseTelemetrySink(null);
   }
   assert.equal(events.length, 1);
   assert.equal(events[0].metadata.memory_id, 'mem-7');
@@ -338,14 +361,14 @@ test('indexMemory: a failed insert reports NOTHING (no phantom redaction events)
   const { store } = fakeStore();
   store.indexMemory = async () => { throw new Error('db down'); };
   const events: DefenseEvent[] = [];
-  setDefenseEventSink((ev) => events.push(ev));
+  setDefenseTelemetrySink((ev) => events.push(ev));
   try {
     await assert.rejects(
       () => withMemoryDefense(store).indexMemory({ type: 'insight', title: `note ${SECRET}` }),
       /db down/,
     );
   } finally {
-    setDefenseEventSink(null);
+    setDefenseTelemetrySink(null);
   }
   assert.equal(events.length, 0, 'no row landed, so no redaction event may exist');
 });

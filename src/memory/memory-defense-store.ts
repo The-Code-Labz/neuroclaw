@@ -110,11 +110,37 @@ export function buildDefenseEvent(
   };
 }
 
-/** Test seam — when set, defense events go to the sink instead of the hive.
- *  Exists so a test can assert the memory_id plumbing without a DB. */
-let eventSink: ((ev: DefenseEvent) => void) | null = null;
-export function setDefenseEventSink(fn: ((ev: DefenseEvent) => void) | null): void {
-  eventSink = fn;
+/**
+ * Where defense events go. Injectable for exactly one reason: the test suite.
+ *
+ * Until this seam existed, every suite run that exercised the scanner wrote its
+ * synthetic hits into the LIVE hive via logHive — 534 rows over five weeks
+ * (2026-10-21 → 11-29), all one fingerprint (the fixture key under the test
+ * salt), which buried the pattern's real signal-to-noise at 0/535 and made a
+ * genuine leak indistinguishable from test traffic. Guarding at the recorder
+ * (logHive) was rejected: the recorder cannot tell a test hit from a real one,
+ * and any heuristic there (env sniffing, pattern blocklists) would sit on the
+ * production telemetry path. The seam belongs at the emitter, where the caller
+ * knows whether its hits are real.
+ *
+ * This is the ONLY sink seam — the memory_id plumbing tests capture through it
+ * too (a capturing sink replaces the hive sink until `null` restores it).
+ */
+export type DefenseTelemetrySink = (ev: DefenseEvent) => void;
+
+function hiveSink(ev: DefenseEvent): void {
+  logHive('memory_redacted', ev.summary, ev.agentId, ev.metadata);
+}
+
+let telemetrySink: DefenseTelemetrySink = hiveSink;
+
+/**
+ * Replace the telemetry sink. Tests must inject a no-op (or capturing) sink
+ * before exercising any scan path; pass `null` to restore the live hive sink.
+ * Production code must never call this.
+ */
+export function setDefenseTelemetrySink(sink: DefenseTelemetrySink | null): void {
+  telemetrySink = sink ?? hiveSink;
 }
 
 function reportHits(hits: DefenseHit[], memoryId: string | null, agentId?: string | null): void {
@@ -123,9 +149,8 @@ function reportHits(hits: DefenseHit[], memoryId: string | null, agentId?: strin
   // reads to tell a recurring false positive from a real leak.
   for (const h of hits) {
     const ev = buildDefenseEvent(h, memoryId, agentId);
-    if (eventSink) { eventSink(ev); continue; }
     try {
-      logHive('memory_redacted', ev.summary, ev.agentId, ev.metadata);
+      telemetrySink(ev);
     } catch (err) {
       // Telemetry must never be the reason a redaction does not happen — the
       // redaction has already been applied to the text we are returning.
