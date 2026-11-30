@@ -42,6 +42,12 @@ export interface DefensePattern {
   luhn?: boolean;
   /** True → pattern does not fire at all unless defenseAggressive is on. */
   aggressiveOnly?: boolean;
+  /**
+   * Classify the match's secret capture. 'placeholder' suppresses the hit to
+   * LOG_ONLY telemetry (never redacted, never write-refused) with capture_class
+   * recorded — see the 2026-11-29 provenance note and the guard block below.
+   */
+  classifyCapture?: (match: string) => CaptureClass;
   notes: string;
 }
 
@@ -51,6 +57,58 @@ export interface DefensePattern {
  * IS the boundary); `credit_card_candidate` carries its own hex+dash UUID guard. */
 const LG = String.raw`(?<![A-Za-z0-9_\-㐀-䶿一-鿿぀-ヿ가-힯])`;
 const RG = String.raw`(?![A-Za-z0-9_\-㐀-䶿一-鿿぀-ヿ가-힯])`;
+
+/* --------------------------------------------- placeholder capture guard */
+
+/**
+ * 'placeholder' means the captured secret span is visibly a STAND-IN — `<pw>`,
+ * `${SHARED_GITHUB_PAT}`, `{{token}}` — prose that describes a credential
+ * rather than one that contains it. Such a match must never be redacted or
+ * refuse a write: doing so destroys accurate documentation while protecting
+ * nothing. It is still recorded (LOG_ONLY, capture_class='placeholder') so an
+ * over-broad guard can never silently swallow a real secret — suppression is
+ * always visible in telemetry.
+ *
+ * Taxonomy verified by Nightwing 2026-11-29 against the 8 live false-positive
+ * rows (8/8 for db_uri_with_password at the time):
+ *   leading `<`, `${`, `{{`, `[`  — bracketed stand-ins and pure template
+ *                                   interpolation: <pw>, ${VAR}, {{t}}, [x]
+ *   keyword shapes                — redact / placeholder / changeme / yourpass /
+ *                                   example (substring), password / pass / pw
+ *                                   (whole). `pass` added on Nightwing's PR #10
+ *                                   review: live row 16da9eea holds the doc
+ *                                   template `socks5://user:pass@`, and a
+ *                                   password literally equal to `pass` is a
+ *                                   placeholder or a triviality either way —
+ *                                   suppression stays telemetry-visible.
+ * A bare `$VAR` is deliberately NOT a tell: it is indistinguishable from a real
+ * password that happens to start with `$`, and no verified FP in the corpus
+ * used one (every live interpolation was the `${…}` brace form). A miss here
+ * fails visible — the hit stays REDACT-actionable — rather than silently
+ * suppressing a real secret.
+ */
+export type CaptureClass = 'credential' | 'placeholder';
+
+const PLACEHOLDER_LEAD = /^(?:<|\$\{|\{\{|\[)/;
+const PLACEHOLDER_WORD = /redact|placeholder|changeme|yourpass|example/i;
+const PLACEHOLDER_EXACT = /^(?:password|pass|pw)$/i;
+
+export function isPlaceholderSecret(secret: string): boolean {
+  return PLACEHOLDER_LEAD.test(secret)
+    || PLACEHOLDER_WORD.test(secret)
+    || PLACEHOLDER_EXACT.test(secret);
+}
+
+/**
+ * db_uri_with_password match shape is `scheme://user:password@`. The user class
+ * excludes `:` and the password class excludes `@`, so the FIRST `:` after the
+ * scheme delimiter and the trailing `@` bound the password exactly.
+ */
+export function classifyDbUriPassword(match: string): CaptureClass {
+  const userinfo = match.slice(match.indexOf('://') + 3, -1);
+  const secret = userinfo.slice(userinfo.indexOf(':') + 1);
+  return isPlaceholderSecret(secret) ? 'placeholder' : 'credential';
+}
 
 /**
  * PATTERN TABLE PROVENANCE — read before interpreting DRY_RUN evidence.
@@ -73,6 +131,17 @@ const RG = String.raw`(?![A-Za-z0-9_\-㐀-䶿一-鿿぀-ヿ가-힯])`;
  * The `confidence` values are PRIORS, not measured rates. Upstream (Hindsight)
  * has no confidence field at all — the tiering is ours, and recalibrating it
  * against the DRY_RUN window is step 3 of the rollout, not an optional polish.
+ *
+ * 2026-11-29 — `db_uri_with_password` gained a placeholder capture guard
+ * (`classifyCapture`) after Nightwing verified an 8/8 false-positive rate
+ * against live neuroclaw_kb.memory_index on nexus-1: every match was a
+ * documentation TEMPLATE (`postgres://memory_ro.5811:<pw>@…`,
+ * `x-access-token:${SHARED_GITHUB_PAT}@…`), not a credential. Row 05e2f224 was
+ * escalated as a live credential at rest and was nothing of the kind. A
+ * placeholder match is now suppressed to LOG_ONLY telemetry with its
+ * capture_class recorded — never redacted, never write-refused — so enforce
+ * mode cannot silently destroy accurate operational prose, and the classifier
+ * itself stays measurable in the dry-run window before §1.8 step 3.
  */
 export const DEFENSE_PATTERNS: DefensePattern[] = [
   {
@@ -175,7 +244,8 @@ export const DEFENSE_PATTERNS: DefensePattern[] = [
     id: 'db_uri_with_password', label: 'DB connection URI with password', class: 'CREDENTIAL',
     confidence: 0.96, action: 'REDACT',
     regex: new RegExp(LG + String.raw`(?:postgres(?:ql)?|mysql|mariadb|rediss?|mongodb(?:\+srv)?|amqp)://[^\s/:@]{1,64}:[^\s/@]{4,128}@`),
-    notes: 'Requires user:pass@ — `postgres://user@host/db` (no password) and `redis://localhost:6379` (no userinfo) must not fire. Password min 4 kills the empty-password shape. No RG: the match ends on the literal `@`, and the host that follows is legal trailing context, so a right guard would reject every real URI.',
+    classifyCapture: classifyDbUriPassword,
+    notes: 'Requires user:pass@ — `postgres://user@host/db` (no password) and `redis://localhost:6379` (no userinfo) must not fire. Password min 4 kills the empty-password shape. No RG: the match ends on the literal `@`, and the host that follows is legal trailing context, so a right guard would reject every real URI. classifyCapture (2026-11-29): a placeholder password (`<pw>`, `${SHARED_GITHUB_PAT}`, `changeme`, …) suppresses the hit to LOG_ONLY — the rule measured 8/8 false positives on live memory_index, every match a documentation template, and enforce mode would have destroyed 8 accurate rows. Regression fixtures for all 8 rows live in memory-defense.test.ts.',
   },
   {
     id: 'auth_bearer_header', label: 'Authorization: Bearer header', class: 'CREDENTIAL',
@@ -277,6 +347,11 @@ export interface DefenseHit {
    *  Collisions undercount distinct secrets — the failure biases toward
    *  under-reacting, never toward manufacturing false positives. */
   fingerprint: string;
+  /** Capture-group classification, present only for patterns with a
+   *  classifyCapture hook. Recorded on every hit — dry-run included — so a
+   *  rule's false-positive rate is measurable before enforce mode is enabled,
+   *  and so a placeholder suppression is auditable rather than silent. */
+  captureClass?: CaptureClass;
 }
 
 export interface ScanResult {
@@ -288,7 +363,13 @@ export const redactionToken = (id: string): string => `[REDACTED:${id}]`;
 
 /* ------------------------------------------------------------------ scanner */
 
-interface RawMatch { start: number; end: number; match: string; pattern: DefensePattern; }
+interface RawMatch {
+  start: number; end: number; match: string; pattern: DefensePattern;
+  captureClass?: CaptureClass;
+  /** True → classifyCapture returned 'placeholder': the hit is demoted to
+   *  LOG_ONLY telemetry and the span is NEVER mutated, in any mode. */
+  suppressed?: boolean;
+}
 
 /* The bank regexes carry no `g` flag (iterating with a shared global regex would
  * leak `lastIndex` between calls). We need `g` to walk every match, so cache one
@@ -337,7 +418,11 @@ function collect(patterns: DefensePattern[], text: string): RawMatch[] {
     while ((m = re.exec(text)) !== null) {
       if (m[0].length === 0) { re.lastIndex++; continue; }
       if (p.luhn && !luhnPass(m[0].replace(/[ -]/g, ''))) continue;
-      out.push({ start: m.index, end: m.index + m[0].length, match: m[0], pattern: p });
+      const captureClass = p.classifyCapture?.(m[0]);
+      out.push({
+        start: m.index, end: m.index + m[0].length, match: m[0], pattern: p,
+        captureClass, suppressed: captureClass === 'placeholder',
+      });
     }
   }
   return out;
@@ -379,15 +464,19 @@ function finalize(text: string, matches: RawMatch[], field: string): ScanResult 
   const hits: DefenseHit[] = resolved.map((r) => ({
     pattern: r.pattern.id,
     class: r.pattern.class,
-    action: effectiveAction(r.pattern)!, // non-null: collect() dropped the nulls
+    // A placeholder-suppressed match is demoted to LOG_ONLY in EVERY mode: it
+    // is still reported (so the guard itself stays measurable), but it is never
+    // actionable and never refuses a write.
+    action: r.suppressed ? 'LOG_ONLY' : effectiveAction(r.pattern)!, // non-null: collect() dropped the nulls
     field,
     offset: r.start,
     matchLen: r.match.length,
     fingerprint: createHmac('sha256', salt).update(r.match).digest('hex').slice(0, 12),
+    captureClass: r.captureClass,
   }));
   if (cfg.dryRun) return { text, hits }; // mutate nothing; log hits only
 
-  const mutating = resolved.filter((r) => effectiveAction(r.pattern) === 'REDACT');
+  const mutating = resolved.filter((r) => !r.suppressed && effectiveAction(r.pattern) === 'REDACT');
   let out = text;
   for (let i = mutating.length - 1; i >= 0; i--) { // tail-first keeps offsets valid
     const r = mutating[i];
@@ -477,6 +566,11 @@ export function scrubForEgress(text: string, field = 'egress'): string {
   }
 
   const resolved = resolveOverlaps([...credMatches, ...piiMatches]);
+  // Placeholder suppression deliberately does NOT apply here. Suppression is a
+  // STORED-MEMORY policy (don't destroy accurate prose); egress is a different
+  // risk class — an outbound payload redacting a template span costs nothing,
+  // and keeping egress maximalist means the classifier can never become an
+  // off-host exfiltration channel by mislabelling a real secret 'placeholder'.
   let out = text;
   for (let i = resolved.length - 1; i >= 0; i--) { // tail-first keeps offsets valid
     const r = resolved[i];
