@@ -308,3 +308,122 @@ test('REDACT tier matches the rule: CREDENTIAL && confidence >= 0.9', () => {
     assert.equal(p.action, expected, `${p.id} (${p.class} @ ${p.confidence}) should default to ${expected}`);
   }
 });
+
+/* ================================================================== *
+ *  db_uri_with_password — placeholder gate (Nightwing rule, 2026-11-29)
+ *
+ *  The gate exists because enforcement went live (DRY_RUN=false) with two
+ *  confirmed FALSE POSITIVES at rest — runbook breadcrumbs whose "password"
+ *  is a placeholder (`<password>`, `<pw>`). The governing property under
+ *  test: the rule must be VALUE-DESTROYING. A shape may be rejected only if
+ *  a real secret cannot survive inside it — so bracketed-real-secret must
+ *  NEVER be rejected, only downgraded.
+ * ================================================================== */
+
+/** The two live rows, verbatim password components (Nightwing sweep, 2026-11-29). */
+test('placeholder gate: live FP row A — postgresql://postgres:<password>@ does not fire', () => {
+  enforcing();
+  const text = 'Run: psql "postgresql://postgres:<password>@db.internal:5432/app" -f migration.sql';
+  const r = scanAndRedact(text, 'summary');
+  assert.deepEqual(r.hits, [], 'placeholder <password> produced a hit');
+  assert.equal(r.text, text, 'placeholder row was mutated');
+});
+
+test('placeholder gate: live FP row B — postgres://memory_ro.5811:<pw>@ does not fire', () => {
+  enforcing();
+  const text = 'memory_ro role: postgres://memory_ro.5811:<pw>@nexus-1:6543/postgres via pooler';
+  const r = scanAndRedact(text, 'summary');
+  assert.deepEqual(r.hits, [], 'placeholder <pw> produced a hit');
+  assert.equal(r.text, text, 'placeholder row was mutated');
+});
+
+test('placeholder gate: R1 env interpolation rejects — $DB_PASS and ${PGPASSWORD}', () => {
+  enforcing();
+  for (const pw of ['$DB_PASS', '${PGPASSWORD}']) {
+    const text = `postgres://svc:${pw}@db.internal/app`;
+    const r = scanAndRedact(text, 'summary');
+    const cred = r.hits.filter((h) => h.pattern === 'db_uri_with_password');
+    assert.deepEqual(cred, [], `${pw} produced a credential hit`);
+    assert.equal(r.text, text);
+    // NB: `pw@db.internal` also trips the email_address PII row (LOG_ONLY,
+    // non-mutating) — a pre-existing cosmetic FP on synthetic hosts, orthogonal
+    // to this gate. Assertions here are scoped to the credential pattern.
+  }
+});
+
+test('placeholder gate: R1 tightened — UNBALANCED interpolation still fires', () => {
+  // Nightwing's draft `^\$\{?…\}?$` would also reject `${PGPASS` (no closing
+  // brace). The shipped form requires balance; an unbalanced shape is not a
+  // recognisable placeholder, so it keeps full strength.
+  enforcing();
+  const text = 'postgres://svc:${PGPASS@db.internal/app';
+  const r = scanAndRedact(text, 'summary');
+  assert.equal(r.hits.length, 1);
+  assert.equal(r.hits[0].action, 'REDACT');
+});
+
+test('placeholder gate: R2 mask runs reject — **** and the deliberate 16-x tradeoff', () => {
+  enforcing();
+  for (const pw of ['****', 'xxxxxxxxxxxxxxxx']) {
+    const text = `postgres://svc:${pw}@db.internal/app`;
+    const r = scanAndRedact(text, 'summary');
+    const cred = r.hits.filter((h) => h.pattern === 'db_uri_with_password');
+    assert.deepEqual(cred, [], `${pw} produced a credential hit`);
+    assert.equal(r.text, text);
+    // Same email_address cosmetic FP as the R1 test — scoped out deliberately.
+  }
+  // The 16-x reject is a DECISION, not an oversight: 16 x's is also a legal
+  // generated password. Recorded in the row notes; pinned here so reversing
+  // the decision is a deliberate act that fails this test.
+});
+
+test('placeholder gate: R3 scrubber sentinel rejects — our own redaction output', () => {
+  enforcing();
+  const text = 'postgres://svc:***SHARED_DB_PASS***@db.internal/app';
+  const r = scanAndRedact(text, 'summary');
+  assert.deepEqual(r.hits, [], 'scrubOutput sentinel produced a hit');
+  assert.equal(r.text, text);
+});
+
+test('placeholder gate: bypass attempt — bracketed REAL secret downgrades, never rejects', () => {
+  // The exfiltration channel the word-list exists to close: if brackets alone
+  // earned rejection, an agent could smuggle a live credential as <secret>.
+  enforcing();
+  const text = 'postgres://u:<Tr0ub4dor&3>@h';
+  const r = scanAndRedact(text, 'summary');
+  assert.equal(r.hits.length, 1, 'bracketed real secret must still be a hit');
+  assert.equal(r.hits[0].action, 'LOG_ONLY', 'bracketed unknown must downgrade, not REDACT');
+  assert.equal(r.text, text, 'LOG_ONLY must not mutate');
+  assert.equal(r.hits[0].pattern, 'db_uri_with_password');
+});
+
+test('placeholder gate: downgrade is a default-posture mercy — AGGRESSIVE promotes it', () => {
+  enforcing(true);
+  const text = 'postgres://u:<Tr0ub4dor&3>@h';
+  const r = scanAndRedact(text, 'summary');
+  assert.equal(r.hits.length, 1);
+  assert.equal(r.hits[0].action, 'REDACT', 'aggressive must promote the downgrade');
+  assert.ok(r.text.includes(redactionToken('db_uri_with_password')), 'aggressive must mutate');
+});
+
+test('placeholder gate: ordinary secrets still fire at full REDACT', () => {
+  enforcing();
+  for (const pw of ['hunter2hunter2', 'password123', 'S3cret-Pass']) {
+    const text = `postgres://u:${pw}@h`;
+    const r = scanAndRedact(text, 'summary');
+    assert.equal(r.hits.length, 1, `${pw} did not fire`);
+    assert.equal(r.hits[0].action, 'REDACT', `${pw} was downgraded or rejected`);
+    assert.ok(r.text.includes(redactionToken('db_uri_with_password')), `${pw} not redacted`);
+  }
+  // password123: digits break R4's word-segment anchor — the closest call in
+  // the rule. S3cret-Pass: list word embedded in mixed case/digits — same.
+});
+
+test('placeholder gate: no-password and no-userinfo near-misses still do not fire', () => {
+  enforcing();
+  for (const text of ['postgres://user@host/db', 'redis://localhost:6379']) {
+    const r = scanAndRedact(text, 'summary');
+    assert.deepEqual(r.hits, [], `${text} produced a hit`);
+    assert.equal(r.text, text);
+  }
+});
