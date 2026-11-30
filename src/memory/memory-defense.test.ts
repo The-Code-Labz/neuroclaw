@@ -268,6 +268,89 @@ test('isPlaceholderSecret pins the verified taxonomy — and only that taxonomy'
   }
 });
 
+/* --------- placeholder taxonomy is value-destroying (2026-11-29 regression) */
+
+/**
+ * Nightwing's probe (/tmp/nw-gate-probe.mjs) against the ORIGINAL unanchored
+ * taxonomy found 5 of 10 vectors where a real secret misclassified as
+ * 'placeholder' -> LOG_ONLY -> stored unredacted. Pinned verbatim so the
+ * anchor can never silently regress back to a leading-tell / substring match.
+ */
+const TAXONOMY_PROBE: Array<{ secret: string; isPlaceholder: boolean; note: string }> = [
+  { secret: '${DB_PASS}',            isPlaceholder: true,  note: 'full env interpolation — value-destroying' },
+  { secret: '${w00t}Kf9!zQ2xLm',     isPlaceholder: false, note: 'REGRESSION: old LEAD fired on the ${ prefix alone' },
+  { secret: '$uperS3cret!',          isPlaceholder: false, note: 'control: bare $, not the ${ tell' },
+  { secret: '<pw>',                  isPlaceholder: true,  note: 'full bracket stand-in' },
+  { secret: '<Kf9!zQ2xLm>',          isPlaceholder: false, note: 'REGRESSION: old LEAD fired on the < prefix alone' },
+  { secret: 'Tr0ub4dor&example99',   isPlaceholder: false, note: 'REGRESSION: old WORD fired on "example" substring' },
+  { secret: 'myRedactedP4ss!x',      isPlaceholder: false, note: 'REGRESSION: old WORD fired on "redact" substring' },
+  { secret: 'xchangeme99Kf!z',       isPlaceholder: false, note: 'REGRESSION: old WORD fired on "changeme" substring' },
+  { secret: 'password',              isPlaceholder: true,  note: 'exact literal' },
+  { secret: 'Passw0rd!LongReal',     isPlaceholder: false, note: 'control: real secret, not the exact literal' },
+];
+
+for (const { secret, isPlaceholder, note } of TAXONOMY_PROBE) {
+  test(`isPlaceholderSecret taxonomy probe: ${JSON.stringify(secret)} — ${note}`, () => {
+    assert.equal(isPlaceholderSecret(secret), isPlaceholder);
+  });
+}
+
+/* ------------------- db_uri IPv6 @-boundary pin (Nightwing, 2026-11-29) ---
+ * classifyDbUriPassword() locates the password capture by arithmetic, not a
+ * URI parser: userinfo = match.slice(indexOf('://') + 3, -1), then everything
+ * after the FIRST ':'. That is only correct because the password class
+ * [^\s/@]{4,128} cannot cross the '@'. An IPv6 literal host is bracketed
+ * ([::1]) — the SAME bracket shape the placeholder taxonomy treats as a
+ * stand-in — so if the '@' boundary ever slipped, a host's '[' could reach
+ * the capture and either rescue a real credential into 'placeholder' or
+ * wrongly feed a real password into the classifier. These pin the boundary.
+ * All pass today — regression pins, not bug fixes. */
+
+test('IPv6 @-boundary: bracketed v6 host never enters the capture — real pw still REDACTs', () => {
+  enforcing();
+  for (const uri of [
+    'postgres://u:Tr0ub4dor3xK@[::1]:5432/db',
+    'postgres://u:Tr0ub4dor3xK@[2001:db8::1]:5432/db',
+    'postgres://u:Tr0ub4dor3xK@[::ffff:127.0.0.1]:5432/db', // v4-mapped v6
+  ]) {
+    const r = scanAndRedact(uri, 'summary');
+    const cred = r.hits.filter((h) => h.pattern === 'db_uri_with_password');
+    assert.equal(cred.length, 1, `${uri} must produce exactly one hit`);
+    assert.equal(cred[0].action, 'REDACT',
+      `${uri}: v6 host leaked into the capture and got swept into a placeholder downgrade`);
+    assert.equal(cred[0].captureClass, 'credential');
+  }
+});
+
+test('IPv6 @-boundary: placeholder pw with a v6 host still demotes to LOG_ONLY, stays telemetry-visible', () => {
+  enforcing();
+  const r = scanAndRedact('postgres://u:<password>@[2001:db8::1]:5432/db', 'summary');
+  const cred = r.hits.filter((h) => h.pattern === 'db_uri_with_password');
+  assert.equal(cred.length, 1, 'placeholder hits must stay visible in telemetry, never silently dropped');
+  assert.equal(cred[0].action, 'LOG_ONLY');
+  assert.equal(cred[0].captureClass, 'placeholder');
+});
+
+test('IPv6 @-boundary: v6 host with NO userinfo must not fire', () => {
+  enforcing();
+  const r = scanAndRedact('postgres://[2001:db8::1]:5432/db', 'summary');
+  assert.equal(r.hits.filter((h) => h.pattern === 'db_uri_with_password').length, 0,
+    'host-colons must not be read as a user:pass delimiter');
+});
+
+test('IPv6 @-boundary: a v6 literal used AS the password is not identifier-shaped — stays credential, REDACTs', () => {
+  // `[::1]` is bracket-WRAPPED like a placeholder stand-in, but its body
+  // (`::1`) is not the identifier charset the taxonomy requires — so it must
+  // NOT be swept into 'placeholder'. This is the value-destroying property
+  // exercised at exactly the bracket shape an IPv6 host also uses.
+  enforcing();
+  const r = scanAndRedact('redis://default:[::1]@cache.local:6379', 'summary');
+  const cred = r.hits.filter((h) => h.pattern === 'db_uri_with_password');
+  assert.equal(cred.length, 1);
+  assert.equal(cred[0].action, 'REDACT');
+  assert.equal(cred[0].captureClass, 'credential');
+});
+
 test('egress scrub is NOT weakened by the placeholder guard', () => {
   // Suppression is a stored-memory policy. Off-host, a template span still
   // redacts — the classifier must never become an exfiltration channel by

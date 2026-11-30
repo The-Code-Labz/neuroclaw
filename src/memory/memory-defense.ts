@@ -61,20 +61,48 @@ const RG = String.raw`(?![A-Za-z0-9_\-㐀-䶿一-鿿぀-ヿ가-힯])`;
 /* --------------------------------------------- placeholder capture guard */
 
 /**
- * 'placeholder' means the captured secret span is visibly a STAND-IN — `<pw>`,
- * `${SHARED_GITHUB_PAT}`, `{{token}}` — prose that describes a credential
- * rather than one that contains it. Such a match must never be redacted or
- * refuse a write: doing so destroys accurate documentation while protecting
- * nothing. It is still recorded (LOG_ONLY, capture_class='placeholder') so an
- * over-broad guard can never silently swallow a real secret — suppression is
- * always visible in telemetry.
+ * 'placeholder' means the captured secret span IS, in its entirety, a visible
+ * STAND-IN — `<pw>`, `${SHARED_GITHUB_PAT}`, `{{token}}` — prose that describes
+ * a credential rather than one that contains it. Such a match must never be
+ * redacted or refuse a write: doing so destroys accurate documentation while
+ * protecting nothing. It is still recorded (LOG_ONLY, capture_class='placeholder')
+ * so an over-broad guard can never silently swallow a real secret — suppression
+ * is always visible in telemetry.
  *
- * Taxonomy verified by Nightwing 2026-11-29 against the 8 live false-positive
- * rows (8/8 for db_uri_with_password at the time):
+ * GOVERNING PROPERTY (value-destroying): a shape may be classified 'placeholder'
+ * only if a real secret cannot survive inside it. Every rule below is therefore
+ * FULL-ANCHORED (^...$) against the whole captured secret — a leading-tell or an
+ * unanchored substring is not value-destroying, because it fires on a real secret
+ * that merely starts with, or contains, the tell while the rest of the string is
+ * the actual recoverable password.
+ *
+ * 2026-11-29 CORRECTION (Nightwing + ASAGI): the original taxonomy used an
+ * unanchored LEAD (`^(?:<|\$\{|\{\{|\[)`, no tail anchor) and an unanchored
+ * WORD (bare substring, no anchor at all). Both misfired on real secrets:
+ *   `${w00t}Kf9!zQ2xLm`   -> LEAD fired on the `${` prefix; `Kf9!zQ2xLm` survived.
+ *   `<Kf9!zQ2xLm>`        -> LEAD fired on `<`; stripping 2 chars recovers it.
+ *   `Tr0ub4dor&example99` -> WORD fired on the substring "example" anywhere.
+ *   `myRedactedP4ss!x`    -> WORD fired on the substring "redact".
+ *   `xchangeme99Kf!z`     -> WORD fired on the substring "changeme".
+ * 5 of 10 vectors in the regression probe (memory-defense.test.ts, "placeholder
+ * taxonomy is value-destroying" block) misclassified a real secret as a
+ * placeholder -> LOG_ONLY -> stored unredacted. Fixed by:
+ *   PLACEHOLDER_BRACKETED — full-anchored. The ENTIRE secret must be exactly one
+ *     bracket/brace form wrapping an identifier ([A-Za-z_][A-Za-z0-9_]*, plus a
+ *     hyphen for `<...>`/`[...]` since prose placeholders like <your-password>
+ *     commonly use one). `${w00t}Kf9!zQ2xLm` no longer matches: there is content
+ *     after the closing brace, so the string is not ENTIRELY the interpolation.
+ *   PLACEHOLDER_WORD — full-anchored to the exact literal, not a substring.
+ *     `example`/`redact(ed)?`/`changeme`/`placeholder`/`yourpass(word)?` must be
+ *     the WHOLE secret, not a fragment of one. The `(?:ed)?`/`(?:word)?` suffixes
+ *     are closed-vocabulary alternates (not a wildcard) — kept so `REDACTED` and
+ *     `yourpassword` stay recognised without reopening the substring hole.
+ * Taxonomy originally verified by Nightwing against the 8 live false-positive
+ * rows (8/8 for db_uri_with_password at the time) still holds under the anchor:
  *   leading `<`, `${`, `{{`, `[`  — bracketed stand-ins and pure template
  *                                   interpolation: <pw>, ${VAR}, {{t}}, [x]
  *   keyword shapes                — redact / placeholder / changeme / yourpass /
- *                                   example (substring), password / pass / pw
+ *                                   example (exact), password / pass / pw
  *                                   (whole). `pass` added on Nightwing's PR #10
  *                                   review: live row 16da9eea holds the doc
  *                                   template `socks5://user:pass@`, and a
@@ -89,12 +117,21 @@ const RG = String.raw`(?![A-Za-z0-9_\-㐀-䶿一-鿿぀-ヿ가-힯])`;
  */
 export type CaptureClass = 'credential' | 'placeholder';
 
-const PLACEHOLDER_LEAD = /^(?:<|\$\{|\{\{|\[)/;
-const PLACEHOLDER_WORD = /redact|placeholder|changeme|yourpass|example/i;
+const PLACEHOLDER_IDENT = '[A-Za-z_][A-Za-z0-9_]*';
+const PLACEHOLDER_IDENT_HYPHEN = '[A-Za-z_][A-Za-z0-9_-]*';
+const PLACEHOLDER_BRACKETED = new RegExp(
+  '^(?:' +
+    `<${PLACEHOLDER_IDENT_HYPHEN}>` + '|' +      // <pw>, <your-password>
+    `\\$\\{${PLACEHOLDER_IDENT}\\}` + '|' +       // ${VAR} — identifier only, no hyphen
+    `\\{\\{${PLACEHOLDER_IDENT}\\}\\}` + '|' +    // {{token}} — identifier only, no hyphen
+    `\\[${PLACEHOLDER_IDENT_HYPHEN}\\]` +         // [x], [REDACTED]
+  ')$',
+);
+const PLACEHOLDER_WORD = /^(?:redact(?:ed)?|placeholder|changeme|yourpass(?:word)?|example)$/i;
 const PLACEHOLDER_EXACT = /^(?:password|pass|pw)$/i;
 
 export function isPlaceholderSecret(secret: string): boolean {
-  return PLACEHOLDER_LEAD.test(secret)
+  return PLACEHOLDER_BRACKETED.test(secret)
     || PLACEHOLDER_WORD.test(secret)
     || PLACEHOLDER_EXACT.test(secret);
 }
