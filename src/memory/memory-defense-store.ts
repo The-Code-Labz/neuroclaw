@@ -124,23 +124,72 @@ export function buildDefenseEvent(
  * knows whether its hits are real.
  *
  * This is the ONLY sink seam — the memory_id plumbing tests capture through it
- * too (a capturing sink replaces the hive sink until `null` restores it).
+ * too (a capturing sink replaces the hive sink until the prior sink is restored).
  */
 export type DefenseTelemetrySink = (ev: DefenseEvent) => void;
 
+/**
+ * Belt-and-braces: refuse to write to the live hive from inside a test process.
+ *
+ * This is NOT the rejected "guard at the recorder" design — that would have put
+ * env sniffing inside logHive, on the production telemetry path for every
+ * caller. This guard sits at the *emitter*, so its blast radius is this sink
+ * only, and in production `NODE_TEST_CONTEXT` is never set (node:test sets it
+ * in every test child process), making it a single env read and a no-op.
+ *
+ * It exists because sink injection is developer discipline, and discipline
+ * failed: a teardown restoring the wrong value silently re-armed this writer
+ * mid-file and leaked 234 fixture rows into five weeks of calibration data.
+ * The seam is still the primary mechanism; this is the floor under it.
+ */
+function inTestProcess(): boolean {
+  return Boolean(process.env.NODE_TEST_CONTEXT) || process.env.NODE_ENV === 'test';
+}
+
+let warnedTestWrite = false;
+
 function hiveSink(ev: DefenseEvent): void {
+  if (inTestProcess()) {
+    if (!warnedTestWrite) {
+      warnedTestWrite = true;
+      console.error(
+        'memory-defense: BLOCKED a telemetry write to the live hive from a test ' +
+        'process — a test exercised a scan path without injecting a sink. ' +
+        'Inject one via setDefenseTelemetrySink and restore the PREVIOUS sink ' +
+        '(never null) in teardown.',
+      );
+    }
+    return;
+  }
   logHive('memory_redacted', ev.summary, ev.agentId, ev.metadata);
 }
 
 let telemetrySink: DefenseTelemetrySink = hiveSink;
 
+/** The sink currently installed. Capture this before overriding it. */
+export function getDefenseTelemetrySink(): DefenseTelemetrySink {
+  return telemetrySink;
+}
+
 /**
- * Replace the telemetry sink. Tests must inject a no-op (or capturing) sink
- * before exercising any scan path; pass `null` to restore the live hive sink.
+ * Replace the telemetry sink and return the one it displaced, so callers can
+ * restore exactly what they found:
+ *
+ *   const prev = setDefenseTelemetrySink(capture);
+ *   try { ... } finally { setDefenseTelemetrySink(prev); }
+ *
+ * Passing `null` restores the LIVE hive sink — it does not disable telemetry.
+ * That is almost never what a test wants: in a file with a module-level
+ * capturing sink, `null` in one teardown re-arms the live writer for every
+ * test that follows it. Restore the captured sink instead.
  * Production code must never call this.
  */
-export function setDefenseTelemetrySink(sink: DefenseTelemetrySink | null): void {
+export function setDefenseTelemetrySink(
+  sink: DefenseTelemetrySink | null,
+): DefenseTelemetrySink {
+  const prev = telemetrySink;
   telemetrySink = sink ?? hiveSink;
+  return prev;
 }
 
 function reportHits(hits: DefenseHit[], memoryId: string | null, agentId?: string | null): void {

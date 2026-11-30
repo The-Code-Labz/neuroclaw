@@ -34,7 +34,8 @@ import type { MemoryIndexInput, MemoryIndexRow } from './memory-service';
 import {
   withMemoryDefense, scanIndexInputDetailed, scanUpdatePatch,
   CONTENT_WRITE_METHODS, buildDefenseEvent, setDefenseTelemetrySink,
-  type DefenseEvent,
+  getDefenseTelemetrySink,
+  type DefenseEvent, type DefenseTelemetrySink,
 } from './memory-defense-store';
 import {
   configureMemoryDefense, resetMemoryDefenseConfig, scanAndRedact, redactionToken,
@@ -331,11 +332,11 @@ test('indexMemory: defense event carries the REAL row id (post-insert reporting)
   enforcing();
   const { store } = fakeStore();
   const events: DefenseEvent[] = [];
-  setDefenseTelemetrySink((ev) => events.push(ev));
+  const prev = setDefenseTelemetrySink((ev) => events.push(ev));
   try {
     await withMemoryDefense(store).indexMemory({ type: 'insight', title: `note ${SECRET}` });
   } finally {
-    setDefenseTelemetrySink(null);
+    setDefenseTelemetrySink(prev);
   }
   assert.equal(events.length, 1, 'expected exactly one defense event');
   assert.equal(events[0].metadata.memory_id, 'row-1',
@@ -346,11 +347,11 @@ test('updateMemory: defense event carries the patched row id', async () => {
   enforcing();
   const { store } = fakeStore();
   const events: DefenseEvent[] = [];
-  setDefenseTelemetrySink((ev) => events.push(ev));
+  const prev = setDefenseTelemetrySink((ev) => events.push(ev));
   try {
     await withMemoryDefense(store).updateMemory('mem-7', { summary: `s ${SECRET}` });
   } finally {
-    setDefenseTelemetrySink(null);
+    setDefenseTelemetrySink(prev);
   }
   assert.equal(events.length, 1);
   assert.equal(events[0].metadata.memory_id, 'mem-7');
@@ -361,14 +362,55 @@ test('indexMemory: a failed insert reports NOTHING (no phantom redaction events)
   const { store } = fakeStore();
   store.indexMemory = async () => { throw new Error('db down'); };
   const events: DefenseEvent[] = [];
-  setDefenseTelemetrySink((ev) => events.push(ev));
+  const prev = setDefenseTelemetrySink((ev) => events.push(ev));
   try {
     await assert.rejects(
       () => withMemoryDefense(store).indexMemory({ type: 'insight', title: `note ${SECRET}` }),
       /db down/,
     );
   } finally {
-    setDefenseTelemetrySink(null);
+    setDefenseTelemetrySink(prev);
   }
   assert.equal(events.length, 0, 'no row landed, so no redaction event may exist');
+});
+
+/* ==================================================================
+ *  REGRESSION: the sink restore footgun (telemetry re-arm)
+ *
+ *  setDefenseTelemetrySink(null) restores the LIVE hive sink, it does
+ *  not disable telemetry. Three teardowns in this file passed null,
+ *  which re-armed the production writer for every test that ran after
+ *  them — 234 fixture rows into five weeks of calibration data.
+ *  These two tests pin the fix: a restorable sink, and the env marker
+ *  the emitter-side hard guard depends on.
+ * ================================================================== */
+
+test('setDefenseTelemetrySink returns the sink it displaced (restorable teardown)', () => {
+  const a: DefenseTelemetrySink = () => {};
+  const b: DefenseTelemetrySink = () => {};
+
+  const original = setDefenseTelemetrySink(a);
+  try {
+    assert.equal(getDefenseTelemetrySink(), a, 'installed sink must be readable back');
+
+    const displaced = setDefenseTelemetrySink(b);
+    assert.equal(displaced, a, 'set() must return the PREVIOUS sink so teardown can restore it');
+
+    setDefenseTelemetrySink(displaced);
+    assert.equal(getDefenseTelemetrySink(), a, 'restoring the captured sink must round-trip');
+  } finally {
+    setDefenseTelemetrySink(original);
+  }
+  assert.equal(getDefenseTelemetrySink(), original,
+    'the module-level capturing sink must be back in place for the rest of the file');
+});
+
+test('NODE_TEST_CONTEXT is set under the runner (hard guard precondition)', () => {
+  // hiveSink refuses to write when this is set. If a future Node drops the
+  // variable the guard silently disarms and the leak returns unnoticed --
+  // so fail HERE, loudly, rather than in five weeks of polluted telemetry.
+  assert.ok(
+    process.env.NODE_TEST_CONTEXT || process.env.NODE_ENV === 'test',
+    'emitter-side hive guard relies on NODE_TEST_CONTEXT; it is no longer set',
+  );
 });
