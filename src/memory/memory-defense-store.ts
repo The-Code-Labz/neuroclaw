@@ -115,12 +115,20 @@ export function buildDefenseEvent(
   };
 }
 
+/** Test seam — when set, defense events go to the sink instead of the hive.
+ *  Exists so a test can assert the memory_id plumbing without a DB. */
+let eventSink: ((ev: DefenseEvent) => void) | null = null;
+export function setDefenseEventSink(fn: ((ev: DefenseEvent) => void) | null): void {
+  eventSink = fn;
+}
+
 function reportHits(hits: DefenseHit[], memoryId: string | null, agentId?: string | null): void {
   // One event per hit: §1.8's rollout gate ranks by (pattern, distinct
   // fingerprint), so collapsing hits into one row would destroy the count it
   // reads to tell a recurring false positive from a real leak.
   for (const h of hits) {
     const ev = buildDefenseEvent(h, memoryId, agentId);
+    if (eventSink) { eventSink(ev); continue; }
     try {
       logHive('memory_redacted', ev.summary, ev.agentId, ev.metadata);
     } catch (err) {
@@ -137,7 +145,18 @@ function reportHits(hits: DefenseHit[], memoryId: string | null, agentId?: strin
  * Scans `title`, `summary`, and each `tags[]` entry (§1.4). `type` and the
  * numeric/id fields are never scanned.
  */
-export function scanIndexInput(input: MemoryIndexInput): MemoryIndexInput {
+export interface IndexScan {
+  out: MemoryIndexInput;
+  hits: DefenseHit[];
+}
+
+/**
+ * Scan WITHOUT reporting. The decorator reports post-insert so the event can
+ * carry the real row id — with enforcement live, an event that cannot name its
+ * row is unauditable (Nightwing, 2026-11-29: every logged event had
+ * memory_id NULL because the insert path reported pre-insert).
+ */
+export function scanIndexInputDetailed(input: MemoryIndexInput): IndexScan {
   const hits: DefenseHit[] = [];
   const out: MemoryIndexInput = { ...input };
 
@@ -159,8 +178,7 @@ export function scanIndexInput(input: MemoryIndexInput): MemoryIndexInput {
     });
   }
 
-  reportHits(hits, null, input.agent_id);
-  return out;
+  return { out, hits };
 }
 
 type UpdatePatch = Parameters<MemoryStore['updateMemory']>[1];
@@ -228,8 +246,15 @@ export function withMemoryDefense(
   // this is a security control refusing a write: the refusal has to be
   // catchable the way the signature says it is.
   const overrides = {
-    indexMemory:  async (input: MemoryIndexInput): Promise<MemoryIndexRow> =>
-      base.indexMemory(scanIndexInput(input)),
+    indexMemory:  async (input: MemoryIndexInput): Promise<MemoryIndexRow> => {
+      const { out, hits } = scanIndexInputDetailed(input);
+      const row = await base.indexMemory(out);
+      // Report AFTER the insert so the event carries the real row id. A failed
+      // insert reports nothing — correct: no redacted content landed. Telemetry
+      // still cannot block anything; reportHits swallows sink faults.
+      reportHits(hits, row?.id ?? null, input.agent_id);
+      return row;
+    },
     updateMemory: async (id: string, patch: UpdatePatch): Promise<void> =>
       base.updateMemory(id, scanUpdatePatch(id, patch)),
   };
