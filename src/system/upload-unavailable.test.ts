@@ -140,10 +140,10 @@ test('every uploadUnavailableError branch emits NO raw UUID', () => {
   }
 });
 
-test('uploadMissError lists handles, never the raw ids it is replacing', () => {
+test('uploadMissError lists handles, never the raw ids it is replacing', async () => {
   // A well-formed-but-wrong id: getUpload's self-heal is gated on
   // !isWellFormedId, so substitution garbling like this reaches the error.
-  const text = SU.uploadMissError('ffc522f7-aee1-15fa-b909-69228e72eac5', SES);
+  const text = await SU.uploadMissError('ffc522f7-aee1-15fa-b909-69228e72eac5', SES);
   assert.match(text, /@f\d{4}[a-z]{2}/, 'must offer handles the model can actually reproduce');
   const listed = text.split('\n').filter(l => l.trim().startsWith('- '));
   assert.ok(listed.length >= 3, 'must enumerate what DOES exist');
@@ -252,8 +252,8 @@ test('the stub branch surfaces the recorded reason verbatim', () => {
   assert.doesNotMatch(text, /expired/, 'a never-stored stub did not expire; conflating them misleads the user');
 });
 
-test('uploadMissError stops dead when the session has no uploads at all', () => {
-  const text = SU.uploadMissError('whatever', 'ses-with-nothing');
+test('uploadMissError stops dead when the session has no uploads at all', async () => {
+  const text = await SU.uploadMissError('whatever', 'ses-with-nothing');
   assert.match(text, /NO uploads at all/);
   assert.match(text, /Do NOT retry/, 'there is no id that could ever work, so say so');
 });
@@ -298,6 +298,37 @@ test('both upload tools route misses through uploadMissError', () => {
   assert.equal(bare.length, 0, 'a bare miss gives the model nothing to correct against, so it guesses again');
   const routed = code.match(/uploadMissError\(args\.id, ctx\.sessionId\)/g) ?? [];
   assert.equal(routed.length, 2, 'get_upload AND analyze_image — guarding one door leaves the other open');
+});
+
+// ───────── cross-registry misses: the right id, the wrong tool ────────────
+
+test('attachmentMissError recognizes a well-formed UPLOAD id and redirects to get_upload', async () => {
+  const AR = await import('./attachment-registry') as typeof import('./attachment-registry');
+  const uploadId = seedUpload({
+    name: 'cross-reg-upload.pdf', processed: {}, evicted: false, relPath: 'x/cross-reg-upload.pdf',
+  });
+  const text = await AR.attachmentMissError(uploadId, SES);
+  assert.match(text, /IS a valid id, it's just an UPLOAD id/, 'must tell the model the id is real, just wrong tool');
+  assert.match(text, /get_upload/, 'must name the correct tool to call instead');
+  assert.doesNotMatch(text, /Do NOT retry with a different id/, 'this is not a dead end — a fix exists');
+});
+
+test('uploadMissError recognizes a well-formed ATTACHMENT id and redirects to get_attachment_parsed', async () => {
+  const AR = await import('./attachment-registry') as typeof import('./attachment-registry');
+  const reg = AR.registerAttachment({
+    sessionId: SES, name: 'cross-reg-attachment.txt', data: Buffer.from('hello').toString('base64'),
+  });
+  assert.ok(reg.ok, 'fixture setup: registerAttachment must succeed');
+  if (!reg.ok) return;
+  const text = await SU.uploadMissError(reg.descriptor.id, SES);
+  assert.match(text, /IS a valid id, it's just an ATTACHMENT id/, 'must tell the model the id is real, just wrong tool');
+  assert.match(text, /get_attachment_parsed/, 'must name the correct tool to call instead');
+});
+
+test('attachmentMissError with a genuinely unknown id still falls through to the normal listing', async () => {
+  const AR = await import('./attachment-registry') as typeof import('./attachment-registry');
+  const text = await AR.attachmentMissError(randomUUID(), SES);
+  assert.doesNotMatch(text, /UPLOAD id/, 'an id that matches nothing in either registry must not claim cross-registry hit');
 });
 
 test('the advertised attachment handle is looked up by facet, never taken from u.alias', () => {

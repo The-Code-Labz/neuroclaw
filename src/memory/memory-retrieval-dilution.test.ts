@@ -603,4 +603,49 @@ test('8. probe harness — ground-truth and junk sets meet the spec minimums', a
     }
   }
   assert.equal(new Set(JUNK_QUERIES).size, JUNK_QUERIES.length, 'junk queries must be distinct');
+  assert.equal(new Set(GROUND_TRUTH.map(g => g.query)).size, GROUND_TRUTH.length,
+    'ground-truth queries must be distinct — a duplicate silently double-weights one fact');
+  assert.ok(GROUND_TRUTH.some(g => g.tier === 'v1') && GROUND_TRUTH.some(g => g.tier === 'v2'),
+    'both tiers must be populated — the harness reports them separately');
+});
+
+test('8b. probe harness — tier v2 queries do not leak their answer tokens', async () => {
+  // WHY THIS EXISTS AS A MEASURED BOUND AND NOT AN EQUALITY CHECK. §8 only
+  // asserts query !== title, which is almost no constraint. Measured against
+  // the live corpus on 2026-11-27, 10 of the 27 v1 probes share >0.34 token
+  // Jaccard with the title they are supposed to retrieve, and two reach 0.833
+  // ("how many rows in the memory defense pattern table" vs "Memory defense
+  // pattern table is 22 rows, not 21"). At that overlap the probe is partly
+  // scoring the LEXICAL pass against its own input, so it reports high recall
+  // however broken semantic recall is — the self-fulfilling fixture the set's
+  // own header warns about, waved through by the equality check.
+  //
+  // v1 is GRANDFATHERED, not rewritten: changing those queries would
+  // invalidate every result already recorded against the old probe version.
+  // Every probe added from 2026-11-27 must clear the bound instead.
+  //
+  // 0.40 is the measured max of the v2 curation, not a round guess. Three
+  // entries land at 0.375-0.400 because the answer is a proper noun the query
+  // cannot avoid naming ("build123d", "dream cycle") — irreducible leak, and
+  // the reason the bound is not tighter.
+  const { GROUND_TRUTH } = await import('./memory-recall-probe-set');
+  const STOP = new Set(['the','a','an','is','are','was','were','do','does','did','how','what','why','which','when','where','to','for','of','in','on','at','and','or','it','i','my','we','us','that','this','be','been','should','can','not','no','own','from','before','after','with','by','more','than','even']);
+  const toks = (s: string) => new Set(
+    s.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(w => w.length > 2 && !STOP.has(w)),
+  );
+  const jaccard = (a: Set<string>, b: Set<string>) => {
+    let inter = 0; for (const x of a) if (b.has(x)) inter++;
+    const union = a.size + b.size - inter;
+    return union ? inter / union : 0;
+  };
+  const BOUND = 0.40;
+  const v2 = GROUND_TRUTH.filter(x => x.tier === 'v2');
+  assert.ok(v2.length >= 30, `v2 tier should carry the statistical weight, got ${v2.length}`);
+  for (const g of v2) {
+    for (const e of g.expect) {
+      const j = jaccard(toks(g.query), toks(e));
+      assert.ok(j <= BOUND,
+        `v2 probe leaks its answer (jaccard ${j.toFixed(3)} > ${BOUND}): "${g.query}" ~ "${e}"`);
+    }
+  }
 });

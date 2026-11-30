@@ -11,6 +11,7 @@ import { initialSalience, clamp01, isKnownMemoryType, decayClassFor } from './me
 import { retrieve, toAgentFacing, type AgentFacingRetrieval } from './memory-retriever';
 import { findDuplicateMemoryId } from './memory-pipeline';
 import { gateInjectionCandidates } from './injection-gate';
+import { rerankAvailability, type RerankAvailability } from '../system/reranker';
 
 // ── In-memory prefetch cache for memory context blocks ───────────────────────
 // Reduces time-to-first-chunk by caching retrieval results across turns.
@@ -159,10 +160,38 @@ function _buildMemoryContextBlockInner(opts: {
   // salience/importance/recency can carry an irrelevant match over the floor on
   // its own. Default raised to 0.58; see src/config.ts for the full numbers and
   // the structural fix. Set MEMORY_PREINJECT_MIN_SCORE=0 to disable.
-  const minScore = Number.isFinite(cfg.preinjectMinScore) ? cfg.preinjectMinScore : 0;
+  //
+  // CONDITIONAL ON THE CROSS-ENCODER (2026-11-26). Two floors, not one: the
+  // measurement in config.ts shows 0.65 cuts junk 34 lines -> 1 at ZERO recall
+  // cost while the reranker is live, and empties 7 of 27 blocks when it is
+  // down. A single flat value therefore cannot be set correctly — the right
+  // number depends on whether a second opinion existed for this turn.
+  //
+  // POSITION IS LOAD-BEARING: rerankAvailability() must be sampled INSIDE the
+  // resolve callback, not here. The health cache is written by the rerank stage
+  // that runs inside retrieve(); reading it before the retrieval is issued
+  // samples the PREVIOUS turn, which on the first turn after a restart is
+  // `unknown` and after an outage is a stale `live`.
+  //
+  // FAIL-SAFE: anything other than 'live' (down / disabled / unknown / stale)
+  // falls back to the looser floor. The tighter value is only reachable on
+  // positive evidence, never on an absence of bad news.
+  const floorFor = (avail: RerankAvailability): number => {
+    const flat = Number.isFinite(cfg.preinjectMinScore) ? cfg.preinjectMinScore : 0;
+    if (avail !== 'live') return flat;
+    const up = cfg.preinjectMinScoreRerankUp;
+    // A rerank-up floor BELOW the fallback would be a loosening on the one path
+    // we have evidence is safe to tighten — almost certainly a typo'd env.
+    // Clamp rather than honour it, and never below the flat floor.
+    return Number.isFinite(up) ? Math.max(up, flat) : flat;
+  };
   return retrieve({ query: opts.query, agentId: opts.agentId ?? null, limit })
     .then(async (result) => {
       if (result.total === 0) return '';
+      // Sampled here, post-retrieval: the rerank stage inside retrieve() has
+      // now run and written the health verdict this turn depends on.
+      const rerankAvail = rerankAvailability();
+      const minScore = floorFor(rerankAvail);
       const lines: string[] = ['', '---', '## Relevant long-term memory'];
       const groupBy: { label: string; key: keyof typeof result }[] = [
         { label: 'Procedures',  key: 'procedures' },
@@ -286,7 +315,14 @@ function _buildMemoryContextBlockInner(opts: {
       // advertising memories that aren't there.
       if (kept === 0) return '';
       if (dropped > 0) {
-        logger.debug('memory: preinject dropped low-scoring hits', { kept, dropped, minScore });
+        // `rerankAvail`/`floorMode` are the only way to tell from outside the
+        // process WHICH of the two floors ran. Without them a reranker outage
+        // silently loosens the floor and looks identical to a healthy turn —
+        // the same invisibility that let the rerank stage run dead for 7 days.
+        logger.debug('memory: preinject dropped low-scoring hits', {
+          kept, dropped, minScore, rerankAvail,
+          floorMode: rerankAvail === 'live' ? 'rerank-up' : 'fallback',
+        });
       }
       if (verdictDropped > 0) {
         logger.debug('memory: preinject dropped condemned hits', {

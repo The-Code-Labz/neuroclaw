@@ -334,9 +334,21 @@ export function derivedWorkOf(u: UploadRecord): DerivedWork | null {
  *  started listing valid ids inline, the same agent's retry count on that tool
  *  went 6 → 1. This is that fix for uploads, leading with the `@`-handle
  *  because an 8-char handle reproduces 5/5 where a 36-char id managed 0/5. */
-export function uploadMissError(requestedId: string, sessionId?: string | null): string {
+export async function uploadMissError(requestedId: string, sessionId?: string | null): Promise<string> {
   const base = `no upload with id ${requestedId}`;
   if (!sessionId) return `${base} — and there is no session context to resolve it against.`;
+  // Cross-registry check, mirroring attachmentMissError's: an attachment_id is
+  // a real, well-formed id in THIS session, just the wrong registry. Without
+  // this, the model sees an unqualified "doesn't exist" and keeps bouncing
+  // between get_upload/get_attachment_parsed with correct-but-mismatched ids.
+  try {
+    const { listSessionAttachmentIds } = await import('./attachment-registry');
+    const hit = listSessionAttachmentIds(sessionId).find(a => a.id === requestedId);
+    if (hit) {
+      return `${base} — but "${requestedId}" IS a valid id, it's just an ATTACHMENT id, not an upload id. `
+           + `Call get_attachment_parsed({ id: "${requestedId}" }) instead. Do not retry get_upload with this id.`;
+    }
+  } catch { /* cross-check is a nice-to-have; fall through to the normal miss text below */ }
   const ups = listUploads(sessionId);
   if (ups.length === 0) {
     return `${base} — this session has NO uploads at all (nothing was sent, or it aged out). `

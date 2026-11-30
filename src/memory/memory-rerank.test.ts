@@ -34,6 +34,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { rerankMemoryPool, type RetrievalHit } from './memory-retriever';
+import { rerankAvailability, __resetRerankHealthCacheForTests } from '../system/reranker';
 import { logger } from '../utils/logger';
 
 const ENV_KEYS = ['RAG_RERANK_ENABLED', 'RAG_RERANK_URL', 'RAG_RERANK_TIMEOUT_MS'];
@@ -391,4 +392,63 @@ test('abstention with NO finite logits is labelled no-scores, not clear-negative
     assert.equal(warn!.meta.shape, 'no-scores');
     assert.equal(warn!.meta.rawTop1, null, 'NaN serialises as null, which must not read as a real score');
   } finally { restore(); }
+});
+
+/* ───────── conditional composite floor (Oracle, 2026-11-26) ─────────
+ * The preinject composite floor is now TWO values, selected on whether a
+ * cross-encoder second opinion existed for the turn (config.ts:
+ * preinjectMinScore vs preinjectMinScoreRerankUp). Evidence: re-synced harness
+ * (100.0% production agreement), live corpus — 0.65 cuts junk 34 lines -> 1 at
+ * ZERO recall cost while the reranker is live, and empties 7 of 27 blocks when
+ * it is down. A single flat value cannot be set correctly.
+ *
+ * These pins protect the DIRECTION of the fail-safe, which is the whole point:
+ * the tighter floor must be reachable only on positive evidence of health.
+ */
+
+test('availability: disabled when RAG_RERANK_ENABLED is unset — never reported as live', () => {
+  delete process.env.RAG_RERANK_ENABLED;
+  assert.equal(rerankAvailability(), 'disabled',
+    'no probe is ever made when disabled, so a stale cache must not read as healthy');
+});
+
+test('availability: unknown before any probe — an unprobed cache must not read as healthy', () => {
+  __resetRerankHealthCacheForTests();
+  assert.equal(rerankAvailability(), 'unknown',
+    'first turn after a restart has no verdict; it must fall back, not assume health');
+});
+
+test('availability: live only after a successful /health probe', async () => {
+  __resetRerankHealthCacheForTests();
+  stubReranker(() => 5);
+  await rerankMemoryPool('q', [hit('a', 0.9)], -8);
+  assert.equal(rerankAvailability(), 'live');
+});
+
+test('availability: down after a non-200 /health — the fallback floor must apply', async () => {
+  // Reset is mandatory: the 60s negative cache would otherwise serve the
+  // previous test's healthy verdict and this stub would never be reached.
+  // That staleness is real in production too — an outage is invisible to the
+  // floor for up to HEALTH_TTL_MS. Bounded and documented in config.ts.
+  __resetRerankHealthCacheForTests();
+  (globalThis as any).fetch = async () => new Response('down', { status: 500 });
+  await rerankMemoryPool('q', [hit('a', 0.9)], -8);
+  assert.equal(rerankAvailability(), 'down',
+    'an outage must be distinguishable from health, or the floor silently tightens through it');
+});
+
+test('conditional floor pin: fails SAFE to the loose floor on every non-live state, and clamps', () => {
+  const src = readFileSync(join(__dirname, 'memory-tools.ts'), 'utf8');
+  assert.ok(
+    src.includes("if (avail !== 'live') return flat;"),
+    'only a LIVE reranker may select the tighter floor — down/disabled/unknown must fall back',
+  );
+  assert.ok(
+    src.includes('Math.max(up, flat)'),
+    'a rerank-up floor below the fallback would loosen the one path proven safe to tighten: clamp it',
+  );
+  assert.ok(
+    src.indexOf('const rerankAvail = rerankAvailability();') > src.indexOf('.then(async (result) =>'),
+    'availability must be sampled AFTER retrieve() resolves — before it, the cache is the previous turn',
+  );
 });

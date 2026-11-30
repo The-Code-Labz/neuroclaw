@@ -276,7 +276,7 @@ export const config = {
       provider:    process.env.BG_PROVIDER?.trim()      || 'openrouter',
       model:       process.env.BG_MODEL?.trim()         || 'google/gemini-2.5-flash-lite',
       // Default VoidAI model for the "rest" of the background tasks.
-      // NOT gpt-4.1-nano: that id exists on openrouter/abacus/omniroute but NOT on
+      // NOT gpt-4.1-nano: that id exists on openrouter/abacus but NOT on
       // VoidAI, so the default lane returned `404 Model does not exist` for every
       // call (verified live 2026-09-26). Latent only because all 25 bgChatCompletion
       // call sites currently pass preferMinimax/preferGemini — the first consumer to
@@ -396,7 +396,72 @@ export const config = {
       // below) so popularity can never rescue an irrelevant row — that needed
       // measuring before it shipped, and `relevanceFloor` is that fix.
       // Do not lower this without re-running the junk probe.
+      //
+      // THIS IS THE RERANKER-DOWN VALUE. It is the floor applied when no
+      // cross-encoder second opinion was available for the turn; the tighter
+      // `preinjectMinScoreRerankUp` below is used when one was. Re-measured
+      // 2026-11-26 (re-synced harness, 100.0% agreement, MAX=8) and KEPT at
+      // 0.58 for exactly that reason — see the table under the rerank-up key.
       preinjectMinScore:   parseFloat(process.env.MEMORY_PREINJECT_MIN_SCORE ?? '0.58'),
+      // ── Composite floor, RERANKER-LIVE variant ────────────────────────────
+      // Applied in place of `preinjectMinScore` when rerankAvailability() is
+      // 'live' (src/system/reranker.ts). Any other state — down, disabled,
+      // unknown/stale — falls back to `preinjectMinScore`. FAIL-SAFE BY
+      // CONSTRUCTION: the looser floor is the default, and the tighter one is
+      // only reachable on positive evidence that a second opinion existed.
+      //
+      // MEASURED — scripts/memory-recall-probe.ts, re-synced harness
+      // (harness-vs-production top-5 agreement 100.0%, 133/133 slots),
+      // live supabase corpus, 2026-11-26, 27 ground-truth + 14 junk queries,
+      // MEMORY_PREINJECT_MAX=8, relevance floor 0, exempt cap 0.
+      //
+      //   composite  RERANKER LIVE                      RERANKER DOWN
+      //   floor      block recall  junk  emptied        block recall  emptied
+      //   0.58       81.5% 22/27   34    0/27           66.7% 18/27   1/27 ← fallback
+      //   0.65       81.5% 22/27    1    0/27           44.4% 12/27   7/27
+      //
+      // All four cells measured in this configuration, same corpus, same hour.
+      // The diagonal is the whole argument: 0.65-live is strictly better than
+      // 0.58-live (same recall, 34 junk lines -> 1), and 0.65-down is strictly
+      // worse than 0.58-down (block recall 66.7% -> 44.4%, 7 blocks emptied).
+      //
+      // Two facts decide this split:
+      //
+      // 1. With the reranker LIVE the floor is nearly inert on recall and flat
+      //    from 0.65 up to 0.95 — because rerank survivors are marked
+      //    `reranked` and BYPASS this floor entirely (memory-tools.ts). What
+      //    0.65 actually cuts is the ABSTAIN path: when the cross-encoder found
+      //    nothing it trusted it declines to splice the pool, and those
+      //    composite-only rows are where the junk lives. Abstention is itself a
+      //    relevance signal, so tightening on it is free: 34 junk lines -> 1 at
+      //    zero recall cost.
+      //
+      // 2. With the reranker DOWN that same 0.65 is destructive: nothing is
+      //    marked `reranked`, so every row faces the floor and 7 of 27 blocks
+      //    go EMPTY and block recall falls 66.7% -> 44.4%. Memory would go
+      //    blind, silently, on a quarter of all queries — on a remote CPU service
+      //    with a 4s timeout and a 60s negative cache. That is why this cannot
+      //    be a single flat env value, which is how it was first proposed.
+      //
+      // KNOWN WINDOW, accepted deliberately: the /health verdict is cached for
+      // HEALTH_TTL_MS (60s), so for up to one minute after the reranker dies
+      // this floor keeps running at the tight value on a stale 'live'. Bounded,
+      // and the failure is a tighter precision filter rather than an empty
+      // block — unlike the reverse, where a flat 0.65 would empty blocks for as
+      // long as the outage lasted. Shortening the TTL to close the window would
+      // reintroduce per-turn /health hammering, which is a worse trade.
+      //
+      // 0.65 is the knee: no recall cost above it when live, cliff when down.
+      // Set MEMORY_PREINJECT_MIN_SCORE_RERANK_UP=0.58 to disable the split (one
+      // floor in both states, byte-identical to pre-2026-11-26 behaviour).
+      // NO fallback to MEMORY_PREINJECT_MIN_SCORE. That chain was written first
+      // and shipped a silent NO-OP: .env sets MEMORY_PREINJECT_MIN_SCORE=0.58
+      // explicitly, so "honour an explicit flat override" resolved the rerank-up
+      // floor to 0.58 and the whole split did nothing (caught by the probe echo
+      // line, which is why it prints BOTH floors). An opt-out must be stated
+      // deliberately in its own key, never inherited from the value it exists
+      // to diverge from.
+      preinjectMinScoreRerankUp: parseFloat(process.env.MEMORY_PREINJECT_MIN_SCORE_RERANK_UP ?? '0.65'),
       // ── Retrieval dilution P0, change 2: relevance-TERM admission floor ────
       // The structural fix the preinjectMinScore comment above has named since
       // 2026-10-08. A candidate whose QUERY-RELEVANCE term is below this floor
@@ -419,10 +484,35 @@ export const config = {
       //
       // 0 = disabled, byte-identical to pre-floor behaviour (kill switch).
       //
-      // MEASURED — scripts/memory-recall-probe.ts, live supabase corpus,
-      // 2026-10-28, 27 ground-truth + 14 junk queries, both arms derived from
-      // ONE candidate fetch per query, harness-vs-production top-5 agreement
-      // 100% (135/135 slots):
+      // ⚠️ SUPERSEDED — KEEP AT 0. The 2026-10-28 sweep below chose 0.40 on a
+      // harness that predated the 2026-11-02 cross-encoder stage. RE-MEASURED
+      // 2026-11-26 on the re-synced harness (100.0% agreement, 133/133 slots),
+      // reranker live, MEMORY_PREINJECT_MAX=8:
+      //
+      //   floor  recall@1  recall@5  block recall  junk q  junk lines
+      //   0      51.9%     74.1%     70.4%         12/14   27
+      //   0.36   51.9%     74.1%     70.4%         12/14   27   ← inert
+      //   0.40   51.9%     74.1%     70.4%         12/14   27   ← inert
+      //   0.45   51.9%     74.1%     70.4%         12/14   23
+      //   0.50   44.4%     66.7%     63.0%          4/14   10
+      //
+      // 0.36 / 0.40 / 0.45 are now BYTE-INERT on every recall metric — the old
+      // "measured default" of 0.40 does literally nothing. Only 0.50 moves junk,
+      // and it costs 7.4 points of block recall, 2 ground-truth recall@1 hits,
+      // and empties a block that was previously populated.
+      //
+      // The reason is structural, not tuning: this floor is applied PRE-BLEND at
+      // candidate fetch (memory-retriever.ts:608/637), i.e. strictly UPSTREAM of
+      // the reranker. It therefore shrinks the pool the cross-encoder gets to
+      // judge — which is exactly what RERANK_POOL_MIN=50 exists to prevent. The
+      // reranker scores query-document relevance; this floor scores topic
+      // similarity. It is the weaker instrument, bolted on upstream of the
+      // better one. Arming it can only starve the stage that is working.
+      //
+      // HISTORIC, pre-rerank, DO NOT act on — scripts/memory-recall-probe.ts,
+      // live supabase corpus, 2026-10-28, 27 ground-truth + 14 junk queries,
+      // both arms derived from ONE candidate fetch per query,
+      // harness-vs-production top-5 agreement 100% (135/135 slots):
       //
       //   relevance terms, junk queries    vector n=399  min 0.300  mean 0.329
       //                                                  max 0.422
@@ -470,7 +560,29 @@ export const config = {
       // first; non-exempt lines are never dropped by this cap.
       // 0 = no cap, byte-identical (kill switch).
       //
-      // MEASURED — scripts/memory-recall-probe.ts --cap-sweep, live corpus,
+      // ⚠️ SUPERSEDED — the 2026-10-28 table below was measured on a harness
+      // that predated the 2026-11-02 cross-encoder stage and had drifted to
+      // 26.7% production agreement. RE-MEASURED 2026-11-26 on the re-synced
+      // harness (100.0% agreement, 133/133 slots), reranker live:
+      //
+      //   MAX=3   cap 0  block recall 70.4%  junk 27 lines
+      //           cap 1               66.7%       12
+      //           cap 2               70.4%       23   ← free at 3 slots
+      //           cap 3               70.4%       27   (no-op)
+      //   MAX=8   cap 0  block recall 81.5%  junk 34 lines   ← production now
+      //           cap 1               74.1%       12
+      //           cap 2               77.8%       23
+      //           cap 3               77.8%       27
+      //
+      // KEEP AT 0. This cap exists to fix exempt-tier domination of the block,
+      // and the reranker ALREADY fixed it: exempt share of top-3 is now 34.6%,
+      // not the 68% the superseded note below reports. At MAX=8 the cap is no
+      // longer free — it costs 3.7-7.4 points of block recall, because the rows
+      // it evicts at 8 slots include genuine answers that were being capped out
+      // invisibly at 3. A cap discriminates on decay class, which is not
+      // relevance; it is the wrong instrument once relevance ranking works.
+      //
+      // HISTORIC, pre-rerank, DO NOT act on — --cap-sweep, live corpus,
       // 2026-10-28, 27 ground-truth queries, MEMORY_PREINJECT_MAX=3,
       // MEMORY_PREINJECT_MIN_SCORE=0.58, relevance floor 0.40:
       //

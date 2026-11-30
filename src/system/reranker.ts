@@ -32,6 +32,58 @@ function baseUrl(): string {
   return (process.env.RAG_RERANK_URL || DEFAULT_URL).trim().replace(/\/+$/, '');
 }
 
+/**
+ * Was a cross-encoder SECOND OPINION actually available for the work just done?
+ *
+ * READ-ONLY on the health cache — never probes, never mutates, never awaits.
+ * Callers run on the synchronous tail of a turn (the preinject floor in
+ * memory/memory-tools.ts) and must not be able to add a network hop or change
+ * the cached verdict the rerank stage itself will read.
+ *
+ * Why a tri-state and not a boolean: the three non-live states are NOT
+ * interchangeable for a caller deciding how much to trust its own cheap filter,
+ * but they ARE all "no second opinion", so collapsing them to false is safe
+ * while collapsing them to true is not. Returned separately for logs only.
+ *
+ *   'live'     — enabled AND a fresh (<TTL) /health probe said 200. The stage
+ *                ran and either tightened the pool or abstained on its own
+ *                judgement. Either way the cross-encoder had an opinion.
+ *   'down'     — enabled, fresh probe said otherwise. Negative-cached.
+ *   'disabled' — RAG_RERANK_ENABLED unset/false: no probe is ever made, so the
+ *                cache would stay null or go stale forever. Must NOT be read as
+ *                'unknown'-and-maybe-fine.
+ *   'unknown'  — enabled but no fresh entry: process just started, or the stage
+ *                short-circuited before probing (empty pool / blank query).
+ *
+ * `unknown` is deliberately distinct from `live` and callers must treat it like
+ * an outage. Staleness here means "nobody has checked recently", and a floor
+ * that tightens on an unverified assumption of health is exactly the failure
+ * this accessor exists to prevent.
+ */
+export type RerankAvailability = 'live' | 'down' | 'disabled' | 'unknown';
+
+/**
+ * Drop the cached /health verdict. TEST-ONLY.
+ *
+ * Exists because the 60s negative cache is deliberately not time-travellable:
+ * a test that stubs a 500 /health immediately after one that stubbed a 200 gets
+ * the cached `true` and never reaches its own stub. That is the cache working
+ * correctly, so the test has to clear it rather than the cache getting weaker.
+ *
+ * Production must never call this — it would reintroduce the per-turn /health
+ * hammering the cache exists to prevent.
+ */
+export function __resetRerankHealthCacheForTests(): void {
+  healthCache = null;
+}
+
+export function rerankAvailability(): RerankAvailability {
+  if (!rerankEnabled()) return 'disabled';
+  if (!healthCache) return 'unknown';
+  if (Date.now() - healthCache.ts >= HEALTH_TTL_MS) return 'unknown';
+  return healthCache.ok ? 'live' : 'down';
+}
+
 function timeoutMs(): number {
   return parseInt(process.env.RAG_RERANK_TIMEOUT_MS ?? '4000', 10);
 }
