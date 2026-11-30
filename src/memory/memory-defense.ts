@@ -45,8 +45,12 @@ export interface DefensePattern {
    *  `luhn`: the regex flags candidates, a code-level confirm decides. Only the
    *  `db_uri_with_password` row carries this — and that is load-bearing, not
    *  incidental: the gate strips ONE enclosing bracket/quote layer, which is
-   *  safe only because a URI userinfo cannot legally contain them. Attach this
-   *  to a `KEY="value"`-style pattern and every quoted REAL credential would
+   *  safe only for `<>`/`[]`/`{}` — RFC 3986 §3.2.1 sub-delims (`!$&'()*+,;=`)
+   *  ARE legal unencoded in URI userinfo, so `'`/`(`/`)` can be real password
+   *  material, not wrapper punctuation. Angle/square/curly brackets are NOT
+   *  legal unencoded there, which is the actual invariant a future maintainer
+   *  must not cross when touching `BRACKET_PAIRS`. Attach this to a
+   *  `KEY="value"`-style pattern and every quoted REAL credential would
    *  silently downgrade to LOG_ONLY. Do not reuse without re-deriving the
    *  bracket semantics for the new pattern's grammar (Nightwing, 2026-11-29). */
   rejectPlaceholder?: boolean;
@@ -378,7 +382,7 @@ const PLACEHOLDER_WORD  = /^(?:[A-Za-z]+[-_.])*(?:PW|PASS|PASSWD|PASSWORD|PWD|SE
 // (digits break the segment structure) — both are pinned as still-fire tests.
 
 const BRACKET_PAIRS: Record<string, string> = {
-  '<': '>', '[': ']', '{': '}', '(': ')', '"': '"', "'": "'", '`': '`',
+  '<': '>', '[': ']', '{': '}',
 };
 
 type PlaceholderVerdict = 'reject' | 'downgrade' | 'pass';

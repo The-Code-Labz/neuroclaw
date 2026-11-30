@@ -419,6 +419,39 @@ test('placeholder gate: ordinary secrets still fire at full REDACT', () => {
   // the rule. S3cret-Pass: list word embedded in mixed case/digits — same.
 });
 
+// BRACKET_PAIRS must stay narrowed to <>/[]/{}. RFC 3986 §3.2.1 sub-delims
+// ('()  among them) are legal unencoded in URI userinfo, so a quote/paren/
+// backtick wrapped password is REAL secret material, not wrapper punctuation
+// — it must fire at full REDACT, never be stripped-and-downgraded the way
+// <>/[]/{} are (Nightwing, 2026-11-29). Pinned individually so re-widening
+// the pair table regresses a named test, not a loop iteration.
+test('placeholder gate: BRACKET_PAIRS narrowing — single-quote-wrapped real secret still REDACTs', () => {
+  enforcing();
+  const text = `postgres://u:'Tr0ub4dor&3xK'@host/db`;
+  const r = scanAndRedact(text, 'summary');
+  assert.equal(r.hits.length, 1, 'single-quoted secret did not fire');
+  assert.equal(r.hits[0].action, 'REDACT', "single-quoted secret was downgraded — ' must not be in BRACKET_PAIRS");
+  assert.ok(r.text.includes(redactionToken('db_uri_with_password')));
+});
+
+test('placeholder gate: BRACKET_PAIRS narrowing — paren-wrapped real secret still REDACTs', () => {
+  enforcing();
+  const text = `postgres://u:(Tr0ub4dor&3xK)@host/db`;
+  const r = scanAndRedact(text, 'summary');
+  assert.equal(r.hits.length, 1, 'paren-wrapped secret did not fire');
+  assert.equal(r.hits[0].action, 'REDACT', "paren-wrapped secret was downgraded — '(' must not be in BRACKET_PAIRS");
+  assert.ok(r.text.includes(redactionToken('db_uri_with_password')));
+});
+
+test('placeholder gate: BRACKET_PAIRS narrowing — backtick-wrapped real secret still REDACTs', () => {
+  enforcing();
+  const text = 'postgres://u:`Tr0ub4dor&3xK`@host/db';
+  const r = scanAndRedact(text, 'summary');
+  assert.equal(r.hits.length, 1, 'backtick-wrapped secret did not fire');
+  assert.equal(r.hits[0].action, 'REDACT', "backtick-wrapped secret was downgraded — '`' must not be in BRACKET_PAIRS");
+  assert.ok(r.text.includes(redactionToken('db_uri_with_password')));
+});
+
 test('placeholder gate: no-password and no-userinfo near-misses still do not fire', () => {
   enforcing();
   for (const text of ['postgres://user@host/db', 'redis://localhost:6379']) {
