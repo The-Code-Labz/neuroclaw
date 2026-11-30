@@ -592,9 +592,9 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     // 2026-10-02 — WHY THIS IS NO LONGER GATED ON providerKey === 'hermes'.
     //
     // It was, and that excluded every lane except the one provider with the
-    // BEST tool-calling. resolveProviderClient() yields NINE backbone keys
-    // (litellm, ollama, localllm, kimi-api, venice, abacus, hermes,
-    // openrouter, voidai) and the guard ran for exactly one of them, so the
+    // BEST tool-calling. resolveProviderClient() yields TEN backbone keys
+    // (litellm, ollama, localllm, kimi-api, venice, abacus,
+    // openrouter, voidai, …) and the guard ran for exactly one of them, so the
     // local and self-hosted lanes — the ones most prone to fabricating, and the
     // ones a public install is most likely to use — had NO protection at all.
     //
