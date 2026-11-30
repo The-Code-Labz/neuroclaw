@@ -32,8 +32,9 @@ import { join } from 'node:path';
 import type { MemoryStore } from './memory-store';
 import type { MemoryIndexInput, MemoryIndexRow } from './memory-service';
 import {
-  withMemoryDefense, scanIndexInput, scanUpdatePatch,
+  withMemoryDefense, scanIndexInputDetailed, scanUpdatePatch,
   CONTENT_WRITE_METHODS, buildDefenseEvent,
+  setDefenseEventSink, type DefenseEvent,
 } from './memory-defense-store';
 import {
   configureMemoryDefense, resetMemoryDefenseConfig, scanAndRedact, redactionToken,
@@ -131,7 +132,7 @@ test('numeric and type fields are passed through untouched', () => {
 
 test('indexMemory with no summary/tags does not invent them', () => {
   enforcing();
-  const out = scanIndexInput({ type: 'insight', title: 'just a title' });
+  const { out } = scanIndexInputDetailed({ type: 'insight', title: 'just a title' });
   assert.ok(!('summary' in out) || out.summary === undefined);
   assert.ok(!('tags' in out) || out.tags === undefined);
 });
@@ -292,4 +293,59 @@ test('memoryDecorrupt is the only bypassDefense caller, and it is justified', ()
     .filter((l) => !l.includes('.test.ts'));
   assert.equal(hits.length, 1, `expected exactly one bypass call site, got:\n${hits.join('\n')}`);
   assert.ok(hits[0].includes('memoryDecorrupt.ts'), `unexpected bypass site: ${hits[0]}`);
+});
+
+/* ================================================================== *
+ *  memory_id plumbing (Nightwing, 2026-11-29)
+ *
+ *  With enforcement live, every logged defense event carried
+ *  memory_id NULL — the insert path reported pre-insert, when the row
+ *  id does not exist yet. Redacting rows we cannot name is
+ *  unauditable. The decorator now reports AFTER the insert.
+ * ================================================================== */
+
+test('indexMemory: defense event carries the REAL row id (post-insert reporting)', async () => {
+  enforcing();
+  const { store } = fakeStore();
+  const events: DefenseEvent[] = [];
+  setDefenseEventSink((ev) => events.push(ev));
+  try {
+    await withMemoryDefense(store).indexMemory({ type: 'insight', title: `note ${SECRET}` });
+  } finally {
+    setDefenseEventSink(null);
+  }
+  assert.equal(events.length, 1, 'expected exactly one defense event');
+  assert.equal(events[0].metadata.memory_id, 'row-1',
+    'event must name the row that was actually written — NULL here is the audit hole');
+});
+
+test('updateMemory: defense event carries the patched row id', async () => {
+  enforcing();
+  const { store } = fakeStore();
+  const events: DefenseEvent[] = [];
+  setDefenseEventSink((ev) => events.push(ev));
+  try {
+    await withMemoryDefense(store).updateMemory('mem-7', { summary: `s ${SECRET}` });
+  } finally {
+    setDefenseEventSink(null);
+  }
+  assert.equal(events.length, 1);
+  assert.equal(events[0].metadata.memory_id, 'mem-7');
+});
+
+test('indexMemory: a failed insert reports NOTHING (no phantom redaction events)', async () => {
+  enforcing();
+  const { store } = fakeStore();
+  store.indexMemory = async () => { throw new Error('db down'); };
+  const events: DefenseEvent[] = [];
+  setDefenseEventSink((ev) => events.push(ev));
+  try {
+    await assert.rejects(
+      () => withMemoryDefense(store).indexMemory({ type: 'insight', title: `note ${SECRET}` }),
+      /db down/,
+    );
+  } finally {
+    setDefenseEventSink(null);
+  }
+  assert.equal(events.length, 0, 'no row landed, so no redaction event may exist');
 });
