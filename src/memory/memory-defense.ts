@@ -47,9 +47,11 @@ export interface DefensePattern {
    *  incidental: the gate strips ONE enclosing bracket/quote layer, which is
    *  safe only for `<>`/`[]`/`{}` — RFC 3986 §3.2.1 sub-delims (`!$&'()*+,;=`)
    *  ARE legal unencoded in URI userinfo, so `'`/`(`/`)` can be real password
-   *  material, not wrapper punctuation. Angle/square/curly brackets are NOT
-   *  legal unencoded there, which is the actual invariant a future maintainer
-   *  must not cross when touching `BRACKET_PAIRS`. Attach this to a
+   *  material, not wrapper punctuation. The pair-table criterion is TWO-pronged:
+   *  illegal unencoded in userinfo AND conventionally placeholder notation.
+   *  `"` and backtick pass the first prong but fail the second — `<pw>`/`[pw]`/
+   *  `{pw}` are documentation placeholder conventions, `"pw"`/`` `pw` `` are not —
+   *  so "not legal unencoded" alone is NOT sufficient to add a pair. Attach this
    *  `KEY="value"`-style pattern and every quoted REAL credential would
    *  silently downgrade to LOG_ONLY. Do not reuse without re-deriving the
    *  bracket semantics for the new pattern's grammar (Nightwing, 2026-11-29). */
