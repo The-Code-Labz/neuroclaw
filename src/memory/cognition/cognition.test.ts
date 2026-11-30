@@ -192,7 +192,11 @@ test('C6d: local outage fails soft — never calls the hosted lane when disabled
 // ── C1a / C8: startup assertions ─────────────────────────────────────────────
 
 test('C1a: worker refuses to start while the scanner is detect-only or disabled', () => {
-  const base = { defenseEnabled: true, defenseDryRun: false, dedupEnforce: false };
+  const base = {
+    defenseEnabled: true, defenseDryRun: false, dedupEnforce: false,
+    // Load-bearing: C1a asserts the salt too, so the legal baseline needs one.
+    defenseSalt: 'c1a-baseline-salt',
+  };
   const cog = { armDedup: false };
   assert.equal(assertWorkerCanStart(base as never, cog as never), null);
 
@@ -203,15 +207,47 @@ test('C1a: worker refuses to start while the scanner is detect-only or disabled'
   assert.ok(disabled && disabled.includes('DEFENSE_ENABLED'), 'disabled scanner must refuse');
 });
 
+/**
+ * C1a (salt): the gate used to check two booleans and ignore the one value
+ * that makes the scanner functional. `enabled && !salt` is the silent-failure
+ * state — scrubForEgress throws, gateAndEnqueue's fail-soft catch swallows it,
+ * and the worker runs indefinitely producing ZERO judgments at warn level only.
+ * Measured 2026-11-29: 114 such warn lines, every one of them test-sourced,
+ * and not one of them presenting as an outage.
+ *
+ * Asserted through the PUBLIC gate rather than by reading the flag, so deleting
+ * the check in worker.ts fails this test (verified by deletion, 2026-11-29).
+ */
+test('C1a: worker refuses to start when MEMORY_DEFENSE_SALT is unset', () => {
+  const enforcing = { defenseEnabled: true, defenseDryRun: false, dedupEnforce: false };
+  const cog = { armDedup: false };
+
+  for (const [label, salt] of [
+    ['undefined', undefined], ['empty', ''], ['whitespace', '   '],
+  ] as const) {
+    const reason = assertWorkerCanStart({ ...enforcing, defenseSalt: salt } as never, cog as never);
+    assert.ok(reason, `salt=${label} must refuse to start`);
+    assert.ok(reason.includes('MEMORY_DEFENSE_SALT'), `salt=${label} refusal must name the var`);
+  }
+
+  // A real salt clears it — proving the refusal is about the salt specifically
+  // and not an unrelated pairing in the same gate.
+  assert.equal(
+    assertWorkerCanStart({ ...enforcing, defenseSalt: 'real-salt-value' } as never, cog as never),
+    null,
+  );
+});
+
 test('C8: ARM_DEDUP + DEDUP_ENFORCE together refuse to start', () => {
   const reason = assertWorkerCanStart(
-    { defenseEnabled: true, defenseDryRun: false, dedupEnforce: true } as never,
+    // defenseSalt set so the C1a salt check cannot mask the C8 refusal.
+    { defenseEnabled: true, defenseDryRun: false, dedupEnforce: true, defenseSalt: 'c8-salt' } as never,
     { armDedup: true } as never,
   );
   assert.ok(reason && reason.includes('mutually exclusive'));
   // armDedup with enforce OFF is the legal arming state.
   assert.equal(assertWorkerCanStart(
-    { defenseEnabled: true, defenseDryRun: false, dedupEnforce: false } as never,
+    { defenseEnabled: true, defenseDryRun: false, dedupEnforce: false, defenseSalt: 'c8-salt' } as never,
     { armDedup: true } as never,
   ), null);
 });
@@ -975,6 +1011,16 @@ test('10. KILL SWITCH: MEMORY_COGNITION_ENABLED=false arms no timer (spy, not ab
     // the negative half of this test pass for the wrong reason.
     process.env.MEMORY_DEFENSE_ENABLED = 'true';
     process.env.MEMORY_DEFENSE_DRY_RUN = 'false';
+    // C1a also asserts the salt (2026-11-29). Belt-and-braces only: the
+    // file-level assignment at the top of this module already guarantees a
+    // salt before any test here runs, nothing in this file deletes it, and
+    // node --test gives each file its own process so there is no cross-file
+    // leak. Kept as insurance against that module-level line moving or being
+    // scoped later, since without a salt the negative half below would pass
+    // for exactly the wrong reason — the failure mode this block exists to
+    // prevent. `||=` so a real salt is never clobbered. (ASAGI, review of
+    // a3d6229b: not load-bearing today; correct and harmless to keep.)
+    process.env.MEMORY_DEFENSE_SALT ||= 'cognition-precondition-salt';
     assert.equal(assertWorkerCanStart(), null, 'precondition: nothing else is blocking startup');
 
     process.env.MEMORY_COGNITION_ENABLED = 'false';

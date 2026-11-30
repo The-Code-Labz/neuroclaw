@@ -130,6 +130,26 @@ export function tryConsumeMutation(agentId: string | null, cap: number): boolean
  * with defense disabled entirely would pass the letter of C1a while leaving
  * no scanner at all.
  *
+ * C1a also asserts the SALT, which the original gate missed. Measured
+ * 2026-11-29: `enabled && !salt` throws inside assertSalt(), so every
+ * scrubForEgress() call in enqueue.ts throws, so gateAndEnqueue()'s fail-soft
+ * catch swallows it and returns false. The outcome is correct (no unscrubbed
+ * egress — the job is simply never created) but it is SILENT: 114 warn lines
+ * and zero cognition judgments, with nothing that presents as an outage.
+ *
+ * All 114 were test-sourced, attributed per-file by snapshot/run/recount:
+ * cognition.test.ts 1, memory-integrity-audit.test.ts 20,
+ * memory-integrity.test.ts 8. Grep `MEMORY_DEFENSE_SALT is required` and not
+ * the broader `enqueue failed` — the latter also matches five lines from an
+ * unrelated fixture that exercises the same fail-soft contract against a
+ * missing table. (Attribution corrected by ASAGI, review of a3d6229b.)
+ * Checking two booleans while ignoring the one value that makes the scanner
+ * functional is a gate that confirms the scanner is CONFIGURED, not that it
+ * WORKS. The dashboard boot assertion (memory-defense-store.ts
+ * assertMemoryDefenseStartup) catches this first in production and exits 1 —
+ * but C1a is advertised as the worker's own independent gate, and a
+ * defense-in-depth layer that defers to the layer above it is decoration.
+ *
  * C8: ARM_DEDUP and MEMORY_DEDUP_ENFORCE are mutually exclusive. The gray-zone
  * enqueue lives in the `!dedupEnforce` branch of the replication guard; with
  * enforce on, arming the judge would silently hand control back to the blind
@@ -142,6 +162,10 @@ export function assertWorkerCanStart(
 ): string | null {
   if (!memCfg.defenseEnabled) return 'MEMORY_DEFENSE_ENABLED=false — no content scanner on the egress path (C1a)';
   if (memCfg.defenseDryRun) return 'MEMORY_DEFENSE_DRY_RUN=true — scanner is detect-only; egress refused (C1a)';
+  if (!memCfg.defenseSalt?.trim()) {
+    return 'MEMORY_DEFENSE_SALT is unset — scrubForEgress() throws, so every enqueue '
+         + 'silently drops and the worker runs with zero judgments (C1a)';
+  }
   if (cogCfg.armDedup && memCfg.dedupEnforce) {
     return 'MEMORY_COGNITION_ARM_DEDUP and MEMORY_DEDUP_ENFORCE are mutually exclusive (C8)';
   }
