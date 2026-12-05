@@ -98,14 +98,30 @@ export async function deleteSessionWithRelated(sessionId: string): Promise<{ mes
     db.prepare('DELETE FROM agent_user_messages WHERE session_id = ?').run(sessionId);
     db.prepare('DELETE FROM approvals WHERE session_id = ?').run(sessionId);
 
+    // Dream-cycle idempotency watermark: session_id is its PRIMARY KEY and it
+    // REFERENCES sessions(id) with no cascade, so leaving a row here makes the
+    // final `DELETE FROM sessions` fail the FK check and wedge the session
+    // FOREVER (the sweeper retries the same ids every hour). The watermark is
+    // worthless once the session and its messages are gone — delete it.
+    // See the FK-coverage guard in session-cleanup.test.ts before adding any
+    // new table that references sessions(id).
+    db.prepare('DELETE FROM dream_session_analysis WHERE session_id = ?').run(sessionId);
+
     // PRESERVE analytics and spend - just detach from session (don't delete!)
     // These are critical for historical reporting and should outlive sessions.
     db.prepare('UPDATE analytics_events SET session_id = NULL WHERE session_id = ?').run(sessionId);
     db.prepare('UPDATE model_spend SET session_id = NULL WHERE session_id = ?').run(sessionId);
 
     // PRESERVE memories - just detach from session (don't delete!).
-    // memory_index detach happens above via the memory store (async, pre-transaction).
     db.prepare('UPDATE memories SET session_id = NULL WHERE session_id = ?').run(sessionId);
+
+    // Local memory_index also REFERENCES sessions(id). The detachSession() call
+    // above routes to the ACTIVE backend, so when MEMORY_BACKEND=supabase it
+    // never touches this table — any stale local rows would then block the
+    // session delete exactly like the dream watermark did. Nullify locally too:
+    // idempotent when the backend IS sqlite (already detached), and the only
+    // thing covering the local rows when it isn't.
+    db.prepare('UPDATE memory_index SET session_id = NULL WHERE session_id = ?').run(sessionId);
 
     // Nullify references in tables where we want to preserve the row
     db.prepare('UPDATE runs SET session_id = NULL WHERE session_id = ?').run(sessionId);
