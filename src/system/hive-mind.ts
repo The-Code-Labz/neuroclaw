@@ -55,6 +55,10 @@ export type HiveAction =
   | 'jobs_swept'   // orphaned-job-sweeper: unclaimable pending jobs terminated
   | 'agent_message_sent'
   | 'agent_message_timeout'
+  // An agent escalated a suspected forged/unverifiable agent message to the
+  // human adjudicator (P1 trust boundary — the documented escalation path
+  // that routes to a person instead of a published accusation).
+  | 'suspected_forgery_report'
   | 'agent_task_assigned'
   | 'claude_cli_throttled'
   | 'claude_cli_server_error'

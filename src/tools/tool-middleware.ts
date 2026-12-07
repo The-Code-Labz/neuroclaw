@@ -36,6 +36,7 @@ import {
 } from './tool-result-class';
 import { onToolFailed } from '../system/self-heal/heal-loop';
 import { resolveAliasArgs } from './id-alias-args';
+import { runWithTool } from './dispatch-context';
 import { checkSpendBreaker, releaseSpendBreaker, estimateCost } from '../infra/spend-breaker';
 
 export { ToolCategory } from './tool-result-class';
@@ -458,7 +459,11 @@ export async function invokeTool(params: {
           inFlightId = gate.inFlightId;
         }
 
-        lastResult = await run();
+        // Dispatch-layer tool-name stamp (ssh_audit hardening): run the handler
+        // inside an AsyncLocalStorage context carrying this tool's name, so any
+        // transport primitive reached from here (e.g. sshRunCommand under
+        // openmontage_exec) is attributed to the tool the agent invoked.
+        lastResult = await runWithTool(name, run);
         lastOutcome = classifyOutcome(lastResult);
         if (
           lastResult &&

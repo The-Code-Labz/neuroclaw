@@ -3159,6 +3159,7 @@ except Exception as e:
       `.venv/bin/python -c "import base64;exec(base64.b64decode('${b64}').decode())" ${argStr}`;
     return execRemoteWithSecrets({
       command, agentName: 'operator', sessionId: 'backlot',
+      principal: 'dashboard:backlot',
       concurrencyGroup: 'openmontage', timeoutMs,
     });
   }

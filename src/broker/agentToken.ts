@@ -35,6 +35,14 @@ export function isTokenKeyInitialised(): boolean {
   return HMAC_KEY !== null;
 }
 
+/** Read-only access to the initialised key for sibling HMAC consumers
+ *  (agent_messages origin signing, src/system/message-auth.ts). Throws when
+ *  uninitialised — callers must guard with isTokenKeyInitialised() first. */
+export function exposeKeyForHmac(): Buffer {
+  if (!HMAC_KEY) throw new Error('HMAC key not initialised — call initTokenKey() first');
+  return HMAC_KEY;
+}
+
 interface TokenPayload {
   v: 1;
   agt: string;

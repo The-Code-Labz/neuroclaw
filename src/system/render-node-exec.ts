@@ -95,6 +95,8 @@ export interface RemoteExecOpts {
   agentName: string;
   sessionId?: string | null;
   runId?: string | null;
+  /** Explicit non-agent audit principal when agentId is absent (e.g. 'dashboard:backlot'). */
+  principal?: string | null;
   /**
    * Optional concurrency group. Calls sharing a group are limited by a semaphore
    * so the render node (or an upstream provider) is not swamped. Examples:
@@ -149,7 +151,10 @@ function ssh(command: string, opts: RemoteExecOpts, timeoutMs: number) {
     machineRef: MACHINE(), command,
     agentId: opts.agentId ?? null, agentName: opts.agentName,
     sessionId: opts.sessionId ?? 'render-node-exec', runId: opts.runId ?? null,
-    operator: true, timeoutMs,
+    operator: true, timeoutMs, principal: opts.principal ?? null,
+    // NAMES only — ssh_audit secret_names names the provider secrets this call
+    // injects without ever recording a value (task b6983d88).
+    secretNames: opts.secretNames ?? [],
   });
 }
 
@@ -186,6 +191,7 @@ async function execRemoteWithSecretsUnlimited(opts: RemoteExecOpts): Promise<Rem
         maxWaitMs: opts.maxWaitMs, label: opts.command.slice(0, 60),
         agentId: opts.agentId ?? null, agentName: opts.agentName,
         sessionId: opts.sessionId ?? null, runId: opts.runId ?? null,
+        principal: opts.principal ?? null,
       });
 
     let res: DetachedRunResult;
@@ -259,6 +265,7 @@ async function execRemoteWithSecretsUnlimited(opts: RemoteExecOpts): Promise<Rem
           machineRef: machine, localPath: localEnv, remotePath: remoteEnv,
           agentId: opts.agentId ?? null, agentName: opts.agentName,
           sessionId: opts.sessionId ?? 'render-node-exec', runId: opts.runId ?? null, operator: true,
+          principal: opts.principal ?? null, secretNames: secretNames,
         });
         await fsp.rm(localEnv, { force: true }).catch(() => undefined);
         if (!up.ok) {

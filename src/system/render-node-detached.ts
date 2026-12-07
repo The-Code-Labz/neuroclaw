@@ -85,6 +85,8 @@ export interface DetachedRunOpts {
   agentName: string;
   sessionId?: string | null;
   runId?: string | null;
+  /** Explicit non-agent audit principal when agentId is absent (e.g. 'dashboard:backlot'). */
+  principal?: string | null;
 }
 
 export interface DetachedRunResult {
@@ -121,7 +123,9 @@ export async function runDetachedOnRenderNode(opts: DetachedRunOpts): Promise<De
       machineRef: machine, command,
       agentId: opts.agentId ?? null, agentName: opts.agentName,
       sessionId: opts.sessionId ?? 'render-node-detached', runId: opts.runId ?? null,
-      operator: true, timeoutMs,
+      operator: true, timeoutMs, principal: opts.principal ?? null,
+      // NAMES only (task b6983d88) — ssh_audit secret_names, never values.
+      secretNames,
     });
 
   const fail = (error: string, extra?: Partial<DetachedRunResult>): DetachedRunResult => ({
@@ -153,6 +157,7 @@ export async function runDetachedOnRenderNode(opts: DetachedRunOpts): Promise<De
         machineRef: machine, localPath: localEnv, remotePath: `${absJob}/env`,
         agentId: opts.agentId ?? null, agentName: opts.agentName,
         sessionId: opts.sessionId ?? 'render-node-detached', runId: opts.runId ?? null, operator: true,
+        principal: opts.principal ?? null, secretNames,
       });
       await fsp.rm(localEnv, { force: true }).catch(() => undefined);
       if (!up.ok) {
@@ -194,6 +199,7 @@ export async function runDetachedOnRenderNode(opts: DetachedRunOpts): Promise<De
       machineRef: machine, localPath: localRun, remotePath: `${absJob}/run.sh`,
       agentId: opts.agentId ?? null, agentName: opts.agentName,
       sessionId: opts.sessionId ?? 'render-node-detached', runId: opts.runId ?? null, operator: true,
+      principal: opts.principal ?? null,
     });
     await fsp.rm(localRun, { force: true }).catch(() => undefined);
     if (!up.ok) {

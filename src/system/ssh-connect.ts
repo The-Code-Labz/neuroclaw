@@ -18,12 +18,13 @@
  *     channel returns execution_uncertain, never a blind retry.
  *   • Agent forwarding + X11 are never enabled (§6.4).
  */
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { Client, type ConnectConfig } from 'ssh2';
 import { agentStore, broker } from '../broker';
 import { RESTRICTED_SECRET_CAPABILITY } from '../broker/restrictedSecrets';
 import { redactSecretShapes } from '../utils/secret-shape-redact';
+import { getDispatchContext } from '../tools/dispatch-context';
 import {
   createAgentUserMessage,
   getSshMachine, getSshMachineByName, insertSshAudit, updateSshMachine,
@@ -42,6 +43,22 @@ const DEFAULT_EXEC_MS     = 300_000; // command timeout, separate from connect
 const MAX_STREAM_BYTES    = 1024 * 1024; // 1 MB cap per stream (§8.2)
 const MAX_XFER_BYTES      = 100 * 1024 * 1024; // 100 MB SFTP cap (§8.3)
 const CONNECT_RETRIES     = 3;       // transport-only (§7.3)
+// Audit command cap (task b6983d88). Was 500 chars — verified to truncate real
+// payloads mid-blob (`python -c "…base64…exec…"`), which made the forensic
+// record unanswerable exactly when it mattered. 8000 covers realistically long
+// commands; the sha256 command_hash is ALWAYS of the full pre-cap scrubbed
+// text, so a capped row stays hash-verifiable and truncation is detectable.
+const COMMAND_AUDIT_CAP   = 8_000;
+
+/** Scrub a command for audit: shape-redact, then hash the FULL text, then cap.
+ *  The hash is computed pre-cap so the row is hash-recoverable against a
+ *  candidate full command and truncation is provable (length > cap).
+ *  Exported for direct unit testing — do not re-implement per call site. */
+export function scrubCommandForAudit(command: string): { text: string; hash: string } {
+  const scrubbed = scrubShapes(command);
+  const hash = createHash('sha256').update(scrubbed).digest('hex');
+  return { text: scrubbed.slice(0, COMMAND_AUDIT_CAP), hash };
+}
 
 // Host-key algorithm allowlist (§6.3) — ed25519 / ecdsa only unless legacy opt-in.
 const STRONG_HOST_KEYS = [
@@ -94,8 +111,19 @@ export interface SshCallerCtx {
   runId?:           string | null;
   turnNumber?:      number;
   delegationChain?: string | null;
+  /** Names (NEVER values) of non-machine secrets the surrounding call requested
+   *  — e.g. render-node-exec provider-key injection. Merged into the audit
+   *  row's secret_names so a secrets-touching call is identifiable by name. */
+  secretNames?:     string[];
   /** Operator actions (Test Connection from the tab) bypass the per-agent grant. */
   operator?:        boolean;
+  /**
+   * Explicit non-agent principal for audit attribution when agentId is absent
+   * (e.g. 'dashboard:backlot', 'script:vendor-manifest'). When omitted and no
+   * agentId exists, writeAudit derives 'operator:<agentName>' / 'script:<agentName>'
+   * so an unattributed ssh_audit row can never be written.
+   */
+  principal?:       string | null;
 }
 
 // ── typed connect error ──────────────────────────────────────────────────────
@@ -183,6 +211,7 @@ function authorizeMachine(machine: SshMachineRow, ctx: SshCallerCtx): { ok: true
 function writeAudit(machine: SshMachineRow | null, ctx: SshCallerCtx, fields: {
   fingerprint_result?: string | null;
   command_scrubbed?: string | null;
+  command_hash?: string | null;
   exit_code?: number | null;
   stdout_bytes?: number | null;
   stderr_bytes?: number | null;
@@ -191,11 +220,30 @@ function writeAudit(machine: SshMachineRow | null, ctx: SshCallerCtx, fields: {
   exec_id?: string | null;
 }): void {
   try {
+    // Dispatch-layer attribution (task b6983d88): the async-local dispatch
+    // context carries the tool the agent actually invoked (invokeTool choke
+    // point) and, for delegated turns, the '>'-joined chain of delegators
+    // (runAgentTurn choke point). ctx.delegationChain, when explicitly set,
+    // wins over the ambient chain.
+    const dispatch = getDispatchContext();
+    // Secret NAMES only — never values. Machine credential names come from the
+    // machine row; caller-threaded names (e.g. render-node provider keys) from ctx.
+    const secretNames = [
+      ...(machine ? [machine.secret_name, machine.passphrase_secret_name].filter((n): n is string => !!n) : []),
+      ...(ctx.secretNames ?? []),
+    ];
     insertSshAudit({
       agent_id:  ctx.agentId ?? null,
+      // Attribution guarantee: agent-envelope calls carry agent_id; everything
+      // else gets an explicit non-agent principal so 'empty' is never written.
+      principal: ctx.agentId
+        ? null
+        : (ctx.principal?.trim() || `${ctx.operator ? 'operator' : 'script'}:${ctx.agentName || 'unknown'}`),
       session_id: ctx.sessionId ?? null,
       task_id:   ctx.taskId ?? null,
-      delegation_chain: ctx.delegationChain ?? null,
+      delegation_chain: ctx.delegationChain ?? dispatch.delegationChain,
+      tool:      dispatch.tool,
+      secret_names: secretNames.length ? JSON.stringify(secretNames) : null,
       machine_id: machine?.id ?? null,
       host:      machine?.host ?? null,
       port:      machine?.port ?? null,
@@ -458,10 +506,12 @@ export async function sshRunCommand(opts: SshCallerCtx & {
         const stdout = binary ? `[binary output ${stdoutRaw.length} bytes — preview]\n${Buffer.from(stdoutRaw).toString('base64').slice(0, 512)}` : scrubShapes(stdoutRaw);
         const stderr = scrubShapes(stderrRaw);
         updateSshMachine(machine.id, { last_connected_at: new Date().toISOString() });
+        const audited = scrubCommandForAudit(opts.command);
         writeAudit(machine, opts, {
           outcome: res.exitCode === 0 ? 'success' : 'error',
           fingerprint_result: 'match',
-          command_scrubbed: scrubShapes(opts.command).slice(0, 500),
+          command_scrubbed: audited.text,
+          command_hash: audited.hash,
           exit_code: res.exitCode, stdout_bytes: stdoutRaw.length, stderr_bytes: stderrRaw.length,
           duration_ms: Date.now() - started, exec_id: execId,
         });
@@ -528,7 +578,8 @@ async function sftpTransfer(
           });
         });
         updateSshMachine(machine.id, { last_connected_at: new Date().toISOString() });
-        writeAudit(machine, opts, { outcome: 'success', fingerprint_result: 'match', command_scrubbed: `sftp ${kind} ${opts.remotePath}`.slice(0, 300), duration_ms: Date.now() - started, exec_id: execId });
+        const audited = scrubCommandForAudit(`sftp ${kind} ${opts.remotePath}`);
+        writeAudit(machine, opts, { outcome: 'success', fingerprint_result: 'match', command_scrubbed: audited.text, command_hash: audited.hash, duration_ms: Date.now() - started, exec_id: execId });
         return { ok: true, machine: machine.name };
       } finally {
         try { conn.end(); } catch { /* already ended */ }

@@ -25,6 +25,27 @@
  *
  * A single implementation here means ssh-connect.ts and hive-mind.ts/
  * run-steps.ts no longer maintain two independently-drifting pattern lists.
+ *
+ * Render-node incident remediation (2026-12-06, Nonaka Yuki): added four more
+ * vendor-prefix shapes found missing during the ssh_audit residual-credential
+ * sweep. Each is anchored on prefix + a minimum-length high-entropy run so a
+ * plain-English false positive (e.g. "risk-averse", "task-list") can never
+ * match — the leading `\b` plus the required run length is what keeps this
+ * from becoming the naive `LIKE '%sk-%'` scan that returns hundreds of false
+ * positives on ordinary command text:
+ *   - nsapi_  — Novel Sanctuary's self-hosted edge-function API key (the
+ *     confirmed residual: 15 ssh_audit rows carried this in plaintext because
+ *     no prior pattern knew its shape at all, vendor-prefix or otherwise).
+ *   - hf_     — Hugging Face access tokens (documented public format).
+ *   - glpat-  — GitLab personal/project access tokens (documented format).
+ *   - github_pat_ — GitHub fine-grained PATs, the newer sibling of ghp_/gho_.
+ *   - th_      — Translation Hub's admin API key. Found during the FULL
+ *     production-redactor sweep run as part of this remediation (not in the
+ *     task's original "confirmed residual" list, which only grepped for
+ *     already-known vendor prefixes): 3 ssh_audit rows carried a genuine
+ *     `th_`-prefixed key in plaintext with NO redaction at all. Calibrated
+ *     against the full ~34k-row corpus at length>=20 before shipping — only
+ *     5 distinct real tokens matched, zero false positives.
  */
 export function redactSecretShapes(text: string): string {
   if (!text) return text;
@@ -34,6 +55,11 @@ export function redactSecretShapes(text: string): string {
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '***JWT_REDACTED***')
     .replace(/\bghp_[A-Za-z0-9]{20,}\b/g, '***GH_TOKEN_REDACTED***')
     .replace(/\bgho_[A-Za-z0-9]{20,}\b/g, '***GH_TOKEN_REDACTED***')
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, '***GH_TOKEN_REDACTED***')
+    .replace(/\bglpat-[A-Za-z0-9_-]{16,}\b/g, '***GITLAB_TOKEN_REDACTED***')
+    .replace(/\bhf_[A-Za-z0-9]{20,}\b/g, '***HF_TOKEN_REDACTED***')
+    .replace(/\bnsapi_[A-Za-z0-9_]{20,}\b/g, '***NOVEL_SANCTUARY_KEY_REDACTED***')
+    .replace(/\bth_[A-Za-z0-9]{20,}\b/g, '***TRANSLATION_HUB_KEY_REDACTED***')
     .replace(/\bGOCSPX-[A-Za-z0-9_-]{10,}\b/g, '***OAUTH_SECRET_REDACTED***')
     .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, '***SLACK_TOKEN_REDACTED***')
     .replace(/\bAIza[A-Za-z0-9_-]{20,}\b/g, '***GOOGLE_API_KEY_REDACTED***')

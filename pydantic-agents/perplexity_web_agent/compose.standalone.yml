@@ -1,0 +1,42 @@
+# Standalone deploy for perplexity_web_agent — intentionally run on a residential-IP
+# host (not the main NeuroClaw box), because Cloudflare hard-gates the main box's
+# datacenter ASN on perplexity.ai's actual website regardless of cookie freshness or
+# browser stealth (confirmed live 2026-12-06: plain Playwright AND patchright both got
+# "Just a moment..." from the main box; the same request through a residential-egress
+# host loaded cleanly). This file is uploaded + run from /home/pydantic-compose/
+# perplexity-web-agent/ on whichever host has clean egress — currently "services"
+# (100.89.46.32, Cox residential). The canonical source for agent.py/Dockerfile stays
+# in this repo (pydantic-agents/perplexity_web_agent/, docker/Dockerfile.perplexity-web-agent)
+# so it's version-controlled like every other sidecar; only the *running* container
+# lives elsewhere.
+services:
+  perplexity-web-agent:
+    container_name: nc-perplexity-web-agent
+    build:
+      context: .
+      dockerfile: Dockerfile.perplexity-web-agent
+    image: pydantic-agents/perplexity-web-agent:latest
+    environment:
+      HOST: 0.0.0.0
+      PERPLEXITY_WEB_AGENT_PORT: 7210
+      PERPLEXITY_WEB_HEADLESS: "true"
+      PERPLEXITY_WEB_PROFILE_DIR: /data/profile
+    restart: unless-stopped
+    ports:
+      - "100.89.46.32:7210:7210"
+    volumes:
+      - perplexity-web-profile:/data/profile
+      # AI Cookie Sync extension writes the live perplexity.ai session here;
+      # perplexity_web_load_storage_state reads it (same pattern as grok-web/gemini-web).
+      - /root/.perplexity:/root/.perplexity:ro
+    shm_size: "1gb"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sS -o /dev/null -m 3 http://127.0.0.1:7210/mcp || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+volumes:
+  perplexity-web-profile:
+    name: pa-perplexity-web-profile

@@ -10,6 +10,25 @@ import { JOB_TYPE_TO_EVENT } from './system/inngest-functions';
 import { stripNegationTags } from './system/agent-caps-format';
 // Pure guard module (zero imports) — no cycle back into db.ts.
 import { assertDualModelWrite, DUAL_MODEL_UNSUPPORTED_PROVIDERS } from './agent/dual-model';
+// Shared pattern-shape secret redactor (src/utils/secret-shape-redact.ts) — the
+// SAME function ssh-connect.ts/hive-mind.ts/run-steps.ts already use at their
+// trace-preview choke points. Task 62ed6f17 (2026-12-06, Nonaka Yuki): a
+// full-schema sweep found plaintext secret shapes surviving in messages,
+// audit_logs, agent_messages, job_queue and runs because nothing on THIS
+// file's write path ever called it — run_steps was already covered via
+// run-steps.ts's own buildInputPreview/buildOutputPreview. Applied here at
+// write time, immediately before each bound parameter, for every column that
+// is pure transcript/log/trace content. Deliberately NOT applied to columns
+// that are live operational state read back to drive real behavior (e.g.
+// mcp_servers.headers, which stores a real OAuth bearer header consumed on
+// the next outbound request) — redacting those breaks the thing they exist
+// to hold, rather than cleaning up a leak. See scripts/sweep-secret-shapes.ts
+// for the full-schema audit and its documented exclusions.
+import { redactSecretShapes } from './utils/secret-shape-redact';
+// Origin-envelope signing/verification for agent_messages (P1 trust boundary,
+// Nightwing 2026-12-06). Pure crypto module — imports only broker/agentToken,
+// so there is no import cycle back into db.ts.
+import { signMessageOrigin, verifyMessageOrigin } from './system/message-auth';
 
 let db: Database.Database | null = null;
 
@@ -195,6 +214,12 @@ export function initSchema(database: Database.Database): void {
       status        TEXT DEFAULT 'pending' CHECK(status IN ('pending','delivered','responded','failed')),
       session_id    TEXT,
       task_id       TEXT,
+      -- HMAC-SHA256 origin envelope over the immutable identity fields
+      -- (id/from_*/to_*/session_id/created_at/sha256(content)), stamped by
+      -- createAgentMessage() post-insert via src/system/message-auth.ts.
+      -- NULL on rows written before the signing migration ('unsigned' at
+      -- verification time) or when no HMAC key is available.
+      signature     TEXT,
       created_at    TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
       updated_at    TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     );
@@ -1671,12 +1696,39 @@ export function runMigrations(database: Database.Database): void {
      stderr_bytes       INTEGER,
      duration_ms        INTEGER,
      outcome            TEXT,
-     exec_id            TEXT
+     exec_id            TEXT,
+     tool               TEXT,
+     command_hash       TEXT,
+     secret_names       TEXT
    )`,
   'CREATE INDEX IF NOT EXISTS idx_ssh_audit_ts ON ssh_audit(ts)',
   'CREATE INDEX IF NOT EXISTS idx_ssh_audit_machine ON ssh_audit(machine_id)',
   'CREATE INDEX IF NOT EXISTS idx_ssh_audit_outcome ON ssh_audit(outcome)',
   'CREATE INDEX IF NOT EXISTS idx_ssh_audit_fingerprint ON ssh_audit(fingerprint_result)',
+  // Audit-integrity fix (2026-12-06, task b6983d88): every ssh_audit row must
+  // name a principal — agent_id OR an explicit non-agent principal
+  // ('dashboard:<surface>', 'script:<name>', 'operator:<name>'). Historical rows
+  // with session_id 'backlot'/'operator' and NULL agent_id were untraceable.
+  // Nullable ADD COLUMN keeps 34k historical rows intact; the write path
+  // (insertSshAudit) rejects new rows that would be unattributed.
+  'ALTER TABLE ssh_audit ADD COLUMN principal TEXT',
+  // Forensic hardening (2026-12-06, task b6983d88, Nightwing requirement):
+  //   • tool — the dispatching TOOL name (ssh_run / ssh_upload / openmontage_exec
+  //     / render_remote …), stamped at the invokeTool dispatch layer via async-local
+  //     context. Without it we fell back to lossy keyword matching on
+  //     command_scrubbed during the render-node incident (105 host rows, only 36
+  //     keyword-matched, 69 unclassifiable).
+  //   • command_hash — sha256 of the FULL scrubbed command, pre-truncation, so a
+  //     capped command_scrubbed is still verifiable against a candidate full text
+  //     (hash-recoverable) and truncation is detectable.
+  //   • secret_names — JSON array of the secret NAMES (never values) the call
+  //     requested: the machine credential plus any provider secrets threaded by
+  //     the caller (e.g. render-node-exec env injection).
+  // Nullable ADD COLUMN keeps historical rows intact; write path populates all three.
+  'ALTER TABLE ssh_audit ADD COLUMN tool TEXT',
+  'ALTER TABLE ssh_audit ADD COLUMN command_hash TEXT',
+  'ALTER TABLE ssh_audit ADD COLUMN secret_names TEXT',
+  'CREATE INDEX IF NOT EXISTS idx_ssh_audit_tool ON ssh_audit(tool)',
   // §4.3 pending_confirmations — ONE shared block-until-human primitive (critical-run + TOFU-pin).
   `CREATE TABLE IF NOT EXISTS pending_confirmations (
      id           TEXT PRIMARY KEY,
@@ -1933,6 +1985,10 @@ export function runMigrations(database: Database.Database): void {
   // here would reference a column that does not exist yet and be silently
   // swallowed by the per-statement catch below.
   'CREATE INDEX IF NOT EXISTS idx_session_uploads_evicted ON session_uploads(bytes_evicted_at)',
+  // P1 trust boundary (Nightwing 2026-12-06, task 43227898 review): HMAC-SHA256
+  // origin envelope for inter-agent messages. Existing rows stay NULL
+  // ('unsigned' at verification time — honest unknown, never a false negative).
+  'ALTER TABLE agent_messages ADD COLUMN signature TEXT',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
@@ -1949,6 +2005,42 @@ export function runMigrations(database: Database.Database): void {
     database.exec('CREATE INDEX IF NOT EXISTS idx_model_spend_caller ON model_spend(caller, created_at)');
   } catch (err) {
     console.warn('[db] model_spend.caller index failed:', (err as Error).message);
+  }
+
+  // Forensic-column verification for ssh_audit (task b6983d88). Same swallowed-
+  // ALTER hazard as chat_attachments above: if the tool/command_hash/secret_names
+  // ALTERs fail silently, the audit write path would record rows that LOOK
+  // complete but lack exactly the fields the render-node incident proved we
+  // need. Assert they landed; log loudly if not.
+  try {
+    const cols = new Set(
+      (database.prepare('PRAGMA table_info(ssh_audit)').all() as Array<{ name: string }>)
+        .map((c) => c.name),
+    );
+    const required = ['tool', 'command_hash', 'secret_names'];
+    const missing = required.filter((c) => !cols.has(c));
+    if (missing.length) {
+      logger.error('migration: ssh_audit forensic columns missing — an ALTER was swallowed', { missing });
+    }
+  } catch (err) {
+    logger.error('migration: ssh_audit column verification failed', { err: String(err) });
+  }
+
+  // Same swallowed-ALTER hazard for the agent_messages origin-signature column
+  // (P1 trust boundary): if the ALTER failed silently the write path would
+  // stamp signatures into a column that does not exist and verify_agent_message
+  // would report every message 'unsigned' — the exact false-negative class
+  // this column exists to eliminate. Assert it landed; log loudly if not.
+  try {
+    const cols = new Set(
+      (database.prepare('PRAGMA table_info(agent_messages)').all() as Array<{ name: string }>)
+        .map((c) => c.name),
+    );
+    if (!cols.has('signature')) {
+      logger.error('migration: agent_messages.signature missing — ALTER was swallowed');
+    }
+  } catch (err) {
+    logger.error('migration: agent_messages signature column verification failed', { err: String(err) });
   }
 
   // spec: uploaded-document-handling-overhaul — Stage-1 correctness (A.S.A.G.I review).
@@ -4048,23 +4140,41 @@ export interface SshAuditRow {
   duration_ms:        number | null;
   outcome:            string | null; // success|auth-fail|fingerprint-mismatch|denied-no-grant|denied-gate|error
   exec_id:            string | null;
+  /** Non-agent principal for rows without an agent_id ('dashboard:backlot', 'operator:operator', 'script:<name>'). NULL when agent_id is set. */
+  principal:          string | null;
+  /** Dispatching tool name stamped at the invokeTool choke point (async-local). */
+  tool:               string | null;
+  /** sha256 of the FULL scrubbed command, pre-truncation — makes a capped
+   *  command_scrubbed verifiable and truncation detectable. */
+  command_hash:       string | null;
+  /** JSON array of secret NAMES (never values) the call requested. */
+  secret_names:       string | null;
 }
 
 export function insertSshAudit(row: Partial<Omit<SshAuditRow, 'id' | 'ts'>> & { id?: string; ts?: string; outcome?: string | null }): string {
   const id = row.id ?? randomUUID();
   const ts = row.ts ?? new Date().toISOString();
+  // Fail-closed attribution: an audit row that names no actor is worse than no
+  // row. agent_id is the principal for agent-envelope calls; anything else MUST
+  // carry an explicit non-agent principal. 'Empty' is not a valid value.
+  const agentId = row.agent_id?.trim() || null;
+  const principal = row.principal?.trim() || null;
+  if (!agentId && !principal) {
+    throw new Error('insertSshAudit: unattributed row rejected — provide agent_id or an explicit principal');
+  }
   getDb().prepare(
     `INSERT INTO ssh_audit
        (id, ts, agent_id, session_id, task_id, delegation_chain, machine_id, host, port,
         auth_method, fingerprint_result, command_scrubbed, exit_code, stdout_bytes,
-        stderr_bytes, duration_ms, outcome, exec_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        stderr_bytes, duration_ms, outcome, exec_id, principal, tool, command_hash, secret_names)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
-    id, ts, row.agent_id ?? null, row.session_id ?? null, row.task_id ?? null,
+    id, ts, agentId, row.session_id ?? null, row.task_id ?? null,
     row.delegation_chain ?? null, row.machine_id ?? null, row.host ?? null, row.port ?? null,
     row.auth_method ?? null, row.fingerprint_result ?? null, row.command_scrubbed ?? null,
     row.exit_code ?? null, row.stdout_bytes ?? null, row.stderr_bytes ?? null,
-    row.duration_ms ?? null, row.outcome ?? null, row.exec_id ?? null,
+    row.duration_ms ?? null, row.outcome ?? null, row.exec_id ?? null, principal,
+    row.tool ?? null, row.command_hash ?? null, row.secret_names ?? null,
   );
   return id;
 }
@@ -4746,7 +4856,7 @@ export function saveMessage(
   const database = getDb();
   database.prepare(`
     INSERT INTO messages (id, session_id, role, content, agent_id) VALUES (?, ?, ?, ?, ?)
-  `).run(id, sessionId, role, content, agentId ?? null);
+  `).run(id, sessionId, role, redactSecretShapes(content), agentId ?? null);
   database.prepare(`
     UPDATE sessions SET message_count = message_count + 1, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?
   `).run(sessionId);
@@ -4789,7 +4899,7 @@ export function logAudit(action: string, entityType?: string, entityId?: string,
     action,
     entityType ?? null,
     entityId ?? null,
-    details !== undefined ? JSON.stringify(details) : null,
+    details !== undefined ? redactSecretShapes(JSON.stringify(details)) : null,
   );
 }
 
@@ -4957,7 +5067,7 @@ export function startRun(input: StartRunInput): string {
       input.parentRunId ?? null,
       input.origin,
       input.initiatingAgentId ?? null,
-      input.userMessage,
+      redactSecretShapes(input.userMessage),
       input.deliveryTarget ? JSON.stringify(input.deliveryTarget) : null,
     );
   } catch (err) {
@@ -5141,7 +5251,7 @@ export function endRun(runId: string, patch: EndRunPatch = {}): void {
   ];
   const params: unknown[] = [finalStatus];
 
-  if (patch.final_output        !== undefined) { sets.push('final_output = ?');        params.push(patch.final_output); }
+  if (patch.final_output        !== undefined) { sets.push('final_output = ?');        params.push(patch.final_output === null ? null : redactSecretShapes(patch.final_output)); }
   if (patch.is_multi_agent      !== undefined) { sets.push('is_multi_agent = ?');      params.push(patch.is_multi_agent ? 1 : 0); }
   if (patch.step_count          !== undefined) {
     // Explicit value wins verbatim — e.g. alfred.ts's decomposition path passes
@@ -5610,6 +5720,7 @@ export interface AgentMessageRecord {
   status:        'pending' | 'delivered' | 'responded' | 'failed';
   session_id:    string | null;
   task_id:       string | null;
+  signature:     string | null;
   created_at:    string;
   updated_at:    string;
 }
@@ -5628,8 +5739,28 @@ export function createAgentMessage(
     INSERT INTO agent_messages
       (id, from_agent_id, from_name, to_agent_id, to_name, content, session_id)
     VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(id, fromAgentId ?? null, fromName, toAgentId, toName, content, sessionId ?? null);
-  return db.prepare('SELECT * FROM agent_messages WHERE id = ?').get(id) as AgentMessageRecord;
+  `).run(id, fromAgentId ?? null, fromName, toAgentId, toName, redactSecretShapes(content), sessionId ?? null);
+  const inserted = db.prepare('SELECT * FROM agent_messages WHERE id = ?').get(id) as AgentMessageRecord;
+
+  // P1 trust boundary: stamp the HMAC origin envelope over the row's
+  // AUTHORITATIVE stored fields (post-redaction content, DB-stamped
+  // created_at). Signing here — the single choke point every producer passes
+  // through — means no caller can influence what is signed, and legacy
+  // producers (dashboard routes, Herald, sub-agent-runner) are covered with
+  // zero per-call-site changes. Signature failure never fails the write: a
+  // NULL signature reads as 'unsigned' (honest unknown) at verification time.
+  try {
+    const sig = signMessageOrigin(inserted);
+    if (sig) {
+      db.prepare('UPDATE agent_messages SET signature = ? WHERE id = ?').run(sig, id);
+      inserted.signature = sig;
+    }
+  } catch (err) {
+    logger.warn('createAgentMessage: origin signing failed; row left unsigned', {
+      id, err: (err as Error).message,
+    });
+  }
+  return inserted;
 }
 
 export function updateAgentMessageResponse(
@@ -5642,7 +5773,7 @@ export function updateAgentMessageResponse(
     UPDATE agent_messages
     SET response = ?, status = ?, task_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
     WHERE id = ?
-  `).run(response, status, taskId ?? null, id);
+  `).run(redactSecretShapes(response), status, taskId ?? null, id);
 }
 
 /**
@@ -5678,6 +5809,114 @@ export function markAgentMessagesDelivered(ids: string[]): void {
 export function getAgentMessageById(id: string): AgentMessageRecord | null {
   const row = getDb().prepare('SELECT * FROM agent_messages WHERE id = ?').get(id) as AgentMessageRecord | undefined;
   return row ?? null;
+}
+
+/**
+ * Authoritative origin check for an agent_messages row — the read path behind
+ * the verify_agent_message tool. Re-computes the HMAC envelope from the STORED
+ * row and compares against the stored signature, then cross-checks that
+ * from_agent_id/from_name agree with the live agents table, and (when given)
+ * that the claimed sender matches the authoritative record.
+ *
+ * Returns a structured verdict instead of a bare boolean so the caller can say
+ * WHY verification failed — 'unsigned' (pre-signing row or keyless write),
+ * 'signature_mismatch' (envelope tampered post-write), 'sender_record_missing'
+ * / 'sender_name_mismatch' (identity drift), 'claimed_sender_mismatch'.
+ * A false verdict says "could NOT verify", never "forged" — absence of proof
+ * is not proof of forgery, and the tool surface must not let one agent publish
+ * that accusation against another (the second-order failure Nightwing documented).
+ *
+ * DELIBERATELY returns names/ids/timestamps only — never content or response
+ * bodies (task 62ed6f17: response bodies have held plaintext credentials; this
+ * record must not become a credential sink).
+ */
+export interface AgentMessageOriginVerdict {
+  found:              boolean;
+  signature_valid:    boolean;
+  /** 'signed' | 'unsigned' | 'signature_mismatch' */
+  envelope:           'signed' | 'unsigned' | 'signature_mismatch';
+  from_agent_id:      string | null;
+  from_name:          string | null;
+  to_name:            string | null;
+  session_id:         string | null;
+  status:             string | null;
+  created_at:         string | null;
+  sender_agent_found: boolean;
+  sender_name_live:   string | null;
+  claimed_sender_match: boolean | null;
+  reasons:            string[];
+}
+
+export function verifyAgentMessageOrigin(
+  id: string,
+  claimedSender?: string,
+): AgentMessageOriginVerdict {
+  const rec = getAgentMessageById(id);
+  if (!rec) {
+    return {
+      found: false, signature_valid: false, envelope: 'unsigned',
+      from_agent_id: null, from_name: null, to_name: null, session_id: null,
+      status: null, created_at: null,
+      sender_agent_found: false, sender_name_live: null,
+      claimed_sender_match: null,
+      reasons: ['no agent_messages record exists with this id — an id quoted in a message header may be fabricated'],
+    };
+  }
+
+  const reasons: string[] = [];
+  const sigValid = verifyMessageOrigin(rec, rec.signature);
+  const envelope: AgentMessageOriginVerdict['envelope'] = !rec.signature
+    ? 'unsigned'
+    : sigValid ? 'signed' : 'signature_mismatch';
+  if (envelope === 'unsigned') {
+    reasons.push('row carries no origin signature (written before the signing migration or with no HMAC key available) — origin cannot be proven either way');
+  }
+  if (envelope === 'signature_mismatch') {
+    reasons.push('stored signature does not match the stored envelope — at least one signed field was altered after the message was written');
+  }
+
+  let senderAgentFound = false;
+  let senderNameLive: string | null = null;
+  if (rec.from_agent_id) {
+    const sender = getAgentById(rec.from_agent_id);
+    if (sender) {
+      senderAgentFound = true;
+      senderNameLive = sender.name;
+      if (sender.name !== rec.from_name) {
+        reasons.push(`live agents table names this agent "${sender.name}" but the message claims "${rec.from_name}" — identity drift since the message was written`);
+      }
+    } else {
+      reasons.push('from_agent_id no longer resolves to any agent in the registry');
+    }
+  } else {
+    // NULL from_agent_id is legitimate for User/dashboard/system producers
+    // (Herald, SubAgent Runner); the signature still covers that fact.
+    reasons.push('no sending agent on record — message originated from a non-agent producer (dashboard User, Herald, sub-agent runner); from_name is covered by the signature but maps to no agent identity');
+  }
+
+  let claimedMatch: boolean | null = null;
+  if (claimedSender !== undefined) {
+    claimedMatch = rec.from_name.toLowerCase() === claimedSender.trim().toLowerCase();
+    if (!claimedMatch) {
+      reasons.push(`claimed sender "${claimedSender}" does not match the authoritative record ("${rec.from_name}")`);
+    }
+  }
+
+  return {
+    found: true,
+    signature_valid: envelope === 'signed',
+    envelope,
+    from_agent_id:      rec.from_agent_id,
+    from_name:          rec.from_name,
+    to_name:            rec.to_name,
+    session_id:         rec.session_id,
+    status:             rec.status,
+    created_at:         rec.created_at,
+    sender_agent_found: senderAgentFound,
+    sender_name_live:   senderNameLive,
+    claimed_sender_match: claimedMatch,
+    reasons,
+  };
 }
 
 export function getAgentMessages(limit = 100): AgentMessageRecord[] {
@@ -6608,10 +6847,18 @@ export function enqueueJob(
 
   const id  = randomUUID();
   const now = new Date().toISOString();
+  // redactSecretShapes on the stringified payload: current job `type`s
+  // (agent_task, cron_run, dream_cycle, embedding_generate, maintenance,
+  // memory_extract, memory_write_retry, tts_synthesize) never carry a live
+  // resolved credential — the broker resolves secrets by name at tool-
+  // execution time, not into queued payloads — so this is pure leak
+  // containment today. If a future job type legitimately needs to round-trip
+  // a live credential through payload, it will need its own exemption here,
+  // the same way mcp_servers.headers is exempted from the backfill/sweep.
   getDb().prepare(`
     INSERT INTO job_queue (id, type, payload, status, attempts, max_attempts, priority, run_after, created_at)
     VALUES (?, ?, ?, 'pending', 0, ?, ?, ?, ?)
-  `).run(id, type, JSON.stringify(payload), maxAttempts, priority, runAfter ? runAfter.toISOString() : null, now);
+  `).run(id, type, redactSecretShapes(JSON.stringify(payload)), maxAttempts, priority, runAfter ? runAfter.toISOString() : null, now);
   const job = getDb().prepare('SELECT * FROM job_queue WHERE id = ?').get(id) as JobRow;
 
   // ── Inngest dual-write (Phase 1: fires alongside the SQLite insert) ───────────
@@ -6797,7 +7044,7 @@ export function completeJob(id: string, result: string): void {
   getDb().prepare(`
     UPDATE job_queue SET status = 'done', completed_at = ?, result = ?
     WHERE id = ?
-  `).run(new Date().toISOString(), result, id);
+  `).run(new Date().toISOString(), redactSecretShapes(result), id);
 }
 
 export function failJob(id: string, error: string): void {

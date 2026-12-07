@@ -104,6 +104,7 @@
     "test:mem-type-guide": "tsx --test src/memory/memory-type-guide.test.ts",
     "test:vault-type": "tsx --test src/memory/vault-note-type.test.ts",
     "test:json-repair": "tsx --test src/utils/json-repair.test.ts",
+    "test:secret-redact": "tsx --test src/utils/secret-shape-redact.test.ts",
     "test:secret-conc": "tsx --test src/broker/secret-resolve-concurrency.test.ts",
     "test:lexical-rank": "tsx --test src/memory/memory-lexical-rank.test.ts",
     "test:retrieval-dilution": "tsx --test --experimental-test-module-mocks src/memory/memory-retrieval-dilution.test.ts",
@@ -129,7 +130,8 @@
     "test:embed-size-budget": "tsx --test src/memory/embed-size-budget.test.ts",
     "test:env-deletions": "tsx --test src/system/config-watcher-deletions.test.ts",
     "test:kev4b-tool-rerank": "tsx --test src/tools/kev4b-tool-rerank.test.ts",
-    "test:search-tools-rank": "tsx --test src/tools/search-tools-rank.test.ts"
+    "test:search-tools-rank": "tsx --test src/tools/search-tools-rank.test.ts",
+    "test:preimage-inventory": "tsx --test src/system/db-backup-preimage.test.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.2.123",

@@ -1140,7 +1140,16 @@ export const config = {
   },
   get perplexity() {
     return {
-      mcpUrl:  process.env.PERPLEXITY_MCP_URL?.trim() || 'http://127.0.0.1:7205/sse',
+      // 2026-12-06: replaced the dead perplexity-web-api-mcp binary (archived
+      // upstream, cookie-replay can't survive Perplexity's short-lived rotating
+      // session cookies) with perplexity_web_agent — a persistent-browser-session
+      // sidecar, same pattern as grok_web_agent/gemini_web_agent. Deployed on
+      // "services" (100.89.46.32), not the main box, because perplexity.ai's
+      // Cloudflare challenge hard-gates the main box's datacenter IP regardless
+      // of cookie freshness or stealth (confirmed live); services' residential
+      // egress clears it. Tool names (perplexity_search/_research/_reason) are
+      // unchanged, so this is a drop-in URL swap.
+      mcpUrl:  process.env.PERPLEXITY_MCP_URL?.trim() || 'http://100.89.46.32:7210/mcp',
       enabled: !!(process.env.PERPLEXITY_SESSION_TOKEN?.trim()),
     };
   },
