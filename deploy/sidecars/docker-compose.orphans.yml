@@ -1,0 +1,65 @@
+# Orphaned sidecars — declarative definitions recovered 2026-11-23 (Oracle).
+#
+# WHY THIS FILE EXISTS
+# -------------------
+# Containers that NeuroClaw depends on had NO compose file at all:
+#
+#   decision-balancer  `docker run` by hand. Config file existed; the run
+#                      invocation did not.
+#   nc-carbone-api     labelled as belonging to /home/neuroclaw-v1/docker-compose.yml
+#                      -- a file that NO LONGER EXISTS. Fully orphaned: the
+#                      container outlived its own definition.
+#
+# Every value here was recovered from `docker inspect` on the live host, not
+# reconstructed from memory. carbone was verified to have ZERO explicitly-set
+# environment variables (container env == image env), which is why it has no
+# `environment:` block -- adding one would be invention.
+#
+# omniroute was recovered here on 2026-11-23 and REMOVED on 2026-11-24: the
+# gateway is decommissioned (0 completions in 30 days, superseded by self-hosted
+# LiteLLM) and it held a live Google OAuth refresh token it renewed hourly.
+# Do not re-add it. Volume backup: /home/nclaw-backups/omniroute-decommission-20261124/
+#
+# USAGE
+#   DECISION_BIND_IP=<this host's NetBird overlay IP> \
+#     docker compose -f docker-compose.orphans.yml up -d
+#
+# The bind IP is mandatory. See the fail-closed guard in haproxy-decision.cfg.
+
+services:
+
+  # --- decision-balancer -----------------------------------------------------
+  # HAProxy in front of the Kev-4B / d1-3B decision fleet.
+  # src/config.ts defaults VISION_GATE_D1_URL to http://127.0.0.1:8190/d1 and
+  # KEV4B_URL to http://127.0.0.1:8190/kev, so this is a REAL dependency even
+  # though no .env line names it.
+  #
+  # network_mode: host is required -- the config binds a specific overlay IP,
+  # which is only visible in the host netns.
+  decision-balancer:
+    image: haproxy:2.9-alpine
+    container_name: decision-balancer
+    network_mode: host
+    volumes:
+      - ./haproxy-decision.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    environment:
+      # No default on purpose. Unset => haproxy refuses to start (see guard).
+      DECISION_BIND_IP: ${DECISION_BIND_IP:?DECISION_BIND_IP must be set to this host NetBird overlay IP}
+    restart: unless-stopped
+
+  # --- carbone ---------------------------------------------------------------
+  # Template-merge engine (DOCX/XLSX/PPTX + JSON -> PDF). Container port 4000,
+  # published on loopback 8020 as on the live host.
+  carbone:
+    image: carbone/carbone-ee:latest-fonts
+    container_name: nc-carbone-api
+    ports:
+      - "127.0.0.1:8020:4000"
+    networks:
+      - nc-internal
+    restart: unless-stopped
+
+networks:
+  nc-internal:
+    name: nc-internal
+    driver: bridge

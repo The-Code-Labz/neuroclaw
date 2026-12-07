@@ -2757,8 +2757,14 @@ function migrateDeprecatedProviders(database: Database.Database): void {
   //            MISSED this list — so every boot silently flipped live Venice agents
   //            to 'inactive' (exactly the kimi drift the note above warns about).
   //            DO NOT re-add 'venice' here while it is in the dropdown.
+  //   omniroute → deactivate (provider removed 2026-11-24; gateway decommissioned,
+  //            0 live agents, 0 completions in 30 days, superseded by self-hosted
+  //            LiteLLM). Listed here BECAUSE it left the dropdown — the inverse of
+  //            the Venice mistake above. Without it a provider='omniroute' agent
+  //            falls through resolveProviderClient's `default:` onto the VoidAI
+  //            client carrying an omniroute model id VoidAI cannot serve.
   const stale = (database.prepare(
-    "SELECT COUNT(*) as n FROM agents WHERE provider IN ('gemini', 'gemini-api', 'openai', 'kilo', 'opencode', 'kimi-api')"
+    "SELECT COUNT(*) as n FROM agents WHERE provider IN ('gemini', 'gemini-api', 'openai', 'kilo', 'opencode', 'kimi-api', 'omniroute')"
   ).get() as { n: number }).n;
   if (stale === 0) return;
 
@@ -2775,11 +2781,11 @@ function migrateDeprecatedProviders(database: Database.Database): void {
   // what made the Venice drift above cost hours to find). Name the victims in the
   // boot log so the next occurrence is visible immediately.
   const toDeactivate = database.prepare(
-    "SELECT name FROM agents WHERE provider IN ('kilo', 'opencode', 'kimi-api') AND status = 'active'"
+    "SELECT name FROM agents WHERE provider IN ('kilo', 'opencode', 'kimi-api', 'omniroute') AND status = 'active'"
   ).all() as { name: string }[];
 
   database.prepare(
-    "UPDATE agents SET status = 'inactive' WHERE provider IN ('kilo', 'opencode', 'kimi-api') AND status = 'active'"
+    "UPDATE agents SET status = 'inactive' WHERE provider IN ('kilo', 'opencode', 'kimi-api', 'omniroute') AND status = 'active'"
   ).run();
 
   if (toDeactivate.length > 0) {

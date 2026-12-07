@@ -1,0 +1,49 @@
+# Traefik dynamic route for NeuroClaw -- PERCEPTOR CUTOVER VERSION
+#
+# Install on the `netbird` host as:
+#   /etc/dokploy/traefik/dynamic/neuroclaw.yml
+# (back up the existing file first; Traefik watches this dir and hot-reloads)
+#
+# WHAT CHANGED AND WHY
+# --------------------
+# The live route pointed at:        https://100.89.246.207:443
+#   - that is NOT the NeuroClaw host. The live host's overlay IP is
+#     100.89.144.36. 100.89.246.207 answers 404 -- it has no neuroclaw route.
+#   - and the scheme was https on 443, but NeuroClaw's dashboard speaks plain
+#     HTTP on DASHBOARD_PORT (3141) and has never listened on 443.
+#   => The published URL has been serving a dead backend. It *looks* healthy
+#      because Authelia's forwardauth redirect (302) fires before Traefik ever
+#      tries the backend.
+#
+# This version points at Perceptor's overlay IP on the real dashboard port.
+#
+# PREREQUISITE ON PERCEPTOR -- the route is useless without it:
+#   DASHBOARD_HOST=100.89.249.110
+# The dashboard defaults to 127.0.0.1 (see src/config.ts:36, which explicitly
+# documents DASHBOARD_HOST as the NetBird/VPN-IP escape hatch). Left at the
+# default, nothing off-box can reach it -- including Traefik.
+#
+# Authelia forwardauth is retained deliberately: binding the dashboard to the
+# overlay IP exposes it to every mesh peer, so the auth middleware stops being
+# defence-in-depth and becomes the only gate besides DASHBOARD_TOKEN.
+
+http:
+  routers:
+    neuroclaw:
+      rule: "Host(`neuroclaw.neurolearninglabs.com`)"
+      entryPoints:
+        - websecure
+      tls:
+        certResolver: cloudflare
+      service: neuroclaw
+
+      middlewares:
+        - authelia-forwardauth
+  services:
+    neuroclaw:
+      loadBalancer:
+        servers:
+          # Perceptor overlay IP + real dashboard port. Overlay IP is stable:
+          # NetBird assigns per peer key, not per DHCP lease, so the LAN
+          # address (192.168.1.157) changing does not break this.
+          - url: "http://100.89.249.110:3141"

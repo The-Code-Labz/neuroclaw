@@ -429,7 +429,6 @@ function providerName(provider: string): string {
   if (provider === 'venice') return 'Venice';
   if (provider === 'ollama') return 'Ollama';
   if (provider === 'abacus') return 'Abacus AI';
-  if (provider === 'omniroute') return 'OmniRoute';
   if (provider === 'mcp') return 'MCP-backed';
   return provider.split(/[-_]/).filter(Boolean).map(s => s.charAt(0).toUpperCase() + s.slice(1)).join(' ') || 'Provider';
 }
@@ -445,7 +444,6 @@ function providerBackend(provider: string): string {
   if (provider === 'venice') return 'openai-compatible';
   if (provider === 'ollama') return 'openai-compatible';
   if (provider === 'abacus') return 'openai-compatible';
-  if (provider === 'omniroute') return 'openai-compatible';
   if (provider === 'mcp') return 'mcp';
   return 'custom';
 }
@@ -582,13 +580,6 @@ async function buildProviderSummaries(): Promise<ProviderSummary[]> {
       model = config.abacus.model || model;
       status = configured ? 'online' : rows.length > 0 ? 'warn' : 'offline';
       detail = configured ? config.abacus.baseURL : 'ABACUS_API_KEY not set';
-    } else if (provider === 'omniroute') {
-      // Self-hosted local gateway (key optional) — like Ollama, treat as configured
-      // and let agent presence drive online/idle. A dead gateway surfaces at chat time.
-      configured = config.omniroute.enabled;
-      model = config.omniroute.model || model;
-      status = (agentCounts.get(provider) ?? 0) > 0 ? 'online' : 'idle';
-      detail = config.omniroute.baseURL;
     } else if (provider === 'mcp') {
       configured = (agentCounts.get(provider) ?? 0) > 0;
       status = configured ? 'online' : 'idle';

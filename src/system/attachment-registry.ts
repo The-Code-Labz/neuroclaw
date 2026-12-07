@@ -823,11 +823,27 @@ export function listSessionAttachmentIds(sessionId: string): Array<{ id: string;
  *  exist, in the failure itself, turns an N-turn retry loop into one corrected
  *  call — and the "no attachments at all" case explicitly says stop, because
  *  there is no id that could ever work. */
-export function attachmentMissError(requestedId: string, sessionId?: string | null): string {
+export async function attachmentMissError(requestedId: string, sessionId?: string | null): Promise<string> {
   const base = `no attachment with id "${requestedId}" in this session`;
   if (!sessionId) {
     return `${base} — and there is no session context to resolve it against. Call list_attachments to see what is available.`;
   }
+  // Cross-registry check: uploads and attachments are two independently minted
+  // UUIDs for the same bytes (routes.ts confirms this — one call site passes
+  // uploadId alone, another passes attachmentId alone, nothing merges them).
+  // A model that correctly recalls the UPLOAD id and passes it to THIS tool
+  // gets a generic "doesn't exist" with zero signal the id is real, just for
+  // the other tool — so it keeps guessing across both namespaces instead of
+  // switching tools. Confirmed live: get_upload(19cd7327...) succeeded, then
+  // the same id was retried against get_attachment_parsed and missed blind.
+  try {
+    const { listUploads } = await import('./session-uploads');
+    const hit = listUploads(sessionId).find(u => u.id === requestedId || u.alias === requestedId);
+    if (hit) {
+      return `${base} — but "${requestedId}" IS a valid id, it's just an UPLOAD id, not an attachment id. `
+           + `Call get_upload({ id: "${requestedId}" }) instead. Do not retry attachment tools with this id.`;
+    }
+  } catch { /* cross-check is a nice-to-have; fall through to the normal miss text below */ }
   const valid = listSessionAttachmentIds(sessionId);
   if (valid.length === 0) {
     return `${base} — this session has NO attachments at all (nothing was uploaded, or it aged out of the ${Math.round(DURABLE_RETENTION_MS / 3600000)}h retention window). Do NOT retry with a different id; tell the user no document is available.`;

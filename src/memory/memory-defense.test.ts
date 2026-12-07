@@ -21,6 +21,7 @@ import assert from 'node:assert/strict';
 import {
   DEFENSE_PATTERNS, scanAndRedact, configureMemoryDefense,
   resetMemoryDefenseConfig, redactionToken,
+  isPlaceholderSecret, classifyDbUriPassword, scrubForEgress,
 } from './memory-defense';
 import { setDefenseTelemetrySink } from './memory-defense-store';
 
@@ -170,6 +171,203 @@ test('Luhn: a valid test PAN with separators is caught', () => {
   assert.ok(r.hits.some((h) => h.pattern === 'credit_card_candidate'));
 });
 
+/* ------------------------- placeholder capture guard (2026-11-29, Nightwing) */
+
+/**
+ * REGRESSION FIXTURES — the 8 live neuroclaw_kb.memory_index rows Nightwing
+ * verified as false positives on 2026-11-29 (the rule was 8/8 FP on this
+ * corpus; row 05e2f224 was escalated as a live credential at rest and was a
+ * template), plus 2 more his PR #10 review surfaced. Spans are the exact
+ * stored match text — all confirmed template placeholders, so committing them
+ * leaks nothing. Row ids stay in the test names so a future failure names the
+ * memory row it would have destroyed.
+ *
+ * `firesRule` marks the rows the CURRENT scheme class reaches (postgres /
+ * postgresql). The other six are https/socks5h shapes the bank does not match
+ * today — they are pinned anyway so that any future scheme-class expansion
+ * lands on an already-guarded classifier instead of reintroducing the FP.
+ */
+const PLACEHOLDER_ROWS: Array<{ row: string; span: string; firesRule: boolean }> = [
+  { row: '05e2f224', span: 'postgres://memory_ro.5811:<pw>@',                firesRule: true },
+  { row: 'a0dc665e', span: 'postgresql://postgres:<password>@',              firesRule: true },
+  { row: '9fad523f', span: 'socks5h://<username>:<password>@',               firesRule: false },
+  { row: 'b574026f', span: 'https://x-access-token:<SHARED_GITHUB_PAT>@',    firesRule: false },
+  { row: 'd0766692', span: 'https://x-access-token:${SHARED_GITHUB_PAT}@',   firesRule: false },
+  { row: 'd30937f9', span: 'https://oauth2:${TOKEN}@',                       firesRule: false },
+  { row: 'e51f6ac1', span: 'https://x-access-token:${TOKEN}@',               firesRule: false },
+  { row: 'e7fa61de', span: 'https://oauth2:<pat>@',                          firesRule: false },
+  // Added on Nightwing's PR #10 review — the rows a scheme-class widening
+  // would actually hit first. 16da9eea's `pass` forced PLACEHOLDER_EXACT to
+  // grow; 0858a615 was the 7th unpinned https row his sweep found.
+  { row: '16da9eea', span: 'socks5://user:pass@',                           firesRule: false },
+  { row: '0858a615', span: 'https://oauth2:<token>@',                       firesRule: false },
+];
+
+for (const { row, span, firesRule } of PLACEHOLDER_ROWS) {
+  test(`db_uri placeholder guard: live FP row ${row} is never redacted and never refuses the write`, () => {
+    enforcing();
+    const text = `operational note ${span} trailing context`;
+    const r = scanAndRedact(text, 'summary');
+    assert.equal(r.text, text, `row ${row}: enforce mode mutated a template placeholder`);
+    const uriHits = r.hits.filter((h) => h.pattern === 'db_uri_with_password');
+    if (firesRule) {
+      assert.equal(uriHits.length, 1, `row ${row}: expected one suppressed telemetry hit`);
+      assert.equal(uriHits[0].action, 'LOG_ONLY', `row ${row}: placeholder hit must be demoted to LOG_ONLY`);
+      assert.equal(uriHits[0].captureClass, 'placeholder');
+    } else {
+      assert.equal(uriHits.length, 0,
+        `row ${row}: scheme is outside the current bank — a hit means the scheme class grew; the guard must already cover it`);
+    }
+  });
+
+  test(`db_uri placeholder guard: classifier covers row ${row}'s password shape`, () => {
+    assert.equal(classifyDbUriPassword(span), 'placeholder',
+      `row ${row}: classifier lost coverage of a verified placeholder — a scheme expansion would now FP on it`);
+  });
+}
+
+test('db_uri placeholder guard: a REAL password is still classified credential and redacted', () => {
+  enforcing();
+  for (const uri of [
+    'postgres://svc:hunter22@db.internal/app',
+    'postgresql://svc:X9vk2mN8pQ4wTz@db.internal:5432/app',
+    'mysql://root:a1b2c3d4e5f60718293a4b5c6d7e8f90@10.0.0.2/shop',
+  ]) {
+    const r = scanAndRedact(`uri ${uri} tail`, 'summary');
+    const hit = r.hits.find((h) => h.pattern === 'db_uri_with_password');
+    assert.ok(hit, `real credential produced no hit: ${uri}`);
+    assert.equal(hit!.action, 'REDACT');
+    assert.equal(hit!.captureClass, 'credential');
+    assert.ok(r.text.includes(redactionToken('db_uri_with_password')), `not redacted: ${uri}`);
+  }
+});
+
+test('db_uri placeholder guard: dry-run records capture_class on every hit, so FP rate is measurable pre-enforce', () => {
+  dryRun();
+  const ph = scanAndRedact('note postgres://memory_ro.5811:<pw>@ tail', 'summary');
+  assert.equal(ph.hits[0].action, 'LOG_ONLY');
+  assert.equal(ph.hits[0].captureClass, 'placeholder');
+
+  const real = scanAndRedact('note postgres://svc:hunter22@db.internal/app tail', 'summary');
+  assert.equal(real.hits[0].action, 'REDACT'); // dry-run reports the effective action, mutates nothing
+  assert.equal(real.hits[0].captureClass, 'credential');
+});
+
+test('isPlaceholderSecret pins the verified taxonomy — and only that taxonomy', () => {
+  // Placeholders (Nightwing's 2026-11-29 taxonomy + the live-row shapes).
+  for (const s of [
+    '<pw>', '<password>', '<pat>', '<SHARED_GITHUB_PAT>', '<username>',
+    '${SHARED_GITHUB_PAT}', '${TOKEN}', '{{token}}', '[token]',
+    'changeme', 'CHANGEME', 'yourpass', 'yourpassword', 'example',
+    'REDACTED', 'placeholder', 'password', 'PASSWORD', 'pass', 'pw',
+  ]) {
+    assert.equal(isPlaceholderSecret(s), true, `placeholder not recognised: ${s}`);
+  }
+  // Real-shaped secrets must NEVER be suppressed by the guard.
+  for (const s of [
+    'hunter22', 'X9vk2mN8pQ4wTz', 'a1b2c3d4e5f60718293a4b5c6d7e8f90',
+    'p@ssw0rd!', 'Passw0rd123', 'correct-horse-battery-staple',
+    // A bare $ / { is NOT the ${ / {{ tell — `$ecretValue9` is a plausible
+    // real password, and no verified FP in the corpus used the braceless form.
+    '$ecretValue9', '$DB_PASS', '{brace}pass1',
+  ]) {
+    assert.equal(isPlaceholderSecret(s), false, `real-shaped secret suppressed: ${s}`);
+  }
+});
+
+/* --------- placeholder taxonomy is value-destroying (2026-11-29 regression) */
+
+/**
+ * Nightwing's probe (/tmp/nw-gate-probe.mjs) against the ORIGINAL unanchored
+ * taxonomy found 5 of 10 vectors where a real secret misclassified as
+ * 'placeholder' -> LOG_ONLY -> stored unredacted. Pinned verbatim so the
+ * anchor can never silently regress back to a leading-tell / substring match.
+ */
+const TAXONOMY_PROBE: Array<{ secret: string; isPlaceholder: boolean; note: string }> = [
+  { secret: '${DB_PASS}',            isPlaceholder: true,  note: 'full env interpolation — value-destroying' },
+  { secret: '${w00t}Kf9!zQ2xLm',     isPlaceholder: false, note: 'REGRESSION: old LEAD fired on the ${ prefix alone' },
+  { secret: '$uperS3cret!',          isPlaceholder: false, note: 'control: bare $, not the ${ tell' },
+  { secret: '<pw>',                  isPlaceholder: true,  note: 'full bracket stand-in' },
+  { secret: '<Kf9!zQ2xLm>',          isPlaceholder: false, note: 'REGRESSION: old LEAD fired on the < prefix alone' },
+  { secret: 'Tr0ub4dor&example99',   isPlaceholder: false, note: 'REGRESSION: old WORD fired on "example" substring' },
+  { secret: 'myRedactedP4ss!x',      isPlaceholder: false, note: 'REGRESSION: old WORD fired on "redact" substring' },
+  { secret: 'xchangeme99Kf!z',       isPlaceholder: false, note: 'REGRESSION: old WORD fired on "changeme" substring' },
+  { secret: 'password',              isPlaceholder: true,  note: 'exact literal' },
+  { secret: 'Passw0rd!LongReal',     isPlaceholder: false, note: 'control: real secret, not the exact literal' },
+];
+
+for (const { secret, isPlaceholder, note } of TAXONOMY_PROBE) {
+  test(`isPlaceholderSecret taxonomy probe: ${JSON.stringify(secret)} — ${note}`, () => {
+    assert.equal(isPlaceholderSecret(secret), isPlaceholder);
+  });
+}
+
+/* ------------------- db_uri IPv6 @-boundary pin (Nightwing, 2026-11-29) ---
+ * classifyDbUriPassword() locates the password capture by arithmetic, not a
+ * URI parser: userinfo = match.slice(indexOf('://') + 3, -1), then everything
+ * after the FIRST ':'. That is only correct because the password class
+ * [^\s/@]{4,128} cannot cross the '@'. An IPv6 literal host is bracketed
+ * ([::1]) — the SAME bracket shape the placeholder taxonomy treats as a
+ * stand-in — so if the '@' boundary ever slipped, a host's '[' could reach
+ * the capture and either rescue a real credential into 'placeholder' or
+ * wrongly feed a real password into the classifier. These pin the boundary.
+ * All pass today — regression pins, not bug fixes. */
+
+test('IPv6 @-boundary: bracketed v6 host never enters the capture — real pw still REDACTs', () => {
+  enforcing();
+  for (const uri of [
+    'postgres://u:Tr0ub4dor3xK@[::1]:5432/db',
+    'postgres://u:Tr0ub4dor3xK@[2001:db8::1]:5432/db',
+    'postgres://u:Tr0ub4dor3xK@[::ffff:127.0.0.1]:5432/db', // v4-mapped v6
+  ]) {
+    const r = scanAndRedact(uri, 'summary');
+    const cred = r.hits.filter((h) => h.pattern === 'db_uri_with_password');
+    assert.equal(cred.length, 1, `${uri} must produce exactly one hit`);
+    assert.equal(cred[0].action, 'REDACT',
+      `${uri}: v6 host leaked into the capture and got swept into a placeholder downgrade`);
+    assert.equal(cred[0].captureClass, 'credential');
+  }
+});
+
+test('IPv6 @-boundary: placeholder pw with a v6 host still demotes to LOG_ONLY, stays telemetry-visible', () => {
+  enforcing();
+  const r = scanAndRedact('postgres://u:<password>@[2001:db8::1]:5432/db', 'summary');
+  const cred = r.hits.filter((h) => h.pattern === 'db_uri_with_password');
+  assert.equal(cred.length, 1, 'placeholder hits must stay visible in telemetry, never silently dropped');
+  assert.equal(cred[0].action, 'LOG_ONLY');
+  assert.equal(cred[0].captureClass, 'placeholder');
+});
+
+test('IPv6 @-boundary: v6 host with NO userinfo must not fire', () => {
+  enforcing();
+  const r = scanAndRedact('postgres://[2001:db8::1]:5432/db', 'summary');
+  assert.equal(r.hits.filter((h) => h.pattern === 'db_uri_with_password').length, 0,
+    'host-colons must not be read as a user:pass delimiter');
+});
+
+test('IPv6 @-boundary: a v6 literal used AS the password is not identifier-shaped — stays credential, REDACTs', () => {
+  // `[::1]` is bracket-WRAPPED like a placeholder stand-in, but its body
+  // (`::1`) is not the identifier charset the taxonomy requires — so it must
+  // NOT be swept into 'placeholder'. This is the value-destroying property
+  // exercised at exactly the bracket shape an IPv6 host also uses.
+  enforcing();
+  const r = scanAndRedact('redis://default:[::1]@cache.local:6379', 'summary');
+  const cred = r.hits.filter((h) => h.pattern === 'db_uri_with_password');
+  assert.equal(cred.length, 1);
+  assert.equal(cred[0].action, 'REDACT');
+  assert.equal(cred[0].captureClass, 'credential');
+});
+
+test('egress scrub is NOT weakened by the placeholder guard', () => {
+  // Suppression is a stored-memory policy. Off-host, a template span still
+  // redacts — the classifier must never become an exfiltration channel by
+  // mislabelling a real secret 'placeholder'.
+  enforcing();
+  const out = scrubForEgress('connect via postgres://memory_ro.5811:<pw>@nexus-1', 'egress');
+  assert.ok(out.includes(redactionToken('db_uri_with_password')), 'egress let a matched span through');
+  assert.ok(!out.includes('<pw>'), 'egress payload kept the matched span');
+});
+
 /* ------------------------------------------------------ aggressive promotion */
 
 test('iban only fires under AGGRESSIVE, and is promoted to REDACT there', () => {
@@ -316,150 +514,8 @@ test('REDACT tier matches the rule: CREDENTIAL && confidence >= 0.9', () => {
   }
 });
 
-/* ================================================================== *
- *  db_uri_with_password — placeholder gate (Nightwing rule, 2026-11-29)
- *
- *  The gate exists because enforcement went live (DRY_RUN=false) with two
- *  confirmed FALSE POSITIVES at rest — runbook breadcrumbs whose "password"
- *  is a placeholder (`<password>`, `<pw>`). The governing property under
- *  test: the rule must be VALUE-DESTROYING. A shape may be rejected only if
- *  a real secret cannot survive inside it — so bracketed-real-secret must
- *  NEVER be rejected, only downgraded.
- * ================================================================== */
 
-/** The two live rows, verbatim password components (Nightwing sweep, 2026-11-29). */
-test('placeholder gate: live FP row A — postgresql://postgres:<password>@ does not fire', () => {
-  enforcing();
-  const text = 'Run: psql "postgresql://postgres:<password>@db.internal:5432/app" -f migration.sql';
-  const r = scanAndRedact(text, 'summary');
-  assert.deepEqual(r.hits, [], 'placeholder <password> produced a hit');
-  assert.equal(r.text, text, 'placeholder row was mutated');
-});
-
-test('placeholder gate: live FP row B — postgres://memory_ro.5811:<pw>@ does not fire', () => {
-  enforcing();
-  const text = 'memory_ro role: postgres://memory_ro.5811:<pw>@nexus-1:6543/postgres via pooler';
-  const r = scanAndRedact(text, 'summary');
-  assert.deepEqual(r.hits, [], 'placeholder <pw> produced a hit');
-  assert.equal(r.text, text, 'placeholder row was mutated');
-});
-
-test('placeholder gate: R1 env interpolation rejects — $DB_PASS and ${PGPASSWORD}', () => {
-  enforcing();
-  for (const pw of ['$DB_PASS', '${PGPASSWORD}']) {
-    const text = `postgres://svc:${pw}@db.internal/app`;
-    const r = scanAndRedact(text, 'summary');
-    const cred = r.hits.filter((h) => h.pattern === 'db_uri_with_password');
-    assert.deepEqual(cred, [], `${pw} produced a credential hit`);
-    assert.equal(r.text, text);
-    // NB: `pw@db.internal` also trips the email_address PII row (LOG_ONLY,
-    // non-mutating) — a pre-existing cosmetic FP on synthetic hosts, orthogonal
-    // to this gate. Assertions here are scoped to the credential pattern.
-  }
-});
-
-test('placeholder gate: R1 tightened — UNBALANCED interpolation still fires', () => {
-  // Nightwing's draft `^\$\{?…\}?$` would also reject `${PGPASS` (no closing
-  // brace). The shipped form requires balance; an unbalanced shape is not a
-  // recognisable placeholder, so it keeps full strength.
-  enforcing();
-  const text = 'postgres://svc:${PGPASS@db.internal/app';
-  const r = scanAndRedact(text, 'summary');
-  assert.equal(r.hits.length, 1);
-  assert.equal(r.hits[0].action, 'REDACT');
-});
-
-test('placeholder gate: R2 mask runs reject — **** and the deliberate 16-x tradeoff', () => {
-  enforcing();
-  for (const pw of ['****', 'xxxxxxxxxxxxxxxx']) {
-    const text = `postgres://svc:${pw}@db.internal/app`;
-    const r = scanAndRedact(text, 'summary');
-    const cred = r.hits.filter((h) => h.pattern === 'db_uri_with_password');
-    assert.deepEqual(cred, [], `${pw} produced a credential hit`);
-    assert.equal(r.text, text);
-    // Same email_address cosmetic FP as the R1 test — scoped out deliberately.
-  }
-  // The 16-x reject is a DECISION, not an oversight: 16 x's is also a legal
-  // generated password. Recorded in the row notes; pinned here so reversing
-  // the decision is a deliberate act that fails this test.
-});
-
-test('placeholder gate: R3 scrubber sentinel rejects — our own redaction output', () => {
-  enforcing();
-  const text = 'postgres://svc:***SHARED_DB_PASS***@db.internal/app';
-  const r = scanAndRedact(text, 'summary');
-  assert.deepEqual(r.hits, [], 'scrubOutput sentinel produced a hit');
-  assert.equal(r.text, text);
-});
-
-test('placeholder gate: bypass attempt — bracketed REAL secret downgrades, never rejects', () => {
-  // The exfiltration channel the word-list exists to close: if brackets alone
-  // earned rejection, an agent could smuggle a live credential as <secret>.
-  enforcing();
-  const text = 'postgres://u:<Tr0ub4dor&3>@h';
-  const r = scanAndRedact(text, 'summary');
-  assert.equal(r.hits.length, 1, 'bracketed real secret must still be a hit');
-  assert.equal(r.hits[0].action, 'LOG_ONLY', 'bracketed unknown must downgrade, not REDACT');
-  assert.equal(r.text, text, 'LOG_ONLY must not mutate');
-  assert.equal(r.hits[0].pattern, 'db_uri_with_password');
-});
-
-test('placeholder gate: downgrade is a default-posture mercy — AGGRESSIVE promotes it', () => {
-  enforcing(true);
-  const text = 'postgres://u:<Tr0ub4dor&3>@h';
-  const r = scanAndRedact(text, 'summary');
-  assert.equal(r.hits.length, 1);
-  assert.equal(r.hits[0].action, 'REDACT', 'aggressive must promote the downgrade');
-  assert.ok(r.text.includes(redactionToken('db_uri_with_password')), 'aggressive must mutate');
-});
-
-test('placeholder gate: ordinary secrets still fire at full REDACT', () => {
-  enforcing();
-  for (const pw of ['hunter2hunter2', 'password123', 'S3cret-Pass']) {
-    const text = `postgres://u:${pw}@h`;
-    const r = scanAndRedact(text, 'summary');
-    assert.equal(r.hits.length, 1, `${pw} did not fire`);
-    assert.equal(r.hits[0].action, 'REDACT', `${pw} was downgraded or rejected`);
-    assert.ok(r.text.includes(redactionToken('db_uri_with_password')), `${pw} not redacted`);
-  }
-  // password123: digits break R4's word-segment anchor — the closest call in
-  // the rule. S3cret-Pass: list word embedded in mixed case/digits — same.
-});
-
-// BRACKET_PAIRS must stay narrowed to <>/[]/{}. RFC 3986 §3.2.1 sub-delims
-// ('()  among them) are legal unencoded in URI userinfo, so a quote/paren/
-// backtick wrapped password is REAL secret material, not wrapper punctuation
-// — it must fire at full REDACT, never be stripped-and-downgraded the way
-// <>/[]/{} are (Nightwing, 2026-11-29). Pinned individually so re-widening
-// the pair table regresses a named test, not a loop iteration.
-test('placeholder gate: BRACKET_PAIRS narrowing — single-quote-wrapped real secret still REDACTs', () => {
-  enforcing();
-  const text = `postgres://u:'Tr0ub4dor&3xK'@host/db`;
-  const r = scanAndRedact(text, 'summary');
-  assert.equal(r.hits.length, 1, 'single-quoted secret did not fire');
-  assert.equal(r.hits[0].action, 'REDACT', "single-quoted secret was downgraded — ' must not be in BRACKET_PAIRS");
-  assert.ok(r.text.includes(redactionToken('db_uri_with_password')));
-});
-
-test('placeholder gate: BRACKET_PAIRS narrowing — paren-wrapped real secret still REDACTs', () => {
-  enforcing();
-  const text = `postgres://u:(Tr0ub4dor&3xK)@host/db`;
-  const r = scanAndRedact(text, 'summary');
-  assert.equal(r.hits.length, 1, 'paren-wrapped secret did not fire');
-  assert.equal(r.hits[0].action, 'REDACT', "paren-wrapped secret was downgraded — '(' must not be in BRACKET_PAIRS");
-  assert.ok(r.text.includes(redactionToken('db_uri_with_password')));
-});
-
-test('placeholder gate: BRACKET_PAIRS narrowing — backtick-wrapped real secret still REDACTs', () => {
-  enforcing();
-  const text = 'postgres://u:`Tr0ub4dor&3xK`@host/db';
-  const r = scanAndRedact(text, 'summary');
-  assert.equal(r.hits.length, 1, 'backtick-wrapped secret did not fire');
-  assert.equal(r.hits[0].action, 'REDACT', "backtick-wrapped secret was downgraded — '`' must not be in BRACKET_PAIRS");
-  assert.ok(r.text.includes(redactionToken('db_uri_with_password')));
-});
-
-test('placeholder gate: no-password and no-userinfo near-misses still do not fire', () => {
+test('db_uri_with_password: no-password and no-userinfo near-misses still do not fire', () => {
   enforcing();
   for (const text of ['postgres://user@host/db', 'redis://localhost:6379']) {
     const r = scanAndRedact(text, 'summary');

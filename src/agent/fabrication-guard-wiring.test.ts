@@ -17,7 +17,7 @@
 //     sub-agent runner: route.family     === 'hermes'
 //
 // resolveProviderClient() yields TEN backbone keys (litellm, ollama,
-// localllm, kimi-api, venice, abacus, omniroute, openrouter, voidai, …), so
+// localllm, kimi-api, venice, abacus, openrouter, voidai, …), so
 // the guard covered one of ten — and the one it covered has the BEST
 // tool-calling of the set, while the local and self-hosted lanes that fabricate
 // most had none. Kuroka (litellm → qwen) consequently fabricated image tags

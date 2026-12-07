@@ -4531,7 +4531,7 @@ Requires ABACUS_API_KEY in .env.`,
     handler: async (args, ctx) => {
       if (!ctx.sessionId) return { ok: false, error: 'no session context' };
       const u = getUpload(ctx.sessionId, args.id);
-      if (!u) return { ok: false, error: uploadMissError(args.id, ctx.sessionId) };
+      if (!u) return { ok: false, error: await uploadMissError(args.id, ctx.sessionId) };
       if (!u.path) {
         // An evicted row keeps its derived work ("record + description kept" —
         // see buildUploadsContextBlock), and 20 of 177 evicted rows in
@@ -4585,7 +4585,7 @@ Requires ABACUS_API_KEY in .env.`,
     handler: async (args, ctx) => {
       if (!ctx.sessionId) return { ok: false, error: 'no session context' };
       const u = getUpload(ctx.sessionId, args.id);
-      if (!u) return { ok: false, error: uploadMissError(args.id, ctx.sessionId) };
+      if (!u) return { ok: false, error: await uploadMissError(args.id, ctx.sessionId) };
       if (u.kind !== 'image') return { ok: false, error: `upload ${args.id} is a ${u.kind}, not an image` };
       if (!u.path) {
         // This tool's own description promises it "caches it on the upload", and
@@ -6538,7 +6538,7 @@ Requires ABACUS_API_KEY in .env.`,
       const { getAttachment, authorizeAttachmentAccess, attachmentMissError } = await import('../system/attachment-registry');
       const LARGE_THRESHOLD = parseInt(process.env.DOCUFLOW_LARGE_FILE_THRESHOLD_BYTES ?? String(1 * 1024 * 1024), 10);
       const rec = getAttachment(args.id, ctx.sessionId);
-      if (!rec) return { ok: false, error: attachmentMissError(args.id, ctx.sessionId) };
+      if (!rec) return { ok: false, error: await attachmentMissError(args.id, ctx.sessionId) };
       const auth = authorizeAttachmentAccess(rec, ctx.sessionId);
       if (!auth.ok) return auth;
       const isLarge = rec.size >= LARGE_THRESHOLD;
@@ -6586,7 +6586,7 @@ Requires ABACUS_API_KEY in .env.`,
       const { getAttachment, authorizeAttachmentAccess, attachmentMissError } = await import('../system/attachment-registry');
       const rec = getAttachment(args.id, ctx.sessionId);
       if (!rec) {
-        return { ok: false, error: attachmentMissError(args.id, ctx.sessionId) };
+        return { ok: false, error: await attachmentMissError(args.id, ctx.sessionId) };
       }
       const auth = authorizeAttachmentAccess(rec, ctx.sessionId);
       if (!auth.ok) return auth;
@@ -6628,7 +6628,7 @@ Requires ABACUS_API_KEY in .env.`,
       const { searchDocument, docRagEnabled } = await import('../system/doc-rag');
       const rec = getAttachment(args.id, ctx.sessionId);
       if (!rec) {
-        return { ok: false, error: attachmentMissError(args.id, ctx.sessionId) };
+        return { ok: false, error: await attachmentMissError(args.id, ctx.sessionId) };
       }
       const auth = authorizeAttachmentAccess(rec, ctx.sessionId);
       if (!auth.ok) return auth;

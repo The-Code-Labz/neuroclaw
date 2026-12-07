@@ -106,6 +106,11 @@ export function buildDefenseEvent(
       memory_id: memoryId,
       fingerprint: h.fingerprint,   // HMAC of the span — never the plaintext
       match_len: h.matchLen, field: h.field, offset: h.offset,
+      // Present only for patterns with a classifyCapture hook (today:
+      // db_uri_with_password). The §1.8 reviewer reads this to measure a
+      // rule's placeholder-FP rate — and to spot a classifier suppressing
+      // something real — before enforce mode is enabled.
+      capture_class: h.captureClass,
     },
   };
 }

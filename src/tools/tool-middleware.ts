@@ -515,18 +515,23 @@ export async function invokeTool(params: {
     }
 
     // Settled failure: feed the tool phase into the self-heal storm-breaker.
-    // Exception: errorType 'command' means the tool transport itself succeeded
-    // and the REMOTE command merely exited non-zero (ssh_run & friends — e.g.
-    // grep finding no match, a failing health check). That is command output,
-    // not a connection/tool failure: stdout/stderr are intact, and counting it
-    // toward the breaker is a false positive that locks out the tool.
-    const remoteCommandFailure =
-      lastOutcome !== 'success' &&
-      lastResult !== null &&
-      typeof lastResult === 'object' &&
-      (lastResult as { errorType?: unknown }).errorType === 'command';
+    // Two exceptions, both cases where the tool itself is perfectly healthy and
+    // counting the result would lock it out for the rest of the run:
+    //   'command' — the transport succeeded and the REMOTE command merely exited
+    //     non-zero (ssh_run & friends: grep finding no match, a failing health
+    //     check). That is command output, and stdout/stderr are intact.
+    //   'policy'  — a guard refused this ONE command before running it
+    //     (bash_run's deploy-tree deps guard, the hard-deny denylist). A refusal
+    //     is a deliberate decision about the argument, not evidence of a fault;
+    //     a few probes near a guarded path must not disable the shell.
+    const errorType =
+      lastResult !== null && typeof lastResult === 'object'
+        ? (lastResult as { errorType?: unknown }).errorType
+        : undefined;
+    const notAToolFault =
+      lastOutcome !== 'success' && (errorType === 'command' || errorType === 'policy');
 
-    if (lastOutcome !== 'success' && !remoteCommandFailure) {
+    if (lastOutcome !== 'success' && !notAToolFault) {
       const rawError =
         lastError instanceof Error
           ? lastError.message
