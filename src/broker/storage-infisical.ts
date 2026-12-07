@@ -68,11 +68,77 @@ const LIST_TOTAL_TIMEOUT_MS = 5000;
  * ~5s 502 clusters on POST /api/broker/admin/name/preview (the gateway was fine;
  * the requests were simply never answered in time).
  *
- * 3s is deliberately short: it is long enough to collapse a typing burst into a
- * single upstream call, but short enough that it is not a real staleness window.
- * Every write path calls invalidateList(), so mutations are reflected immediately.
+ * Every write path calls invalidateList(), so mutations are reflected immediately —
+ * which is what makes a TTL longer than a typing burst safe.
+ *
+ * Raised 3s -> 30s. At 3s the positive cache was SHORTER than the 5s negative
+ * cache, so one slow upstream call hard-failed every caller for LONGER than a
+ * success was even remembered. Measured upstream p95 was 3278ms against the
+ * 4000ms ceiling, so ~5% of calls crossed the line — and that 5% amplified into a
+ * 37% observed failure rate (11 of 30 in 15 minutes) purely through that
+ * inversion.
  */
-const LIST_CACHE_TTL_MS = 3000;
+const LIST_CACHE_TTL_MS = 30_000;
+
+/**
+ * How long an EXPIRED list cache may still be served when a refresh FAILS.
+ *
+ * A listing is secret NAMES and metadata only — values are explicitly excluded
+ * (viewSecretValue: false) — so bounded staleness here is close to harmless,
+ * while a hard failure blanks the Secrets UI and breaks name resolution.
+ * Degrade, don't collapse. Writes call invalidateList(), so this can never mask
+ * a mutation we made ourselves.
+ */
+const LIST_STALE_SERVE_MS = 10 * 60 * 1000;
+
+/**
+ * How long a resolved secret VALUE stays servable without re-hitting Infisical.
+ *
+ * WHY THIS EXISTS — this was the single largest source of broker failures.
+ * getValue() had no cache and no single-flight, while every CLI-backed agent turn
+ * calls buildAgentScopedEnv() -> resolveEnvBundleForName(), which resolves EVERY
+ * scoped secret name. An agent scoped to ~100 secrets therefore fired ~100
+ * upstream getSecret() calls per turn, 16-wide (RESOLVE_CONCURRENCY).
+ * Measured in production: 1094 `infisical_get_timeout_4000ms` in 3 hours (~399/h)
+ * versus 267 on the list path — and spread EVENLY across every secret name
+ * (13, 13, 13, 12, 12, 11 …), the signature of a full-set loop rather than a hot
+ * key. The audit purpose on every one of them was `resolveByName`.
+ *
+ * Infisical's own fat tail is why those crossed the ceiling, so the fix is to
+ * stop asking it the same question hundreds of times a minute.
+ *
+ * STALENESS CONTRACT: every write path calls invalidate(), so a rotation made
+ * THROUGH the broker is visible immediately — that is what keeps the
+ * compare-and-check readback in infra/openart-auth.ts and infra/higgsfield-auth.ts
+ * correct (they update() then getValue() and compare). A rotation made
+ * out-of-band, directly in the Infisical UI, converges within this TTL. 60s is
+ * the deliberate trade. Do not raise it without re-reading those readback sites.
+ *
+ * EXPOSURE: values already live in this process in plaintext — they are resolved
+ * into an env map and injected into child processes — so a bounded in-memory
+ * cache is not a new exposure class. It does widen the window, which is the other
+ * reason the TTL stays short.
+ */
+const VALUE_CACHE_TTL_MS = 60_000;
+
+/**
+ * How long an EXPIRED value may still be served when a refresh FAILS.
+ *
+ * A bounded-stale credential that still works beats a failed agent turn, and the
+ * alternative is worse than it looks: broker faults surface to callers as
+ * transient failures, three of which trip the self-heal storm-breaker and revoke
+ * remote-host access for the rest of the run. Degrading here stops a latency blip
+ * from cascading into lost capability.
+ */
+const VALUE_STALE_SERVE_MS = 10 * 60 * 1000;
+
+/**
+ * Hard cap on cached value entries. Misses are cached too (so a name that does
+ * not exist is not re-fetched on every turn), which means a caller probing
+ * arbitrary names could otherwise grow this map without bound. Oldest-inserted
+ * entries are evicted first.
+ */
+const VALUE_CACHE_MAX = 512;
 
 /**
  * Total wall-clock budget for a single mutation (create/update/delete/getValue),
@@ -126,6 +192,19 @@ export class InfisicalAdapter implements SecretStorage {
   private listCache: { at: number; rows: StoredSecret[] } | null = null;
   /** Last list() failure, replayed for LIST_NEGATIVE_CACHE_MS so an outage fails fast. */
   private listFailure: { at: number; message: string } | null = null;
+  /** Resolved values, served for VALUE_CACHE_TTL_MS. Insertion-ordered for FIFO eviction. */
+  private valueCache = new Map<string, { at: number; value: string | null }>();
+  /** Shared in-flight getValue() per name — collapses concurrent callers wanting the same secret. */
+  private valueInFlight = new Map<string, Promise<string | null>>();
+  /**
+   * Bumped by invalidateList() on every mutation.
+   *
+   * A read that started BEFORE a write must not populate the cache AFTER it —
+   * otherwise a concurrent pre-write read would resurrect the old value and
+   * silently defeat read-after-write for up to a full TTL. Each resolution
+   * captures the generation it began under and refuses to cache if it changed.
+   */
+  private generation = 0;
 
   constructor(opts: InfisicalAdapterOptions) {
     if (!opts.siteUrl) throw new Error('InfisicalAdapter: siteUrl required');
@@ -202,10 +281,38 @@ export class InfisicalAdapter implements SecretStorage {
   }
 
   /** Drop any cached/in-flight listing. Called after every mutation so writes are visible at once. */
+  /**
+   * Drop every cached read. Called by create/update/delete (and therefore
+   * rotate, which delegates to update).
+   *
+   * Clears the VALUE cache as well as the listing, deliberately and bluntly:
+   * update() can change tags/notes/value, and a per-name clear would be a
+   * correctness bet on the caller passing the name we actually cached. Clearing
+   * the lot costs one extra upstream read per secret after a mutation —
+   * mutations are rare, turns are not.
+   *
+   * Bumping `generation` is what makes this safe against a read that is already
+   * in flight; see that field.
+   */
   private invalidateList(): void {
     this.listCache = null;
     this.listInFlight = null;
     this.listFailure = null;
+    this.valueCache.clear();
+    this.generation++;
+  }
+
+  /**
+   * An expired listing that is still recent enough to serve, or null.
+   *
+   * Takes the caller's pre-call snapshot rather than reading this.listCache, so
+   * a { fresh: true } caller — which invalidated first — correctly gets nothing
+   * and is never handed a stale answer it explicitly asked not to receive.
+   */
+  private staleRows(snapshot: { at: number; rows: StoredSecret[] } | null): StoredSecret[] | null {
+    if (!snapshot) return null;
+    if (Date.now() - snapshot.at > LIST_STALE_SERVE_MS) return null;
+    return snapshot.rows;
   }
 
   /**
@@ -223,10 +330,13 @@ export class InfisicalAdapter implements SecretStorage {
     const cached = this.listCache;
     if (cached && Date.now() - cached.at <= LIST_CACHE_TTL_MS) return cached.rows;
 
-    // Upstream is known-bad — fail immediately rather than making this caller wait
-    // out the full SDK ceiling behind everyone else. Honest, and fast.
+    // Upstream is known-bad — don't make this caller wait out the full SDK ceiling
+    // behind everyone else. Prefer a bounded-stale listing; fail fast only when
+    // there is genuinely nothing to serve.
     const failed = this.listFailure;
     if (failed && Date.now() - failed.at <= LIST_NEGATIVE_CACHE_MS) {
+      const stale = this.staleRows(cached);
+      if (stale) return stale;
       throw new Error(`infisical_unavailable (cached ${failed.message})`);
     }
 
@@ -234,6 +344,7 @@ export class InfisicalAdapter implements SecretStorage {
     if (this.listInFlight) return this.listInFlight;
 
     // Bound login + listing together — see LIST_TOTAL_TIMEOUT_MS.
+    const startedAt = this.generation;
     this.listInFlight = withTimeout((async () => {
       await this.ensureAuth();
       const res = await withTimeout(
@@ -247,7 +358,11 @@ export class InfisicalAdapter implements SecretStorage {
         'list',
       );
       const rows = (res.secrets ?? []).map((s) => parseRowMeta(s));
-      this.listCache = { at: Date.now(), rows };
+      // Refuse to cache a listing a mutation overtook — see `generation`. Without
+      // this, invalidateList() nulls listInFlight but cannot stop THIS promise from
+      // writing a pre-write listing into the cache a moment later, re-hiding the
+      // very mutation the invalidation existed to expose.
+      if (this.generation === startedAt) this.listCache = { at: Date.now(), rows };
       this.listFailure = null; // upstream recovered
       return rows;
     })(), 'list_total', LIST_TOTAL_TIMEOUT_MS);
@@ -262,7 +377,12 @@ export class InfisicalAdapter implements SecretStorage {
       logger.warn('broker: infisical list failed — negative cache armed', {
         error: message,
         failFastMs: LIST_NEGATIVE_CACHE_MS,
+        staleAvailable: this.staleRows(cached) !== null,
       });
+      // Degrade rather than collapse. Names-and-metadata only, so bounded
+      // staleness beats blanking the Secrets UI over one slow upstream call.
+      const stale = this.staleRows(cached);
+      if (stale) return stale;
       throw err;
     } finally {
       // Clear unconditionally: on success the cache now serves subsequent callers,
@@ -271,11 +391,66 @@ export class InfisicalAdapter implements SecretStorage {
     }
   }
 
+  /**
+   * Read a single secret's value.
+   *
+   * Cached for VALUE_CACHE_TTL_MS and single-flighted PER NAME — see
+   * VALUE_CACHE_TTL_MS for the production measurements behind this. Both matter
+   * for different reasons: the cache collapses the per-turn burst of one call per
+   * scoped secret, and the single-flight collapses the overlap between agents
+   * turning at the same time, which all resolve the same SHARED_* names.
+   *
+   * On upstream failure an expired-but-recent value is served rather than
+   * throwing (VALUE_STALE_SERVE_MS).
+   */
   async getValue(name: string): Promise<string | null> {
+    const cached = this.valueCache.get(name);
+    if (cached && Date.now() - cached.at <= VALUE_CACHE_TTL_MS) return cached.value;
+
+    // A burst of callers all land here; only the first creates the promise.
+    const existing = this.valueInFlight.get(name);
+    if (existing) return existing;
+
     // Bound auth + read together — see WRITE_TOTAL_TIMEOUT_MS. This path feeds both
     // the dashboard reveal AND agent secret injection, so an unbounded stall here
     // hangs a tool call, not just a page.
-    return withTimeout(this.getValueInner(name), 'get_total', WRITE_TOTAL_TIMEOUT_MS);
+    const startedAt = this.generation;
+    const flight = withTimeout(this.getValueInner(name), 'get_total', WRITE_TOTAL_TIMEOUT_MS);
+    this.valueInFlight.set(name, flight);
+    try {
+      const value = await flight;
+      // Refuse to cache a read that a mutation overtook — see `generation`.
+      if (this.generation === startedAt) this.rememberValue(name, value);
+      return value;
+    } catch (err) {
+      // Degrade rather than collapse: a bounded-stale value that still works beats
+      // a failed agent turn. Only reached when the refresh itself failed.
+      if (cached && Date.now() - cached.at <= VALUE_STALE_SERVE_MS) {
+        logger.warn('broker: infisical getValue failed — serving stale value', {
+          name,
+          ageMs: Date.now() - cached.at,
+          error: (err as Error).message,
+        });
+        return cached.value;
+      }
+      throw err;
+    } finally {
+      // Clear unconditionally: on success the cache serves subsequent callers, and
+      // on failure we must not pin a rejected promise for every future caller.
+      this.valueInFlight.delete(name);
+    }
+  }
+
+  /** Store a resolved value, evicting oldest-inserted entries past VALUE_CACHE_MAX. */
+  private rememberValue(name: string, value: string | null): void {
+    // Re-insert so a refreshed name moves to the back of the eviction order.
+    this.valueCache.delete(name);
+    this.valueCache.set(name, { at: Date.now(), value });
+    while (this.valueCache.size > VALUE_CACHE_MAX) {
+      const oldest = this.valueCache.keys().next();
+      if (oldest.done) break;
+      this.valueCache.delete(oldest.value);
+    }
   }
 
   private async getValueInner(name: string): Promise<string | null> {

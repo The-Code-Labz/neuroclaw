@@ -30,6 +30,7 @@
     "test:broker": "tsx tests/broker/run-all.ts",
     "test:resources": "tsx --test src/utils/resource-registry.test.ts",
     "test:broker-bounds": "tsx tests/broker/write-bounds.ts",
+    "test:broker-cache": "tsx tests/broker/read-cache.ts",
     "test:core-allowlist": "tsx --test src/tools/core-tool-allowlist.test.ts",
     "test:bg-local-lane": "tsx --test src/agent/bg-local-lane.test.ts",
     "test:injection-gate": "tsx --test src/memory/injection-gate.test.ts",
