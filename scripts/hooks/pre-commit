@@ -43,11 +43,24 @@ if [ "$toplevel" = "$REPO_ROOT" ] && [ "$branch" = "main" ]; then
 
      scripts/nc-git.sh commit ...
 
-   Emergency bypass (audited):
+   WHAT HAPPENS NEXT — read this before you believe you have landed work.
+   This hook only warns; it does not block. The commit OBJECT will be written
+   and git will print a normal success line. The checkout lock is enforced
+   separately by the reference-transaction hook, which without the lock will
+   REFUSE the ref update:
 
-     NC_GIT_UNSAFE=1 git commit ...
+     ✗ Blocked: write to refs/heads/main without the checkout lock.
+     fatal: ref updates aborted by hook
 
-   This is a WARNING ONLY — the commit is proceeding. See CLAUDE.md.
+   The net result is a DANGLING commit: your work exists only as an unreachable
+   object, `main` has not moved, and it will be garbage-collected. "The commit
+   succeeded" and "the work landed" are different claims here. Confirm with
+   `git log --oneline -1 main` before reporting completion.
+
+   An audited emergency override exists (NC_GIT_UNSAFE — see CLAUDE.md for the
+   invocation and the policy). It is attributed to you by agent id in
+   logs/git-audit.log, and it is not for routine work: a comment fix or a
+   refactor is not an emergency. Use the worktree.
 
 EOF
 fi
