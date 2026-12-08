@@ -1123,7 +1123,7 @@ export function runMigrations(database: Database.Database): void {
       job_id      TEXT NOT NULL,
       job_type    TEXT NOT NULL,
       memory_id   TEXT,              -- target row where applicable; dedup uses existing_id
-      arm_state   INTEGER NOT NULL,  -- 0 = shadow, 1 = armed
+      arm_state   INTEGER NOT NULL,  -- 1 = shadow, 0 = armed (verbatim copy of jobs.shadow)
       status      TEXT NOT NULL,     -- judged | failed | skipped
       verdict_json TEXT NOT NULL,     -- verdict + ids only, never prose (C4)
       created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
