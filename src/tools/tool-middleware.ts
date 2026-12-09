@@ -538,29 +538,41 @@ export async function invokeTool(params: {
           : lastResult && typeof lastResult === 'object'
             ? String((lastResult as { error?: string }).error ?? '')
             : String(lastError ?? '');
-      // Per-target storm scoping: tools addressed at a named target
-      // (ssh_run/ssh_upload/ssh_download carry a `machine` arg) count storms
-      // per target, so one dead host cannot trip the breaker for healthy ones.
+      // Storm scope names the module that FAILED, not the target requested.
+      // A machine scope applies only to transport faults (errorType
+      // 'connection'); a shared-dependency fault (secrets broker/Infisical) is
+      // scoped to that dependency so it is neither smeared across every host
+      // bucket nor mislabelled as a host fault.
       const argsObj = params.args as { machine?: unknown } | null | undefined;
-      const scopeKey =
+      const machine =
         argsObj && typeof argsObj.machine === 'string' && argsObj.machine
           ? argsObj.machine
           : undefined;
+      const scopeKey = /infisical|secrets?[-_ ]?broker|\bbroker\b/i.test(rawError)
+        ? 'broker'
+        : errorType === 'connection' ? machine : undefined;
       const decision = onToolFailed({
         toolName: name,
         error: rawError || `${name} settled as ${lastOutcome}`,
         outcome: lastOutcome,
-        runId: ctx.runId ?? undefined,
+        // runId-less turns (job-worker) get a per-agent bucket, never a
+        // process-global one shared across agents.
+        runId: ctx.runId ?? `_ambient:${ctx.agentId ?? 'none'}`,
         scopeKey,
       });
       if (decision.suppress) {
         suppressedByBreaker = true;
+        // Append, never replace: the real error leads; the breaker note is
+        // advisory. The call already failed before this point — the breaker
+        // never blocks a call that would succeed.
+        const resetNote = ctx.runId
+          ? 'The counter is per-run; a new run starts at zero.'
+          : 'This turn has no run id, so the counter is kept per agent and is NOT reset by ending the turn (only by process restart or eviction).';
+        const advisory = `[storm-breaker advisory] ${name}${scopeKey ? ` (scope '${scopeKey}')` : ''} has settled ${lastOutcome} ${decision.stormCount} times (threshold ${decision.threshold ?? '?'}). Advisory only: calls are still executed, and no timed cooldown exists. ${resetNote} The error above is the real fault; diagnose it rather than ending the turn.`;
         lastResult = {
           ok: false,
-          // No timed cooldown exists — the counter is per-run and resets on
-          // the next run. State stormCount + threshold and the real remedy
-          // (end the turn / change approach) instead of implying a wait.
-          error: `Self-heal storm-breaker: ${name}${scopeKey ? ` on '${scopeKey}'` : ''} hit ${decision.stormCount} settled ${lastOutcome} failures this run (threshold ${decision.threshold ?? '?'}). This guard has no timed cooldown — pausing does not clear it; it lifts on the next run. End the turn and start fresh, or use a different approach or target.`,
+          error: `${rawError || `${name} settled as ${lastOutcome}`}\n${advisory}`,
+          stormBreaker: advisory,
         };
         return maybeCompressToolResult(name, category, lastResult, ctx);
       }

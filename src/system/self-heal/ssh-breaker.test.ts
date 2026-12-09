@@ -102,7 +102,7 @@ test('C: suppression message does not imply a timed cooldown', async () => {
   const msg = last!.error!;
   assert.ok(/storm-breaker/i.test(msg), 'expected suppression at threshold');
   assert.ok(!/try again shortly/i.test(msg), 'must not imply a timed cooldown');
-  assert.ok(/no timed cooldown/i.test(msg) && /next run/i.test(msg), 'must state the per-run nature of the guard');
+  assert.ok(/no timed cooldown/i.test(msg) && /new run starts at zero/i.test(msg), 'must state the per-run nature of the guard');
 });
 
 // Regression for the ':'-delimiter trap: extractModuleIdent (failure-event.ts)
@@ -204,4 +204,53 @@ test('F: a genuine bash_run fault still trips the breaker', async () => {
   }
   assert.ok(/storm-breaker/i.test(last?.error ?? ''),
     'real faults must still suppress at threshold — otherwise test E proves nothing');
+});
+
+test('E: success immediately after a suppression passes through (rewriter, not gate)', async () => {
+  const runId = randomUUID();
+  for (let i = 0; i < 3; i++) {
+    await mw.invokeTool({
+      name: 'ssh_run', args: { machine: 'megatron', command: 'uptime' },
+      ctx: fakeCtx(runId), run: async () => connFailure('megatron'),
+    });
+  }
+  const ok = await mw.invokeTool({
+    name: 'ssh_run', args: { machine: 'megatron', command: 'uptime' },
+    ctx: fakeCtx(runId), run: async () => ({ ok: true, exitCode: 0, stdout: 'up', stderr: '' }),
+  }) as { ok: boolean; exitCode?: number };
+  assert.equal(ok.ok, true);
+  assert.equal(ok.exitCode, 0);
+});
+
+const brokerFailure = { ok: false, error: 'infisical_login_timeout', errorType: 'timeout' };
+
+test('F: broker fault is scoped to broker, real error leads, no false remedy', async () => {
+  const runId = randomUUID();
+  let last: { ok: boolean; error?: string } | undefined;
+  for (let i = 0; i < 3; i++) {
+    last = await mw.invokeTool({
+      name: 'ssh_run', args: { machine: 'netbird', command: 'uptime' },
+      ctx: fakeCtx(runId), run: async () => ({ ...brokerFailure }),
+    }) as { ok: boolean; error?: string };
+  }
+  const msg = last!.error!;
+  assert.ok(msg.startsWith('infisical_login_timeout'), 'real error must lead');
+  assert.ok(/scope 'broker'/.test(msg), 'scoped to the failing module');
+  assert.ok(!/netbird.*(locked|storm)/i.test(msg.split('\n')[1] ?? ''), 'must not blame the requested host');
+  assert.ok(!/end the turn and start fresh|lifts on the next run/i.test(msg), 'no false remedy');
+});
+
+test('G: runId-less turns do not share a bucket across agents', async () => {
+  const ctxFor = (agentId: string) =>
+    ({ runId: undefined, sessionId: 's', agentId } as unknown as import('../../tools/context').ToolContext);
+  const call = (agentId: string) => mw.invokeTool({
+    name: 'ssh_run', args: { machine: 'megatron', command: 'uptime' },
+    ctx: ctxFor(agentId), run: async () => connFailure('megatron'),
+  }) as Promise<{ error?: string }>;
+  await call('agent-a'); await call('agent-a');
+  const b = await call('agent-b');
+  assert.ok(!/storm-breaker/i.test(b.error ?? ''), 'agent-b must not inherit agent-a count');
+  const a3 = await call('agent-a');
+  assert.ok(/storm-breaker/i.test(a3.error ?? ''), 'agent-a trips on its own third failure');
+  assert.ok(/NOT reset by ending the turn/.test(a3.error!), 'runId-less text describes real semantics');
 });
