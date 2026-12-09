@@ -9,10 +9,19 @@
 const SENS_COLOR = { low: 'var(--muted)', high: 'var(--amber)', critical: 'var(--danger)' };
 const FP_COLOR   = { verified: 'var(--accent-2)', pending_verification: 'var(--amber)', mismatch: 'var(--danger)' };
 
-const raw = (path, method, body) =>
+// `token`, when present, is sent as the ssh-admin second factor. The backend
+// (routes.ts requireSshAdmin) only enforces it on posture-changing PATCH
+// fields, critical/quarantined targets, and all DELETEs — so sending it
+// unconditionally on those verbs is harmless on calls that didn't need it and
+// load-bearing on calls that did, without duplicating the server's gating
+// logic here.
+const raw = (path, method, body, token) =>
   fetch(path, {
     method, credentials: 'same-origin',
-    headers: body ? { 'content-type': 'application/json' } : undefined,
+    headers: {
+      ...(body ? { 'content-type': 'application/json' } : {}),
+      ...(token ? { 'x-nc-ssh-admin-token': token } : {}),
+    },
     body: body ? JSON.stringify(body) : undefined,
   }).then(r => r.json().catch(() => ({ ok: r.ok })));
 
@@ -26,6 +35,11 @@ const SshMachines = () => {
   const [msg,      setMsg]      = React.useState(null);
   const [showAdd,  setShowAdd]  = React.useState(false);
   const [expanded, setExpanded] = React.useState(null);
+  // Second factor for posture-changing writes (quarantine, sensitivity,
+  // credential/endpoint edits, delete). Session-only React state — never
+  // persisted to localStorage/sessionStorage, cleared on reload. Matches
+  // config.dashboard.sshAdminToken server-side (routes.ts requireSshAdmin).
+  const [adminToken, setAdminToken] = React.useState('');
 
   const blank = { name: '', host: '', port: 22, username: '', auth_method: 'key', secret_name: '', passphrase_secret_name: '', sensitivity: 'low', legacy_algos: false, jump_host: '', notes: '' };
   const [form, setForm] = React.useState(blank);
@@ -62,8 +76,18 @@ const SshMachines = () => {
     else flash(r.error || 'create failed', false);
   };
 
-  const patch = async (id, fields) => { await raw(`/api/ssh/machines/${id}`, 'PATCH', fields); load(); };
-  const del   = async (id, name) => { if (!confirm(`Delete machine "${name}"?`)) return; await raw(`/api/ssh/machines/${id}`, 'DELETE'); flash(`Deleted ${name}`); load(); };
+  const patch = async (id, fields) => {
+    const r = await raw(`/api/ssh/machines/${id}`, 'PATCH', fields, adminToken);
+    if (r.ok === false) flash(r.error || 'update failed', false);
+    load();
+  };
+  const del   = async (id, name) => {
+    if (!confirm(`Delete machine "${name}"?`)) return;
+    const r = await raw(`/api/ssh/machines/${id}`, 'DELETE', undefined, adminToken);
+    if (r.ok === false) flash(r.error || 'delete failed', false);
+    else flash(`Deleted ${name}`);
+    load();
+  };
 
   const startEdit = (m) => {
     setEditForm({
@@ -77,7 +101,7 @@ const SshMachines = () => {
   const saveEdit = async (id) => {
     if (!editForm.name || !editForm.host || !editForm.username || !editForm.secret_name) { flash('name, host, username and secret are required', false); return; }
     setBusy('edit:' + id);
-    const r = await raw(`/api/ssh/machines/${id}`, 'PATCH', { ...editForm, port: Number(editForm.port) });
+    const r = await raw(`/api/ssh/machines/${id}`, 'PATCH', { ...editForm, port: Number(editForm.port) }, adminToken);
     setBusy('');
     if (r.ok) { setEditing(null); flash(r.reverified ? 'Config saved — endpoint changed, host key must be re-verified (Test connection).' : 'Config saved'); load(); }
     else flash(r.error || 'save failed', false);
@@ -124,6 +148,18 @@ const SshMachines = () => {
       </div>
 
       {msg && <div style={{ padding: '8px 12px', marginBottom: 12, borderRadius: 6, fontSize: 13, background: msg.ok ? 'color-mix(in srgb, var(--accent-2) 15%, transparent)' : 'color-mix(in srgb, var(--danger) 15%, transparent)', color: msg.ok ? 'var(--accent-2)' : 'var(--danger)' }}>{msg.text}</div>}
+
+      {/* ssh-admin second factor: required server-side for quarantine, sensitivity,
+          credential/endpoint edits and all deletes. Kept in component state only —
+          never written to storage — so it clears itself on reload/navigation away. */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
+        <input
+          type="password" autoComplete="off" placeholder="ssh-admin token (required for quarantine / sensitivity / credential / delete)"
+          value={adminToken} onChange={e => setAdminToken(e.target.value)}
+          style={{ ...inp, flex: 1, borderColor: adminToken ? 'var(--border)' : 'var(--amber)' }}
+        />
+        {adminToken && <button onClick={() => setAdminToken('')} style={btn}>Clear</button>}
+      </div>
 
       {/* Pending human approvals — TOFU pins + critical-run confirms block here */}
       {pending.length > 0 && (
@@ -204,7 +240,7 @@ const SshMachines = () => {
                     <button onClick={() => test(m.id, m.name)} disabled={busy === 'test:' + m.id} style={btn}>{busy === 'test:' + m.id ? 'Testing…' : 'Test connection'}</button>
                     <button onClick={() => (editing === m.id ? setEditing(null) : startEdit(m))} style={{ ...btn, borderColor: editing === m.id ? 'var(--accent)' : 'var(--border)', color: editing === m.id ? 'var(--accent)' : 'var(--text)' }}>{editing === m.id ? 'Close edit' : 'Edit config'}</button>
                     {m.host_fingerprint && m.fingerprint_status !== 'verified' && <button onClick={() => verifyFp(m.id, m.name)} style={{ ...btn, borderColor: 'var(--accent-2)', color: 'var(--accent-2)' }}>Verify fingerprint</button>}
-                    <button onClick={() => patch(m.id, { disabled: !m.disabled })} style={btn}>{m.disabled ? 'Un-quarantine' : 'Quarantine'}</button>
+                    <button onClick={() => patch(m.id, { disabled: !m.disabled, expected_disabled: !!m.disabled })} style={btn}>{m.disabled ? 'Un-quarantine' : 'Quarantine'}</button>
                     <select value={m.sensitivity} onChange={e => patch(m.id, { sensitivity: e.target.value })} style={{ ...inp, width: 'auto' }}>
                       <option value="low">low</option><option value="high">high</option><option value="critical">critical</option>
                     </select>

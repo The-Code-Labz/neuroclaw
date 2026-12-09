@@ -109,6 +109,7 @@ import { listDistinctGalleryAgents } from '../db';
 import { listPendingConfirmations, resolvePendingConfirmation, getPendingConfirmation } from '../db';
 import {
   listSshMachines, getSshMachine, createSshMachine, updateSshMachine, deleteSshMachine, querySshAudit,
+  logAudit,
 } from '../db';
 import { getGallery, archiveUploadedImage, archiveGeneratedImage, fetchStoredImage, presignStoredImage } from '../image/image-archive';
 import type { ImageQuality } from '../image/image-service';
@@ -3301,6 +3302,45 @@ except Exception as e:
   // notes/tags (§9.2 — someone WILL paste a password into "notes").
   const SECRET_SHAPE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\bAKIA[0-9A-Z]{16}\b|\b(?:password|passwd|secret|token|api[_-]?key)\s*[=:]\s*\S+/i;
 
+  // ── Mutation authz + attribution ──────────────────────────────────────────
+  // Read this before trusting anything below: the /api/* guard is ONE shared
+  // dashboard token. An agent that can read that token is indistinguishable
+  // from the human operator at the HTTP layer. So:
+  //   * actorOf()         = ATTRIBUTION. Self-asserted, spoofable. Its value is
+  //                         that the NEXT flip has a name attached, not that the
+  //                         name is proven.
+  //   * requireSshAdmin() = AUTHORIZATION. A second factor
+  //                         (NC_SSH_ADMIN_TOKEN) that is deliberately not a
+  //                         broker secret, so no agent is scoped to it.
+  // Minimal header shape so these stay usable from any handler without
+  // importing Hono's Context type.
+  type HeaderBag = { req: { header: (name: string) => string | undefined } };
+
+  const actorOf = (c: HeaderBag) => {
+    const id = (c.req.header('x-nc-actor') ?? '').trim();
+    const kind = (c.req.header('x-nc-actor-kind') ?? '').trim();
+    return { id: id || null, kind: kind || (id ? 'asserted' : 'unattributed') };
+  };
+
+  // Fields that change a machine's security posture, as opposed to its label.
+  // `disabled` is the quarantine flag; `secret_name` is how a revoked
+  // credential gets restored; `allowed_agents` is the grant itself;
+  // `legacy_algos` re-enables weak kex; host/port/auth_method/jump_host move the
+  // endpoint out from under the pinned host key. Gating only `disabled` is what
+  // left the other doors open.
+  const POSTURE_FIELDS = new Set([
+    'disabled', 'sensitivity', 'secret_name', 'passphrase_secret_name',
+    'allowed_agents', 'legacy_algos', 'host', 'port', 'auth_method', 'jump_host',
+  ]);
+
+  /** Returns null when authorized, or a human-readable denial reason.
+   *  Fail-closed by construction: tokenMatches() is false whenever the expected
+   *  value is empty, so an unconfigured NC_SSH_ADMIN_TOKEN denies. */
+  const requireSshAdmin = (c: HeaderBag, what: string): string | null =>
+    tokenMatches(c.req.header('x-nc-ssh-admin-token'), config.dashboard.sshAdminToken)
+      ? null
+      : `${what} requires the ssh-admin second factor (x-nc-ssh-admin-token)`;
+
   app.get('/api/ssh/machines', (c) => {
     try {
       // Never surface fingerprint bytes beyond a short display prefix; no secrets exist here anyway.
@@ -3343,7 +3383,8 @@ except Exception as e:
 
   app.patch('/api/ssh/machines/:id', async (c) => {
     const id = c.req.param('id');
-    if (!getSshMachine(id)) return c.json({ ok: false, error: 'machine not found' }, 404);
+    const cur = getSshMachine(id);
+    if (!cur) return c.json({ ok: false, error: 'machine not found' }, 404);
     let b: Record<string, unknown> = {};
     try { b = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
     if (SECRET_SHAPE.test(String(b.notes ?? '')) || (Array.isArray(b.tags) && b.tags.some((t) => SECRET_SHAPE.test(String(t))))) {
@@ -3361,23 +3402,90 @@ except Exception as e:
     // Security: if the endpoint (host/port) changed, the pinned TOFU host key is
     // now stale — re-arm verification so the next connect re-captures it instead
     // of false-tripping the mismatch → auto-quarantine path on a legitimate move.
-    const cur = getSshMachine(id);
-    const hostChanged = fields.host !== undefined && String(fields.host) !== String(cur?.host ?? '');
-    const portChanged = fields.port !== undefined && Number(fields.port) !== Number(cur?.port ?? 22);
+    const hostChanged = fields.host !== undefined && String(fields.host) !== String(cur.host ?? '');
+    const portChanged = fields.port !== undefined && Number(fields.port) !== Number(cur.port ?? 22);
     if (hostChanged || portChanged) {
       fields.host_fingerprint = null;
       fields.fingerprint_status = 'pending_verification';
     }
+
+    // Three independent escalation triggers, any one of which demands the second
+    // factor:
+    //   (a) a posture field is being written at all;
+    //   (b) the TARGET is sensitivity=critical — renaming a critical box is not
+    //       the same act as renaming a low-sensitivity one, so it must not cost
+    //       the same;
+    //   (c) the target is currently quarantined, which makes ANY edit to it a
+    //       containment event.
+    const touched = Object.keys(fields);
+    const posture = touched.filter((k) => POSTURE_FIELDS.has(k));
+    const needsAdmin = posture.length > 0 || cur.sensitivity === 'critical' || cur.disabled === 1;
+    if (needsAdmin) {
+      const denial = requireSshAdmin(c, `patching ${posture.join(', ') || 'a protected machine'}`);
+      if (denial) {
+        logAudit('ssh_machine_mutation_denied', 'ssh_machine', id, {
+          route: 'PATCH', attempted_fields: touched, posture_fields: posture,
+          target_host: cur.host, target_sensitivity: cur.sensitivity,
+          target_disabled: cur.disabled, trigger: posture.length > 0
+            ? 'posture_field'
+            : (cur.sensitivity === 'critical' ? 'critical_target' : 'quarantined_target'),
+        }, actorOf(c));
+        return c.json({ ok: false, error: denial }, 403);
+      }
+    }
+
+    // CAS on the quarantine flag. Required, not optional: an un-quarantine
+    // performed without stating the value being overwritten is exactly the blind
+    // clobber this patch exists to stop. 428 so a well-behaved client knows to
+    // re-read rather than retry the same body.
+    let expectedDisabled: boolean | undefined;
+    if (fields.disabled !== undefined) {
+      if (typeof b.expected_disabled !== 'boolean') {
+        return c.json({
+          ok: false,
+          error: 'changing `disabled` requires `expected_disabled` (the value you believe you are overwriting)',
+          current_disabled: cur.disabled === 1,
+        }, 428);
+      }
+      expectedDisabled = b.expected_disabled;
+    }
+
     try {
-      updateSshMachine(id, fields);
+      const res = updateSshMachine(id, fields, { expectedDisabled, actor: actorOf(c) });
+      if (!res.ok) {
+        const conflict = res.reason === 'cas_conflict';
+        return c.json({
+          ok: false,
+          error: conflict
+            ? '`disabled` changed underneath you — re-read the machine before retrying'
+            : 'machine not found',
+          current_disabled: getSshMachine(id)?.disabled === 1,
+        }, conflict ? 409 : 404);
+      }
       return c.json({ ok: true, machine: getSshMachine(id), reverified: hostChanged || portChanged });
     } catch (err) {
       return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
     }
   });
 
+  // DELETE is the door everyone forgets. A quarantined row was deleted and the
+  // same host re-added with disabled=0 — a fix that guards only `disabled` on
+  // PATCH leaves that fully open. Second factor ALWAYS, on every row: there is
+  // no such thing as a low-stakes machine delete, because deleting the row
+  // deletes the quarantine with it.
   app.delete('/api/ssh/machines/:id', (c) => {
-    return c.json(deleteSshMachine(c.req.param('id')));
+    const id = c.req.param('id');
+    const cur = getSshMachine(id);
+    if (!cur) return c.json({ ok: false, error: 'machine not found' }, 404);
+    const denial = requireSshAdmin(c, 'deleting a machine');
+    if (denial) {
+      logAudit('ssh_machine_mutation_denied', 'ssh_machine', id, {
+        route: 'DELETE', target_host: cur.host, target_sensitivity: cur.sensitivity,
+        target_disabled: cur.disabled, was_quarantined: cur.disabled === 1,
+      }, actorOf(c));
+      return c.json({ ok: false, error: denial }, 403);
+    }
+    return c.json(deleteSshMachine(id, { actor: actorOf(c) }));
   });
 
   // Operator "Test Connection" — bypasses the per-agent grant (operator:true).

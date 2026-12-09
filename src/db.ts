@@ -1989,6 +1989,16 @@ export function runMigrations(database: Database.Database): void {
   // origin envelope for inter-agent messages. Existing rows stay NULL
   // ('unsigned' at verification time — honest unknown, never a false negative).
   'ALTER TABLE agent_messages ADD COLUMN signature TEXT',
+  // Actor attribution on the audit trail. audit_logs was created with no actor
+  // column, which is precisely why the four ssh_machines quarantine reversals
+  // are unattributable after the fact. Existing rows stay NULL and read back as
+  // 'unattributed' — an honest unknown, never a guessed principal.
+  'ALTER TABLE audit_logs ADD COLUMN actor TEXT',
+  'ALTER TABLE audit_logs ADD COLUMN actor_kind TEXT',
+  // (action, created_at): every forensic query on this table is "this action, in
+  // this window". Without it, isolating ~422 real mutations out of 35,470
+  // ssh_machine_updated rows is a full table scan.
+  'CREATE INDEX IF NOT EXISTS idx_audit_logs_action_created ON audit_logs(action, created_at)',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
@@ -4085,13 +4095,25 @@ export function createSshMachine(opts: {
   return getSshMachine(id)!;
 }
 
+export interface UpdateSshMachineOpts {
+  /** Compare-and-swap guard on `disabled`. When set, the comparison happens
+   *  inside the UPDATE's WHERE clause, so there is no read-then-write window in
+   *  which a blind PATCH can clobber a containment write it never observed. */
+  expectedDisabled?: boolean;
+  actor?: AuditActor;
+}
+export interface UpdateSshMachineResult {
+  ok: boolean;
+  reason?: 'noop' | 'not_found' | 'cas_conflict';
+}
+
 export function updateSshMachine(id: string, fields: {
   name?: string; host?: string; port?: number; username?: string;
   auth_method?: string; secret_name?: string; tags?: string[]; notes?: string | null;
   host_fingerprint?: string | null; last_connected_at?: string | null;
   passphrase_secret_name?: string | null; fingerprint_status?: string; sensitivity?: string;
   allowed_agents?: string[]; disabled?: boolean; legacy_algos?: boolean; jump_host?: string | null;
-}): void {
+}, opts: UpdateSshMachineOpts = {}): UpdateSshMachineResult {
   const sets: string[] = ['updated_at = ?'];
   const params: unknown[] = [new Date().toISOString()];
   if (fields.name                   !== undefined) { sets.push('name = ?');                   params.push(fields.name); }
@@ -4111,18 +4133,69 @@ export function updateSshMachine(id: string, fields: {
   if (fields.legacy_algos           !== undefined) { sets.push('legacy_algos = ?');           params.push(fields.legacy_algos ? 1 : 0); }
   if (fields.jump_host              !== undefined) { sets.push('jump_host = ?');              params.push(fields.jump_host); }
   if (fields.last_connected_at      !== undefined) { sets.push('last_connected_at = ?');      params.push(fields.last_connected_at); }
-  if (sets.length === 1) return;
+  if (sets.length === 1) return { ok: true, reason: 'noop' };
   params.push(id);
-  getDb().prepare(`UPDATE ssh_machines SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+  let where = 'WHERE id = ?';
+  if (opts.expectedDisabled !== undefined) {
+    where += ' AND disabled = ?';
+    params.push(opts.expectedDisabled ? 1 : 0);
+  }
+  const r = getDb().prepare(`UPDATE ssh_machines SET ${sets.join(', ')} ${where}`).run(...params);
+  if (r.changes === 0) {
+    // Disambiguate on the failure path only (one extra read, never on success):
+    // row still there => the CAS lost; row gone => it was deleted under us.
+    const reason: 'cas_conflict' | 'not_found' = getSshMachine(id) ? 'cas_conflict' : 'not_found';
+    // Fail closed AND loud. A rejected posture write is the single event we most
+    // want surfaced — silence here is how four reversals went unnoticed.
+    logAudit('ssh_machine_update_rejected', 'ssh_machine', id, {
+      reason, expected_disabled: opts.expectedDisabled ?? null,
+      attempted_fields: Object.keys(fields),
+    }, opts.actor);
+    return { ok: false, reason };
+  }
+  // Heartbeat vs. real mutation. ssh-connect touches last_connected_at on every
+  // successful connect, and those were 35,048 of 35,470 ssh_machine_updated rows
+  // (98.8%) — which is how a genuine, correctly-logged quarantine flip stayed
+  // functionally invisible for hours. Same write, distinct event name, so
+  // forensics can filter on `action` alone instead of parsing 35k JSON details
+  // blobs. Deliberately computed from `fields` rather than threaded through the
+  // call sites: that way a future caller cannot reintroduce the noise by
+  // forgetting to pass a flag.
+  // (ssh_audit already carries a typed row per connection attempt, so dropping
+  // this event entirely is also defensible — see note.)
+  const mutatedKeys = Object.keys(fields).filter(
+    (k) => (fields as Record<string, unknown>)[k] !== undefined,
+  );
+  const heartbeatOnly = mutatedKeys.length === 1 && mutatedKeys[0] === 'last_connected_at';
   // Redact secret-shaped fields from the audit detail (names only, never values).
-  logAudit('ssh_machine_updated', 'ssh_machine', id, {
+  logAudit(heartbeatOnly ? 'ssh_machine_heartbeat' : 'ssh_machine_updated', 'ssh_machine', id, {
     ...fields, host_fingerprint: fields.host_fingerprint ? '<pinned>' : fields.host_fingerprint,
-  });
+  }, opts.actor);
+  return { ok: true };
 }
 
-export function deleteSshMachine(id: string): { ok: boolean } {
+export function deleteSshMachine(id: string, opts: { actor?: AuditActor } = {}): { ok: boolean } {
+  // Snapshot BEFORE the delete. The old code logged `{}`, so the
+  // delete-then-re-add laundering path (quarantined row removed, same host
+  // re-added with disabled=0) left an audit entry carrying no host, no
+  // sensitivity and no quarantine state — the bypass was nearly invisible.
+  // The row is gone the instant the DELETE runs, so capture it now.
+  const prior = getSshMachine(id);
   const r = getDb().prepare('DELETE FROM ssh_machines WHERE id = ?').run(id);
-  if (r.changes > 0) logAudit('ssh_machine_deleted', 'ssh_machine', id, {});
+  if (r.changes > 0) {
+    logAudit('ssh_machine_deleted', 'ssh_machine', id, {
+      name:               prior?.name ?? null,
+      host:               prior?.host ?? null,
+      port:               prior?.port ?? null,
+      username:           prior?.username ?? null,
+      sensitivity:        prior?.sensitivity ?? null,
+      disabled:           prior?.disabled ?? null,
+      fingerprint_status: prior?.fingerprint_status ?? null,
+      // Secret NAME only — never a value, and redactSecretShapes runs on top.
+      secret_name:        prior?.secret_name ?? null,
+      was_quarantined:    prior?.disabled === 1,
+    }, opts.actor);
+  }
   return { ok: r.changes > 0 };
 }
 
@@ -4896,16 +4969,29 @@ export function getSentinelAgent(): AgentRecord | undefined {
 
 // ── Logging helpers ───────────────────────────────────────────────────────────
 
-export function logAudit(action: string, entityType?: string, entityId?: string, details?: unknown): void {
+/** Who performed an audited action. `kind` separates a human operator from an
+ *  agent-issued API call. NOTE: for HTTP callers this is SELF-ASSERTED via
+ *  request header — it is attribution, not authorization. Treat 'asserted' as
+ *  "claimed, unproven" and 'unattributed' as "caller said nothing". */
+export interface AuditActor {
+  id?: string | null;
+  kind?: string | null;
+}
+
+export function logAudit(action: string, entityType?: string, entityId?: string, details?: unknown, actor?: AuditActor): void {
   getDb().prepare(`
-    INSERT INTO audit_logs (id, action, entity_type, entity_id, details)
-    VALUES (?, ?, ?, ?, ?)
+    INSERT INTO audit_logs (id, action, entity_type, entity_id, details, actor, actor_kind)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
   `).run(
     randomUUID(),
     action,
     entityType ?? null,
     entityId ?? null,
     details !== undefined ? redactSecretShapes(JSON.stringify(details)) : null,
+    actor?.id ?? null,
+    // Every pre-existing call site passes no actor, and that reads back as
+    // 'unattributed' rather than being silently blank.
+    actor?.kind ?? 'unattributed',
   );
 }
 

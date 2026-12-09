@@ -47,6 +47,15 @@ export const config = {
       // can reconnect from any tab. Set false to restore the legacy
       // stopStream-on-disconnect behaviour.
       detachOnDisconnect: (process.env.DASHBOARD_CHAT_DETACH_ON_DISCONNECT ?? 'true').toLowerCase() !== 'false',
+      // Second factor for security-posture mutations on ssh_machines (quarantine
+      // flips, secret_name swaps, grant changes, deletes). The /api/* guard is a
+      // SINGLE shared token, so it cannot tell a human operator from an agent
+      // that can read it — this is the credential that can.
+      // Deliberately NOT defaulted: tokenMatches() returns false on an empty
+      // expected value, so an unset NC_SSH_ADMIN_TOKEN LOCKS those mutations
+      // rather than opening them. Must never be registered as a broker secret —
+      // the entire point is that no agent is scoped to it.
+      sshAdminToken: process.env.NC_SSH_ADMIN_TOKEN?.trim() ?? '',
     };
   },
   get db() {
