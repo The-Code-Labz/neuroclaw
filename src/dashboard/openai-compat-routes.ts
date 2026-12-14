@@ -9,6 +9,7 @@ import {
 } from '../db';
 import { chatStream } from '../agent/alfred';
 import { config } from '../config';
+import { tokenMatches } from './auth';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -42,7 +43,7 @@ export function registerOpenAiCompatRoutes(app: Hono<any>): void {
   // ── Auth middleware — all /v1/* routes ──────────────────────────────────
   app.use('/v1/*', async (c, next) => {
     const token = extractBearer(c.req.header('authorization'));
-    if (!token || token !== config.dashboard.token) {
+    if (!tokenMatches(token, config.dashboard.token)) {
       return c.json(
         { error: { message: 'Invalid API key.', type: 'invalid_request_error', code: 'invalid_api_key' } },
         401,

@@ -2,6 +2,7 @@ import { WebSocketServer } from 'ws';
 import type { WebSocket } from 'ws';
 import type { Server } from 'http';
 import { config } from '../config';
+import { tokenMatches } from './auth';
 import { getAgentById, getAllAgents, createSession } from '../db';
 import { chatStream, orchestrateMultiAgent, type MetaEvent } from '../agent/alfred';
 import { logger } from '../utils/logger';
@@ -49,7 +50,7 @@ export function attachTerminalWs(server: Server): void {
 
     const cookie = req.headers.cookie ?? '';
     const token  = extractToken(req.url ?? '', cookie);
-    if (token !== config.dashboard.token) {
+    if (!tokenMatches(token, config.dashboard.token)) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();
       return;

@@ -24,6 +24,7 @@ import { cors } from 'hono/cors';
 import { serve } from '@hono/node-server';
 import { config } from '../config';
 import { logger } from '../utils/logger';
+import { tokenMatches } from './auth';
 
 // ── Service registry ──────────────────────────────────────────────────────────
 // Maps extension service id → absolute path for the storage_state.json file.
@@ -110,7 +111,7 @@ export function startCookieSyncServer(): void {
   // ── Token guard ────────────────────────────────────────────────────────────
   app.use('/sync', async (c, next) => {
     const tok = c.req.header('x-cookie-sync-token') ?? '';
-    if (tok !== token) {
+    if (!tokenMatches(tok, token)) {
       logger.warn('cookie-sync: rejected request — bad token');
       return c.json({ error: 'Unauthorized' }, 401);
     }

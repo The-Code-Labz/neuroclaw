@@ -13,6 +13,7 @@ import type { Context } from 'hono';
 import type { HttpBindings } from '@hono/node-server';
 import { config } from '../config';
 import { logger } from '../utils/logger';
+import { tokenMatches } from './auth';
 import { createNeuroclawHttpMcpServer, StreamableHTTPServerTransport } from '../tools/adapters/http-mcp';
 import type { ToolContext } from '../tools/context';
 
@@ -23,7 +24,7 @@ function checkAuth(c: C): boolean {
   const tokenH = c.req.header('x-dashboard-token') ?? '';
   const tokenQ = c.req.query('token') ?? '';
   const bearer = /^Bearer\s+(.+)$/i.exec(auth)?.[1] ?? '';
-  return [bearer, tokenH, tokenQ].includes(config.dashboard.token);
+  return [bearer, tokenH, tokenQ].some((candidate) => tokenMatches(candidate, config.dashboard.token));
 }
 
 export async function handleMcpRequest(c: C): Promise<Response> {
